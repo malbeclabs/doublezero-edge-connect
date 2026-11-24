@@ -194,6 +194,13 @@ pub enum RegistryError {
         expected: u8,
         found: u8,
     },
+    /// A row's `group` is not a multicast address. Such a group can never be joined: the receiver
+    /// fails on every reconcile tick while the process reports itself up.
+    NotMulticast {
+        venue: String,
+        category: String,
+        group: Ipv4Addr,
+    },
 }
 
 impl std::fmt::Display for RegistryError {
@@ -245,6 +252,15 @@ impl std::fmt::Display for RegistryError {
             RegistryError::EmptyPublishedSet { venue, category } => {
                 write!(f, "{venue}/{category}: derived published set is empty")
             }
+            RegistryError::NotMulticast {
+                venue,
+                category,
+                group,
+            } => write!(
+                f,
+                "{venue}/{category}: group {group} is not a multicast address; a receiver could \
+                 never join it"
+            ),
             RegistryError::EmptyPublishers { venue, category } => write!(
                 f,
                 "{venue}/{category}: publisher list is empty; the row would bind nothing and \
@@ -586,6 +602,8 @@ pub struct Loaded {
     pub sources: Option<&'static [SourceAssignment]>,
     origin: String,
     version: u32,
+    /// Lowercase hex SHA-256 of the exact document text this was built from.
+    sha256: String,
 }
 
 /// The resolved registry's provenance and shape — the exact figures [`Loaded::log_resolved`]
@@ -599,6 +617,10 @@ pub struct RegistryInfo {
     pub version: u32,
     pub rows: usize,
     pub receivers: usize,
+    /// Lowercase hex SHA-256 of the exact document bytes installed: on a URL fallback, the
+    /// built-in document's, never the rejected body's. Two hosts reporting the same value run the
+    /// same document, whatever their `origin` says.
+    pub sha256: String,
 }
 
 impl Loaded {
@@ -610,6 +632,7 @@ impl Loaded {
             version: self.version,
             rows: self.rows.len(),
             receivers: self.rows.iter().map(|f| f.publishers.len()).sum(),
+            sha256: self.sha256.clone(),
         }
     }
 
@@ -622,6 +645,7 @@ impl Loaded {
             version = snap.version,
             rows = snap.rows,
             receivers = snap.receivers,
+            sha256 = snap.sha256,
             "feed registry resolved"
         );
     }
@@ -789,7 +813,20 @@ fn build(text: &str, origin: &str) -> Result<Loaded, RegistryError> {
         sources,
         origin: origin.to_string(),
         version: doc.version,
+        sha256: sha256_hex(text.as_bytes()),
     })
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 /// The `(venue, category)` of every row that declares no `source_id` although the resolving table
@@ -1103,6 +1140,13 @@ fn feed_from(
                 field,
             });
         }
+    }
+    if !row.group.is_multicast() {
+        return Err(RegistryError::NotMulticast {
+            venue: row.venue.clone(),
+            category: row.category.clone(),
+            group: row.group,
+        });
     }
     // A venue that resolves to no Source ID is dropped by `receiver::record_revealed`, so its
     // `status` feed goes unrecorded — a row that ingests but never reports. Checked against **this
@@ -2487,5 +2531,113 @@ mod tests {
     async fn a_chunked_response_over_the_cap_is_rejected() {
         let url = serve_oversized_chunked().await;
         assert!(matches!(fetch(&url).await, Err(FetchError::TooLarge)));
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The loaded document's SHA-256, and the multicast check
+    // ---------------------------------------------------------------------------------------
+
+    /// Computed here rather than through the module's own helper, so the tests check it.
+    fn expected_sha256(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// The hash names the exact bytes of the document that was installed, so two hosts reporting
+    /// the same value are running the same document.
+    #[tokio::test]
+    async fn the_hash_is_of_the_file_bytes() {
+        let path =
+            std::env::temp_dir().join(format!("dz-registry-hash-{}.json", std::process::id()));
+        std::fs::write(&path, BUILT_IN).unwrap();
+        let loaded = load(Origin::File(path.clone())).await;
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(
+            loaded.expect("valid document").info().sha256,
+            expected_sha256(&bytes)
+        );
+    }
+
+    /// On a URL fallback the hash is the built-in document's, never the rejected body's: it names
+    /// what the process runs, not what it was offered.
+    #[tokio::test]
+    async fn a_url_fallback_reports_the_built_in_hash() {
+        let built_in = load_built_in().expect("built-in loads").info().sha256;
+        let unreachable = load(Origin::Url("http://127.0.0.1:1".to_string()))
+            .await
+            .expect("fallback, not an error");
+        assert_eq!(unreachable.info().sha256, built_in);
+
+        let rejected = load(Origin::Url(serve("this is not json").await))
+            .await
+            .expect("fallback, not an error");
+        assert_eq!(rejected.info().sha256, built_in);
+        assert_ne!(built_in, expected_sha256(b"this is not json"));
+    }
+
+    #[test]
+    fn the_hash_is_lowercase_hex_of_64() {
+        let h = load_built_in().expect("built-in loads").info().sha256;
+        assert_eq!(h.len(), 64, "{h}");
+        assert!(
+            h.chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+            "{h}"
+        );
+        assert_eq!(h, expected_sha256(BUILT_IN.as_bytes()));
+    }
+
+    /// A unicast group can never be joined: the receiver fails on every reconcile tick while the
+    /// process reports itself up. Refused at load instead, naming the row.
+    #[test]
+    fn a_unicast_group_is_refused() {
+        let row = SPORTS_ROW.replace(r#""group":"233.84.178.20""#, r#""group":"10.0.0.1""#);
+        let err = build(&doc_with(&row), "test")
+            .err()
+            .expect("a unicast group was accepted");
+        assert!(
+            matches!(&err, RegistryError::NotMulticast { venue, category, group }
+                if venue == "KALSHI" && category == "sports"
+                    && *group == Ipv4Addr::new(10, 0, 0, 1)),
+            "refused for the wrong reason: {err}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("KALSHI/sports") && msg.contains("10.0.0.1"),
+            "{msg}"
+        );
+        assert!(msg.contains("not a multicast"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn a_unicast_group_in_a_file_is_fatal() {
+        let row = SPORTS_ROW.replace(r#""group":"233.84.178.20""#, r#""group":"10.0.0.1""#);
+        let path =
+            std::env::temp_dir().join(format!("dz-registry-unicast-{}.json", std::process::id()));
+        std::fs::write(&path, doc_with(&row)).unwrap();
+        let err = load(Origin::File(path.clone())).await;
+        std::fs::remove_file(&path).ok();
+        assert!(matches!(err, Err(RegistryError::NotMulticast { .. })));
+    }
+
+    /// From a URL the refusal degrades like any other rejected document.
+    #[tokio::test]
+    async fn a_unicast_group_from_a_url_falls_back() {
+        let row = SPORTS_ROW.replace(r#""group":"233.84.178.20""#, r#""group":"10.0.0.1""#);
+        let body: &'static str = Box::leak(doc_with(&row).into_boxed_str());
+        let loaded = load(Origin::Url(serve(body).await))
+            .await
+            .expect("must degrade, not die");
+        assert_fell_back(&loaded);
+    }
+
+    #[test]
+    fn the_built_in_document_is_all_multicast() {
+        let loaded = load_built_in().expect("built-in loads");
+        assert!(loaded.rows.iter().all(|f| f.group.is_multicast()));
     }
 }

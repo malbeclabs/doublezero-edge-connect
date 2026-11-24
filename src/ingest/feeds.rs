@@ -285,7 +285,7 @@ pub async fn init(origin: registry::Origin) -> Result<(), registry::RegistryErro
                 );
             }
         }
-        let _ = REGISTRY_INFO.set(info);
+        record_registry_info(info);
         loaded.log_resolved();
     } else {
         warn!(
@@ -311,9 +311,19 @@ pub fn init_built_in() {
                 );
             }
         }
-        let _ = REGISTRY_INFO.set(loaded.info());
+        record_registry_info(loaded.info());
         loaded.rows
     });
+}
+
+/// Keep the winning install's provenance and publish its hash as `dz_feed_registry_info{sha256}`.
+/// Called only by the install that won [`FEEDS`], so a loser sets neither.
+fn record_registry_info(info: registry::RegistryInfo) {
+    crate::metrics::metrics()
+        .feed_registry_info
+        .with_label_values(&[&info.sha256])
+        .set(1);
+    let _ = REGISTRY_INFO.set(info);
 }
 
 /// The resolved registry's provenance, for `/v1/status`'s `registry` block. `None` only before

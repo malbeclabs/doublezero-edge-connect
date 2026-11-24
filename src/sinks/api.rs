@@ -1170,6 +1170,7 @@ pub(crate) fn registry_block() -> Value {
             "version": info.version,
             "rows": info.rows,
             "receivers": info.receivers,
+            "sha256": info.sha256,
         }),
         None => Value::Null,
     }
@@ -3778,6 +3779,9 @@ mod tests {
         assert_eq!(r["version"], expected.version);
         assert_eq!(r["rows"], expected.rows);
         assert_eq!(r["receivers"], expected.receivers);
+        let installed = crate::ingest::feeds::registry_info().expect("installed");
+        assert_eq!(r["sha256"], installed.sha256);
+        assert_eq!(r["sha256"], expected.sha256);
     }
 
     /// The registry rung filters by `(venue, category)`, not by venue: on a made-up venue whose

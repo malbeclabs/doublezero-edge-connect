@@ -505,6 +505,9 @@ pub struct Metrics {
     /// (`Lagged`) - the history-store counterpart of `dz_ws_serializer_lagged_total`. A gap here is a
     /// hole in the rolling window, not a crash.
     pub history_feed_lagged: IntCounter,
+    /// Always `1`, labelled with the lowercase hex SHA-256 of the feed-registry document this
+    /// process installed, so a fleet query can tell which hosts run which document.
+    pub feed_registry_info: IntGaugeVec,
 }
 
 /// Build an [`IntCounterVec`] and register it, panicking on a registration error (a duplicate name
@@ -1374,6 +1377,12 @@ impl Metrics {
                 "Times the query API's history writer fell behind the post-arbiter broadcast and \
                  dropped messages (a hole in the rolling window, not a crash)",
             ),
+            feed_registry_info: gauge_vec(
+                &registry,
+                "dz_feed_registry_info",
+                "Always 1, labelled with the SHA-256 of the installed feed-registry document",
+                &["sha256"],
+            ),
             registry,
         }
     }
@@ -1562,6 +1571,7 @@ mod tests {
             .with_label_values(&["Hyperliquid"])
             .inc();
         m.history_feed_lagged.inc();
+        m.feed_registry_info.with_label_values(&["0123abcd"]).set(1);
 
         let mut buf = Vec::new();
         let encoder = TextEncoder::new();
@@ -1571,6 +1581,7 @@ mod tests {
         let out = String::from_utf8(buf).expect("utf8 metrics output");
 
         for name in [
+            "dz_feed_registry_info",
             "dz_datagrams_received_total",
             "dz_emit_total",
             "dz_ws_clients",

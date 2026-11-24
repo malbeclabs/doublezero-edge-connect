@@ -88,6 +88,12 @@ the publisher's **base port** (the market-data port of its block, e.g. `9201`), 
 >   and measures **inter-mirror skew**. The headline "DZ beats the public feed" margin remains
 >   `{winner="edge",loser="public"}` only.
 
+## Feed registry (`src/ingest/registry.rs`)
+
+| Metric | Type | Labels | Meaning |
+|--------|------|--------|---------|
+| `dz_feed_registry_info` | gauge | `sha256` | Always `1`, labelled with the SHA-256 of the feed-registry document this process installed (on a URL fallback, the built-in document's). Hosts with the same label run the same document. `/v1/status` reports the same value as `registry.sha256`. |
+
 ## Source ID resolution (`src/ingest/processor.rs`, `src/ingest/sources.rs`)
 
 Recorded while a processor resolves a message's wire Source ID to a registry venue name (any
