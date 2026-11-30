@@ -67,3 +67,12 @@ class UseDoubleZeroTest(unittest.IsolatedAsyncioTestCase):
             use_doublezero(["hyperliquid_perpetual", "binance"])
 
         self.assertIs(HyperliquidPerpetualDerivative._create_order_book_data_source, original)
+
+    async def test_each_connector_reading_edge_connect_says_so_once(self):
+        use_doublezero(["hyperliquid_perpetual"], url="ws://edge:8081")
+
+        with self.assertLogs("hummingbot.connector.dz_hummingbot", "INFO") as logs:
+            HyperliquidPerpetualDerivative(trading_pairs=["BTC-USD"], trading_required=False)
+
+        self.assertEqual(logs.output, ["INFO:hummingbot.connector.dz_hummingbot:"
+                                       "hyperliquid_perpetual reads its order books and trades from edge-connect at ws://edge:8081"])

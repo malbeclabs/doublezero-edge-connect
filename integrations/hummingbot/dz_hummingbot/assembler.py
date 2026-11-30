@@ -41,6 +41,19 @@ class _Market:
     cleared: Set[str] = field(default_factory=set)
     complete: bool = False
     source_ts_ns: int = 0
+    # The consumer holds an empty book: closes publish nothing until `restore` sends it whole.
+    withdrawn: bool = False
+    # Whether an event without a `clear` has closed since `require_rebaselines`: a replayed book is always
+    # `clear`-led, so only such an event shows edge-connect's copy is moving rather than left by an outage.
+    moving: bool = False
+    # Hummingbot truncates a crossed book on every diff, so any level between these prices may be
+    # gone there; they are resent once the book uncrosses.
+    crossed: Optional[Tuple[float, float]] = None
+    # Bounds on `published`'s best prices, None for an empty side: a bid bound is at or above the best
+    # bid and an ask bound at or below the best ask, exact unless its side is `loose`. The levels are
+    # scanned only when the bounds overlap, so taking the top of a deep book does not cost a scan.
+    bound: Dict[str, Optional[float]] = field(default_factory=lambda: {BID: None, ASK: None})
+    loose: Set[str] = field(default_factory=set)
 
     def clear(self, side: str) -> None:
         for s in SIDES if side == "both" else (side,):
@@ -81,8 +94,32 @@ class _Market:
         rebaselined, self.cleared = self.cleared, set()
         if rebaselined == set(SIDES):
             self.complete = True
-        bids, asks = self._publish(BID, BID in rebaselined), self._publish(ASK, ASK in rebaselined)
+        if not rebaselined:
+            self.moving = True
+        if self.withdrawn:
+            for side in SIDES:
+                self.touched[side].clear()
+            return None
+        bids, asks = self._uncross(self._publish(BID, BID in rebaselined), self._publish(ASK, ASK in rebaselined))
         return Event(bids, asks, self.source_ts_ns) if bids or asks else None
+
+    def withdraw(self) -> Tuple[List[Level], List[Level]]:
+        bids, asks = ([(price, 0.0) for price in self.published[side]] for side in SIDES)
+        for side in SIDES:
+            self.published[side], self.bound[side] = {}, None
+            self.touched[side].clear()
+        self.loose.clear()
+        self.crossed, self.withdrawn = None, True
+        return bids, asks
+
+    def restore(self) -> Tuple[List[Level], List[Level]]:
+        self.withdrawn = False
+        for side in SIDES:
+            prices = self.levels[side].keys() | {price for s, price in self.level_orders if s == side}
+            published = self.published[side] = {price: size for price in prices if (size := self.size(side, price)) > 0}
+            self.bound[side] = (max(published) if side == BID else min(published)) if published else None
+        self.loose.clear()
+        return self._uncross(list(self.published[BID].items()), list(self.published[ASK].items()))
 
     def _publish(self, side: str, rebaselined: bool) -> List[Level]:
         # A rebuilt side is sent whole, so it also restores a level the consumer dropped on its own.
@@ -93,10 +130,44 @@ class _Market:
                 out.append((price, size))
                 if size > 0:
                     published[price] = size
+                    bound = self.bound[side]
+                    if bound is None or (price > bound if side == BID else price < bound):
+                        self.bound[side] = price
+                        self.loose.discard(side)
                 else:
                     del published[price]
+                    if not published:
+                        self.bound[side] = None
+                        self.loose.discard(side)
+                    elif price == self.bound[side]:
+                        self.loose.add(side)
         self.touched[side].clear()
         return out
+
+    def _best(self, side: str) -> Optional[float]:
+        if side in self.loose:
+            published = self.published[side]
+            self.bound[side] = max(published) if side == BID else min(published)
+            self.loose.discard(side)
+        return self.bound[side]
+
+    def _uncross(self, bids: List[Level], asks: List[Level]) -> Tuple[List[Level], List[Level]]:
+        high, low = self.bound[BID], self.bound[ASK]
+        if high is not None and low is not None and high >= low:
+            high, low = self._best(BID), self._best(ASK)
+        if high is not None and low is not None and high >= low:
+            if self.crossed is not None:
+                low, high = min(low, self.crossed[0]), max(high, self.crossed[1])
+            self.crossed = (low, high)
+        elif self.crossed is not None:
+            (low, high), self.crossed = self.crossed, None
+            bids, asks = bids + self._within(BID, low, high, bids), asks + self._within(ASK, low, high, asks)
+        return bids, asks
+
+    def _within(self, side: str, low: float, high: float, sent: List[Level]) -> List[Level]:
+        sent_prices = {price for price, _ in sent}
+        return [(price, size) for price, size in self.published[side].items()
+                if low <= price <= high and price not in sent_prices]
 
 
 class BookAssembler:
@@ -135,6 +206,25 @@ class BookAssembler:
         """Whether a re-baseline of both sides has closed, so the published levels are the whole book."""
         market = self._markets.get(key)
         return market is not None and market.complete
+
+    def require_rebaselines(self) -> None:
+        """Holds every market incomplete until its next re-baseline, and not moving until an update after it."""
+        for market in self._markets.values():
+            market.complete = market.moving = False
+
+    def is_moving(self, key: MarketKey) -> bool:
+        return self._markets[key].moving
+
+    def withdraw(self, key: MarketKey) -> Tuple[List[Level], List[Level]]:
+        """The changes that empty the consumer's book; the market publishes nothing more until `restore`."""
+        return self._markets[key].withdraw()
+
+    def is_withdrawn(self, key: MarketKey) -> bool:
+        return self._markets[key].withdrawn
+
+    def restore(self, key: MarketKey) -> Tuple[List[Level], List[Level]]:
+        """The whole current book, for a consumer whose book was withdrawn; called between events."""
+        return self._markets[key].restore()
 
     def snapshot(self, key: MarketKey) -> Tuple[List[Level], List[Level]]:
         """The published book, best first."""

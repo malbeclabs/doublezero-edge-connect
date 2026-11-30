@@ -17,15 +17,15 @@ from hummingbot.core.web_assistant.ws_assistant import WSAssistant
 from hummingbot.logger import HummingbotLogger
 
 from .assembler import BookAssembler, Level, MarketKey, market_key
-from .client import EdgeConnectClient
+from .client import SEND_ERRORS, EdgeConnectClient
 
 # A pair's subscriptions, each one of the few hundred edge-connect allows a client.
 KINDS = ("order_book", "trade")
 SNAPSHOT_POLL_SECONDS = 0.5
 WAIT_WARNING_SECONDS = 30.0
-# How long a symbol may stay absent from edge-connect's catalog before its pair is refused; a bridge
-# that has just started names an instrument only once it has priced it.
-NOT_CARRIED_AFTER_SECONDS = 60.0
+# How long a pair added at runtime may wait for its book before it is refused. A pair Hummingbot starts
+# with waits on, since a bridge that has just started names a market only once it has priced it.
+ADDED_PAIR_TIMEOUT_SECONDS = 60.0
 
 
 def _seconds(ts_ns: int) -> float:
@@ -69,6 +69,8 @@ class DoubleZeroOrderBookDataSource(OrderBookTrackerDataSource):
         self._live: Set[Tuple[str, str]] = set()
         self._refused: Dict[str, str] = {}
         self._catalog_read_at: Optional[float] = None
+        # Source IDs this connection has heard reported down; their books stay empty while they are.
+        self._down: Set[int] = set()
 
     @classmethod
     def logger(cls) -> HummingbotLogger:
@@ -79,7 +81,7 @@ class DoubleZeroOrderBookDataSource(OrderBookTrackerDataSource):
         return await self._venue.get_last_traded_prices(trading_pairs=trading_pairs, domain=domain)
 
     async def listen_for_subscriptions(self):
-        await self._client.run(self._on_connect, self._on_message)
+        await self._client.run(self._on_connect, self._on_message, self._on_disconnect)
 
     async def listen_for_order_book_snapshots(self, ev_loop: asyncio.AbstractEventLoop, output: asyncio.Queue):
         # The tracker replays its last 32 diffs over any later snapshot, resurrecting levels a
@@ -113,23 +115,29 @@ class DoubleZeroOrderBookDataSource(OrderBookTrackerDataSource):
 
     async def _order_book_snapshot(self, trading_pair: str) -> OrderBookMessage:
         symbol = await self._symbol(trading_pair)
-        warned = time.monotonic()
+        asked = warned = time.monotonic()
         while True:
             await self._ensure_subscribed(trading_pair)
             refusal = self._refusal(trading_pair, symbol)
-            if refusal is not None:
-                if trading_pair in self._added:
-                    await self.unsubscribe_from_trading_pair(trading_pair)
-                raise ValueError(refusal)
             key = next(iter(self._markets.get(symbol, ())), None)
-            if (key is not None and self._assembler.is_complete(key) and self._client.connected
-                    and all((symbol, kind) in self._live for kind in KINDS)):
+            if (refusal is None and key is not None and self._assembler.is_complete(key)
+                    and not self._assembler.is_withdrawn(key) and key[0] not in self._down
+                    and self._client.connected and all((symbol, kind) in self._live for kind in KINDS)):
                 bids, asks = self._assembler.snapshot(key)
                 self._served[trading_pair] = key
                 return OrderBookMessage(OrderBookMessageType.SNAPSHOT, {
                     "trading_pair": trading_pair, "update_id": self._update_ids[trading_pair],
                     "bids": bids, "asks": asks,
                 }, timestamp=time.time())
+            read = self._catalog_read_at
+            if (refusal is None and trading_pair in self._added and read is not None
+                    and time.monotonic() - max(read, asked) >= ADDED_PAIR_TIMEOUT_SECONDS):
+                refusal = (f"edge-connect at {self._client.url} served no book for {trading_pair} within "
+                           f"{ADDED_PAIR_TIMEOUT_SECONDS:g} s: {self._waiting_on(symbol)}")
+            if refusal is not None:
+                if trading_pair in self._added:
+                    await self.unsubscribe_from_trading_pair(trading_pair)
+                raise ValueError(refusal)
             if time.monotonic() - warned >= WAIT_WARNING_SECONDS:
                 warned = time.monotonic()
                 self.logger().warning(f"Still waiting for edge-connect's {symbol!r} book for {trading_pair}: "
@@ -143,17 +151,18 @@ class DoubleZeroOrderBookDataSource(OrderBookTrackerDataSource):
         if len(markets) > 1:
             return (f"{len(markets)} edge-connect {self._source_name} markets share the symbol {symbol!r}; "
                     f"{trading_pair} cannot be served from one of them")
-        read = self._catalog_read_at
-        if read is not None and time.monotonic() - read >= NOT_CARRIED_AFTER_SECONDS and symbol not in self._carried:
-            return (f"edge-connect at {self._client.url} carries no {self._source_name} market named {symbol!r}, "
-                    f"so {trading_pair} has no book")
         return None
 
     def _waiting_on(self, symbol: str) -> str:
+        served = self._served.get(self._pairs.get(symbol))
         if not self._client.connected:
             return f"not connected to {self._client.url}"
         if symbol not in self._carried:
-            return "the instrument is not defined yet"
+            return f"edge-connect carries no {self._source_name} market named {symbol!r}"
+        if any(key[0] in self._down for key in self._markets.get(symbol, ())):
+            return "edge-connect reports the venue's feed down"
+        if served is not None and self._assembler.is_withdrawn(served):
+            return "no update to the book from edge-connect since it was emptied"
         return "no complete book yet; is the bridge subscribed to the venue's order-book feed?"
 
     async def _parse_order_book_diff_message(self, raw_message: OrderBookMessage, message_queue: asyncio.Queue):
@@ -191,13 +200,31 @@ class DoubleZeroOrderBookDataSource(OrderBookTrackerDataSource):
                 await self._request("subscribe", {"source_name": self._source_name, "symbol": symbol, "type": kind})
 
     async def _on_connect(self):
-        for state in (self._markets, self._requests, self._subscribed, self._live, self._refused):
+        for state in (self._markets, self._requests, self._subscribed, self._live, self._refused, self._down):
             state.clear()
         self._catalog_read_at = None
         await self._request("subscribe", {"source_name": self._source_name, "type": "status"})
         for trading_pair in list(self._trading_pairs):
             if await self._resolve(trading_pair) is not None:
                 await self._ensure_subscribed(trading_pair)
+
+    def _on_disconnect(self, stopping: bool):
+        # A stopping tracker applies nothing more, and a diff queued for it could reach a pair's next book
+        # unchecked, through Hummingbot's queue for a pair it does not track yet.
+        self._withdraw(notify=not stopping)
+        self._assembler.require_rebaselines()
+
+    def _withdraw(self, source_id: Optional[int] = None, notify: bool = True):
+        # An empty book reads NaN in Hummingbot, which stops a strategy quoting against a stale one.
+        for trading_pair, key in self._served.items():
+            if source_id is None or key[0] == source_id:
+                bids, asks = self._assembler.withdraw(key)
+                if notify and (bids or asks):
+                    self._send_diff(trading_pair, bids, asks, 0)
+
+    def _servable(self, key: MarketKey) -> bool:
+        # Updated since this connection's replay, a copy an outage at edge-connect leaves stale.
+        return self._assembler.is_complete(key) and self._assembler.is_moving(key) and key[0] not in self._down
 
     def _on_message(self, msg: Dict[str, Any]):
         kind = msg.get("type")
@@ -212,8 +239,16 @@ class DoubleZeroOrderBookDataSource(OrderBookTrackerDataSource):
         elif kind == "trade":
             self._on_trade(msg)
         elif kind == "status":
-            log = self.logger().warning if msg.get("state") == "down" else self.logger().info
-            log(f"edge-connect reports {self._source_name} source {msg.get('source_id')} {msg.get('state')}")
+            source_id, state = msg.get("source_id"), msg.get("state")
+            if state == "down":
+                self.logger().warning(f"edge-connect reports {self._source_name} source {source_id} down; "
+                                      f"its books are empty until it recovers")
+                self._down.add(source_id)
+                self._withdraw(source_id)
+            else:
+                self.logger().info(f"edge-connect reports {self._source_name} source {source_id} {state}")
+                if state == "ok":
+                    self._down.discard(source_id)
 
     def _on_control(self, msg: Dict[str, Any]):
         channel = msg.get("channel")
@@ -247,7 +282,10 @@ class DoubleZeroOrderBookDataSource(OrderBookTrackerDataSource):
         if served == key:
             if event is not None:
                 self._send_diff(trading_pair, event.bids, event.asks, event.source_ts_ns)
-        elif served is not None and served not in markets and self._catalog_read_at and self._assembler.is_complete(key):
+            elif msg["last"] and self._assembler.is_withdrawn(key) and self._servable(key):
+                bids, asks = self._assembler.restore(key)
+                self._send_diff(trading_pair, bids, asks, msg.get("source_ts_ns", 0))
+        elif served is not None and served not in markets and self._catalog_read_at and self._servable(key):
             # The served market was not in this connection's catalog and this one now carries the symbol.
             self.logger().warning(f"edge-connect now serves {symbol!r} as {key}; {trading_pair} follows it from {served}")
             bids, asks = self._assembler.replace(served, key)
@@ -299,7 +337,11 @@ class DoubleZeroPerpetualDataSource(DoubleZeroOrderBookDataSource, PerpetualAPIO
         if not await super().subscribe_to_trading_pair(trading_pair):
             return False
         if self._venue._ws_assistant is not None:
-            await self._send_venue_funding(self._venue._ws_assistant, self._symbols[trading_pair])
+            try:
+                await self._send_venue_funding(self._venue._ws_assistant, self._symbols[trading_pair])
+            except SEND_ERRORS as e:
+                # The venue's next connection subscribes every pair's funding again.
+                self.logger().warning(f"{trading_pair}'s funding subscription not sent to the venue: {e!r}")
         return True
 
     async def _subscribe_venue_funding(self, ws: WSAssistant):

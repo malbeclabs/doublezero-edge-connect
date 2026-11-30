@@ -18,6 +18,8 @@ BACKOFF_MIN_SECONDS = 0.5
 BACKOFF_MAX_SECONDS = 30.0
 STABLE_SESSION_SECONDS = 30.0
 TRANSPORT_ERRORS = (OSError, asyncio.TimeoutError, aiohttp.ClientError, aiohttp.WebSocketError)
+# What a send on a closing connection raises; Hummingbot's raises RuntimeError once it has read the close.
+SEND_ERRORS = (*TRANSPORT_ERRORS, RuntimeError)
 
 # Hummingbot's logging resets disable every logger outside the names its config covers.
 logger = logging.getLogger("hummingbot.connector.dz_hummingbot.client")
@@ -35,11 +37,14 @@ class EdgeConnectClient:
     def connected(self) -> bool:
         return self._ws is not None
 
-    async def run(self, on_connect: Callable[[], Awaitable[None]], on_message: Callable[[dict], None]):
+    async def run(self, on_connect: Callable[[], Awaitable[None]], on_message: Callable[[dict], None],
+                  on_disconnect: Callable[[bool], None]):
+        """Calls `on_disconnect(stopping)` when a session ends, `stopping` when `run` itself is cancelled."""
         delay = BACKOFF_MIN_SECONDS
         while True:
             started = time.monotonic()
             ws = await self._api_factory.get_ws_assistant()
+            stopping = False
             try:
                 await ws.connect(ws_url=self.url, ping_timeout=HEARTBEAT_SECONDS, max_msg_size=MAX_FRAME_BYTES)
                 self._ws = ws
@@ -49,6 +54,7 @@ class EdgeConnectClient:
                         on_message(response.data)
                 logger.warning(f"edge-connect at {self.url} closed the connection")
             except asyncio.CancelledError:
+                stopping = True
                 raise
             except Exception as e:
                 # A failure that is not the transport's is a handling bug, so it gets a traceback.
@@ -56,6 +62,7 @@ class EdgeConnectClient:
             finally:
                 if self._ws is ws:  # a restarted run may already hold the next connection
                     self._ws = None
+                    on_disconnect(stopping)
                 await ws.disconnect()
             if time.monotonic() - started >= STABLE_SESSION_SECONDS:
                 delay = BACKOFF_MIN_SECONDS
@@ -64,4 +71,8 @@ class EdgeConnectClient:
 
     async def send(self, method: str, subscription: dict):
         if self._ws is not None:
-            await self._ws.send(WSJSONRequest(payload={"method": method, "subscription": subscription}))
+            try:
+                await self._ws.send(WSJSONRequest(payload={"method": method, "subscription": subscription}))
+            except SEND_ERRORS as e:
+                # The next connection resubscribes everything.
+                logger.warning(f"edge-connect at {self.url}: {method} {subscription} not sent: {e!r}")

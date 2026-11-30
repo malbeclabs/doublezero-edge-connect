@@ -11,7 +11,9 @@ Hummingbot hard-codes connector URLs and has no plugin mechanism, so the adapter
 | `hyperliquid_perpetual` | Order books and trades, for native perps and HIP-3 markets such as `XYZ:XYZ100-USD` | Funding, mark and index price, orders, account, trading rules |
 | `hyperliquid` (spot) | Order books and trades | Orders, account, trading rules |
 
-edge-connect carries no Hyperliquid spot feed today, so a `hyperliquid` pair stops at startup with an error naming it.
+edge-connect carries no Hyperliquid spot feed today, so a `hyperliquid` pair waits at startup, logging that edge-connect carries no such market.
+
+Funding stays on Hummingbot's own connector, bug included: from its first WebSocket update on, v2.18.0 fills `FundingInfo.rate` with the market's open interest (`_parse_funding_info_message`). Mark and index price are unaffected.
 
 The bridge must be subscribed to both of a market's groups: the book comes from `edge-hyper-hl-mbo` (`edge-hyper-xyz-mbo` for `xyz:` markets) and trades from `edge-hyper-hl-tob` (`edge-hyper-xyz-tob`). It joins the groups its access pass allows, and on its host the [`doublezero-edge`](../../README.md#query-market-data-the-doublezero-edge-cli) CLI lists them: `doublezero-edge diagnose --jq '.diagnostics.subscriptions.market_data_codes'`.
 
@@ -86,10 +88,10 @@ In v2.18, a V2 script starts from a config file in `conf/scripts/`: here `dz_boo
 
 ## What to expect
 
-- The adapter logs nothing while it works. On the bridge's host, `ss -tn state established '( sport = :8081 )'` lists the bot's connections; none, with no adapter warning in Hummingbot's log, means no connector reads edge-connect: `use_doublezero` never ran, or did not name the strategy's connector.
+- Each connector that reads edge-connect logs `<connector> reads its order books and trades from edge-connect at <url>` when Hummingbot builds it, and is otherwise quiet while it works. No such line means no connector reads edge-connect: `use_doublezero` never ran, or did not name the strategy's connector.
 - A pair's first book comes from edge-connect's replay rather than the venue's REST API, and edge-connect's later corrections arrive as ordinary book updates. Hummingbot sees a book only at the end of each logical event, never mid-event.
-- A pair edge-connect does not carry stops the connector's startup with an error naming it, once edge-connect's catalog has lacked it for 60 seconds. So does a symbol two edge-connect markets share, and a pair whose subscription edge-connect refuses. Until then, a warning every 30 seconds says what the pair is waiting for. For `not connected`, check the URL, then run `doublezero-edge diagnose` on the bridge's host, since the bridge serves its WebSocket only while subscribed to a market-data group. A pair added at runtime that is refused this way is removed from the connector again.
-- When edge-connect is unreachable, the adapter reconnects with back-off, and the book holds its last state meanwhile, as it does when the venue's own feed drops.
+- A pair Hummingbot starts with waits for its book, and the connector's startup with it, logging every 30 seconds what it waits for: edge-connect may name a market only once it has priced it, so one it does not carry yet can still arrive. For `not connected`, check the URL, then run `doublezero-edge diagnose` on the bridge's host, since the bridge serves its WebSocket only while subscribed to a market-data group. A symbol two edge-connect markets share, and a pair whose subscription edge-connect refuses, stop the startup with an error naming them. A pair added at runtime is refused, and removed from the connector again, if edge-connect refuses it or has served no book for it within 60 seconds.
+- While edge-connect is unreachable, or reports the venue's feed down, the adapter empties the pair's book, so its prices read NaN and Hummingbot logs that the book is empty, rather than leave a strategy quoting against a stale book. The book returns whole with edge-connect's next update to it, never with the copy edge-connect replays to a new connection, which an outage there leaves stale. Two cases can still read stale with nothing logged: a pair's first book, which is that copy, when edge-connect is mid-outage as Hummingbot starts; and a book whose order-book feed falls silent alone, since edge-connect reports only the venue's quote feed.
 - Each pair takes two of the 256 subscriptions edge-connect allows a client by default, plus one per connector, so a connector carries up to 127 pairs.
 - Testnet connectors keep the venue's feed, since edge-connect carries mainnet.
 

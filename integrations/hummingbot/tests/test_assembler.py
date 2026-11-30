@@ -176,3 +176,63 @@ def test_source_timestamp_is_the_latest_nonzero_one():
     event = book.apply(batch([update("bid", 10.0, 1)], source_ts_ns=0))
 
     assert event.source_ts_ns == 5
+
+
+def test_levels_a_crossed_book_overlapped_are_resent_once_it_uncrosses():
+    book = BookAssembler()
+    book.apply(batch([clear(), update("bid", 10.0, 1), update("bid", 9.0, 3), update("ask", 11.0, 2), update("ask", 12.0, 1)]))
+    # Hummingbot truncates a crossed book on every diff, so any level the overlap spans may be gone there.
+    book.apply(batch([update("ask", 9.5, 4)]))
+    book.apply(batch([update("bid", 11.5, 1)]))
+    book.apply(batch([delete("ask", 9.5)]))
+
+    event = book.apply(batch([delete("bid", 11.5)]))
+
+    assert (sorted(event.bids), sorted(event.asks)) == ([(10.0, 1), (11.5, 0.0)], [(11.0, 2)])
+
+
+def test_a_withdrawn_book_publishes_nothing_until_restored_whole():
+    book = BookAssembler()
+    book.apply(batch([clear(), update("bid", 10.0, 1), update("ask", 11.0, 2)]))
+
+    assert book.withdraw(KEY) == ([(10.0, 0.0)], [(11.0, 0.0)])
+    assert book.apply(batch([update("bid", 10.5, 3)])) is None
+    bids, asks = book.restore(KEY)
+
+    assert (sorted(bids), sorted(asks)) == ([(10.0, 1), (10.5, 3)], [(11.0, 2)])
+    assert book.snapshot(KEY) == ([(10.5, 3), (10.0, 1)], [(11.0, 2)])
+
+
+def test_after_require_rebaselines_a_book_is_complete_only_once_rebaselined():
+    book = BookAssembler()
+    book.apply(batch([clear(), update("bid", 10.0, 1), update("ask", 11.0, 2)]))
+
+    book.require_rebaselines()
+    book.apply(batch([update("bid", 10.0, 2)]))
+    assert not book.is_complete(KEY)
+    book.apply(batch([clear(), update("bid", 10.0, 2), update("ask", 11.0, 2)]))
+
+    assert book.is_complete(KEY)
+
+
+def test_a_crossing_behind_a_stale_bound_on_the_best_price_is_still_seen():
+    book = BookAssembler()
+    book.apply(batch([clear(), update("bid", 10.0, 1), update("bid", 9.6, 2), update("ask", 11.0, 2)]))
+    book.apply(batch([delete("bid", 10.0)]))
+    book.apply(batch([update("ask", 9.5, 1)]))
+
+    event = book.apply(batch([delete("ask", 9.5)]))
+
+    assert (event.bids, event.asks) == ([(9.6, 2)], [(9.5, 0.0)])
+
+
+def test_only_an_update_after_require_rebaselines_shows_a_book_moving():
+    book = BookAssembler()
+    book.apply(batch([clear(), update("bid", 10.0, 1), update("ask", 11.0, 2)]))
+    book.require_rebaselines()
+
+    book.apply(batch([clear(), update("bid", 10.0, 1), update("ask", 11.0, 2)]))
+    assert not book.is_moving(KEY)
+    book.apply(batch([update("ask", 11.0, 3)]))
+
+    assert book.is_moving(KEY)

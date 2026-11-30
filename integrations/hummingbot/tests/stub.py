@@ -16,6 +16,8 @@ class StubEdgeConnect:
         self.max_subscriptions = max_subscriptions
         self.received = []
         self.connections = 0
+        # While set, a connection attempt is answered with an HTTP error, as an unreachable bridge's would fail.
+        self.refusing = False
         self._sockets = []
 
     async def start(self, port=0):
@@ -45,6 +47,8 @@ class StubEdgeConnect:
         self._sockets.clear()
 
     async def _serve(self, request):
+        if self.refusing:
+            return web.Response(status=503)
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         self.connections += 1

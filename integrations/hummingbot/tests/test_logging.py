@@ -29,10 +29,11 @@ class LoggingTest(unittest.TestCase):
                 config = ClientConfigAdapter(ClientConfigMap())
                 hummingbot.init_logging("hummingbot_logs.yml", config)
 
+                from dz_hummingbot import logger as install_logger
                 from dz_hummingbot.client import logger
                 from dz_hummingbot.data_source import DoubleZeroPerpetualDataSource
 
-                loggers = (logger, DoubleZeroPerpetualDataSource.logger())
+                loggers = (install_logger, logger, DoubleZeroPerpetualDataSource.logger())
                 hummingbot.init_logging("hummingbot_logs.yml", config)
                 for each in loggers:
                     each.warning("still logging")
@@ -40,4 +41,4 @@ class LoggingTest(unittest.TestCase):
             run = subprocess.run([sys.executable, "-c", code], cwd=ADAPTER_DIR, capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr)
             log = Path(root, "logs", "logs_hummingbot.log").read_text()
-        self.assertEqual(log.count("still logging"), 2, log)
+        self.assertEqual(log.count("still logging"), 3, log)
