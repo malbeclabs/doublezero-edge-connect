@@ -58,6 +58,7 @@ use crate::{
         feeds::{feeds, Feed, FeedKind},
         health::{SharedFeedHealth, TapeLiveness},
         processor::DEPTH_LEVELS,
+        public_input::instrument_known,
         race::{Figures, Kind, EDGE, PUBLIC},
         sources::source_ids_of,
     },
@@ -1034,21 +1035,21 @@ fn best_bid_ask(state: &ApiState, req: &Request) -> Response {
 // GET /v1/race
 // ---------------------------------------------------------------------------------------------
 
-/// Each public input's race against the edge (`ingest::race`). A symbol's status reads the edge
-/// catalog by venue name, since an input races every Source ID its name carries: one pass over it,
-/// after the arbiter's lock is released.
+/// Each public input's race against the edge (`ingest::race`), read after the arbiter's lock is
+/// released. A symbol is defined only where the input's own resolver resolves it, so its status
+/// follows the rule the backstop emits by; a venue is catalogued under any ID its name carries.
 fn race(state: &ApiState) -> Response {
     let snap = crate::ingest::arbiter::lock(&state.arbiter)
         .race_board()
         .snapshot();
-    let mut defined: HashMap<&str, HashSet<Arc<str>>> = snap
+    let mut catalogued: HashMap<&str, bool> = snap
         .venues
         .iter()
-        .map(|v| (v.venue.as_str(), HashSet::new()))
+        .map(|v| (v.venue.as_str(), false))
         .collect();
     for i in crate::model::lock(&state.instruments).values() {
-        if let Some(symbols) = defined.get_mut(i.venue.as_ref()) {
-            symbols.insert(i.symbol.clone());
+        if let Some(any) = catalogued.get_mut(i.venue.as_ref()) {
+            *any = true;
         }
     }
     let now = crate::model::now_ns();
@@ -1056,14 +1057,14 @@ fn race(state: &ApiState) -> Response {
         .venues
         .iter()
         .map(|v| {
-            let catalog = &defined[v.venue.as_str()];
+            let venue_defined = catalogued[v.venue.as_str()];
             let symbols: Vec<Value> = v
                 .symbols
                 .iter()
                 .map(|s| {
                     let status = s.status(
-                        catalog.contains(s.symbol.as_str()),
-                        !catalog.is_empty(),
+                        instrument_known(&state.instruments, v.source_id, &s.symbol),
+                        venue_defined,
                         v.grace_over(now),
                     );
                     let mut out = json!({ "symbol": s.symbol, "status": status.label() });
@@ -4735,6 +4736,25 @@ mod tests {
             ),
             inst(7, "HYPERLIQUID", "xyz:CL", 0, 42, -2, -5),
         );
+        for (source_id, instrument_id) in [(7, 43u32), (11, 44)] {
+            instruments.lock().unwrap().insert(
+                (
+                    crate::model::SourceKey::new(source_id, "HYPERLIQUID".into()),
+                    "default".into(),
+                    0u8,
+                    instrument_id,
+                ),
+                inst(
+                    source_id,
+                    "HYPERLIQUID",
+                    "xyz:DUP",
+                    0,
+                    instrument_id,
+                    -2,
+                    -5,
+                ),
+            );
+        }
         let arbiter = test_arbiter();
         {
             let mut a = crate::ingest::arbiter::lock(&arbiter);
@@ -4743,7 +4763,7 @@ mod tests {
             board.register(
                 1,
                 "HYPERLIQUID",
-                ["BTC", "ETH", "NOPE", "xyz:CL"]
+                ["BTC", "ETH", "NOPE", "xyz:CL", "xyz:DUP"]
                     .into_iter()
                     .flat_map(|s| Kind::ALL.map(|k| (s, k))),
             );
@@ -4754,6 +4774,7 @@ mod tests {
                 ("ETH", SubState::Acked),
                 ("NOPE", SubState::Refused),
                 ("xyz:CL", SubState::Live),
+                ("xyz:DUP", SubState::Live),
             ] {
                 for kind in Kind::ALL {
                     board.set_state(1, symbol, kind, state);
@@ -4787,14 +4808,16 @@ mod tests {
             .map(|s| (s["symbol"].as_str().unwrap(), s["status"].as_str().unwrap()))
             .collect();
         // ETH: confirmed, while the edge defines the venue's BTC but not it. xyz:CL: defined under
-        // the builder DEX's Source ID 7, which the venue's name carries too.
+        // the builder DEX's Source ID 7, which the venue's name carries too. xyz:DUP: under two other
+        // IDs, which the backstop drops as ambiguous.
         assert_eq!(
             statuses,
             [
                 ("BTC", "racing"),
                 ("ETH", "no_edge"),
                 ("NOPE", "refused"),
-                ("xyz:CL", "racing")
+                ("xyz:CL", "racing"),
+                ("xyz:DUP", "no_edge")
             ]
         );
         assert_eq!(

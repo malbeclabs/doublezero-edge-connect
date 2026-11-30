@@ -483,16 +483,16 @@ pub struct ResolvedInstrument {
 /// it can never drift out of step with an `upsert_instrument`/`remove_instrument` the way a
 /// separately-maintained symbol→identity map would.
 ///
-/// Matched on the input's venue name, not only its own Source ID: Hyperliquid's builder DEXes share
-/// its public socket but are filed on the edge under IDs of their own, and their `dex:` prefixes keep
-/// symbols apart across those IDs. A symbol several of them carry resolves to the input's own ID,
-/// else to nothing, never to whichever hash order finds first. An input for a venue whose engines
-/// share symbols (Binance's spot and futures both list `BTCUSDT`) would have to match on its ID
-/// alone. Within one ID, first match wins. Safe here because neither venue this module backstops
-/// presents one symbol under two different `(channel, instrument_id)` pairs the way a
-/// price-aggregated venue's mirrored paths do (see `history::Key`'s docs) — if a public backstop ever
-/// grew a mirrored-path venue of its own, this would need the same disambiguation
-/// `products::resolve` applies instead of a bare first match.
+/// Only a `dex:`-prefixed coin matches beyond the input's own Source ID: Hyperliquid's builder DEXes
+/// share its public socket but are filed on the edge under IDs of their own. Such a coin takes the
+/// one other ID of the input's venue name carrying it, else the input's own, and several others
+/// resolve nothing rather than hash order's pick; an own-ID entry left from before the split must not
+/// outrank the DEX's own. An unprefixed symbol stays on the input's own ID, so another engine under
+/// the name (a spot ID listing `HYPE`) can never claim a perp's coin. Within one ID, first match wins.
+/// Safe here because neither venue this module backstops presents one symbol under two different
+/// `(channel, instrument_id)` pairs the way a price-aggregated venue's mirrored paths do (see
+/// `history::Key`'s docs) — if a public backstop ever grew a mirrored-path venue of its own, this
+/// would need the same disambiguation `products::resolve` applies instead of a bare first match.
 pub fn resolve_instrument(
     instruments: &InstrumentSnapshot,
     source_id: u16,
@@ -506,19 +506,24 @@ pub fn resolve_instrument(
         category: i.category.clone(),
     };
     let catalog = crate::model::lock(instruments);
-    let (mut other, mut several) = (None, false);
-    for i in catalog.values().filter(|i| i.symbol.as_ref() == symbol) {
-        if i.source_id == source_id {
-            return Some(resolved(i));
-        }
-        if i.venue.as_ref() != venue {
-            continue;
-        }
-        several |=
-            other.is_some_and(|o: &crate::model::NormalizedInstrument| o.source_id != i.source_id);
-        other.get_or_insert(i);
+    let mut matches = catalog.values().filter(|i| i.symbol.as_ref() == symbol);
+    if !symbol.contains(':') {
+        return matches.find(|i| i.source_id == source_id).map(resolved);
     }
-    other.filter(|_| !several).map(resolved)
+    let (mut own, mut other, mut several) = (None, None, false);
+    for i in matches {
+        if i.source_id == source_id {
+            own.get_or_insert(i);
+        } else if i.venue.as_ref() == venue {
+            several |= other
+                .is_some_and(|o: &crate::model::NormalizedInstrument| o.source_id != i.source_id);
+            other.get_or_insert(i);
+        }
+    }
+    if several {
+        return None;
+    }
+    other.or(own).map(resolved)
 }
 
 /// Parse a non-negative, finite `f64` from a decimal string, or `None`. Rejects `NaN`/`±inf`
@@ -587,20 +592,23 @@ mod tests {
         assert_eq!(resolve_instrument(&snap, 2, "xyz:CL"), None);
     }
 
-    /// A symbol several of the name's IDs carry resolves to the input's own, or to nothing.
+    /// Only a `dex:` coin crosses IDs: it takes the one other ID carrying it, else the input's own,
+    /// and several others resolve nothing; an unprefixed symbol stays on the input's own ID.
     #[test]
-    fn a_symbol_under_several_ids_resolves_to_the_inputs_own_or_nothing() {
+    fn only_a_prefixed_coin_resolves_under_another_id() {
         let snap = catalog(&[
-            (7, "HYPERLIQUID", "A", 1),
-            (1, "HYPERLIQUID", "A", 2),
-            (7, "HYPERLIQUID", "B", 3),
-            (11, "HYPERLIQUID", "B", 4),
+            (11, "HYPERLIQUID", "HYPE", 1),
+            (1, "HYPERLIQUID", "xyz:A", 2),
+            (7, "HYPERLIQUID", "xyz:A", 3),
+            (1, "HYPERLIQUID", "xyz:B", 4),
+            (7, "HYPERLIQUID", "xyz:C", 5),
+            (11, "HYPERLIQUID", "xyz:C", 6),
         ]);
-        assert_eq!(
-            resolve_instrument(&snap, 1, "A").map(|r| r.source_id),
-            Some(1)
-        );
-        assert_eq!(resolve_instrument(&snap, 1, "B"), None);
+        let id = |symbol| resolve_instrument(&snap, 1, symbol).map(|r| r.source_id);
+        assert_eq!(id("HYPE"), None);
+        assert_eq!(id("xyz:A"), Some(7));
+        assert_eq!(id("xyz:B"), Some(1));
+        assert_eq!(id("xyz:C"), None);
     }
 
     fn subs(names: &[&str], kinds: &[Kind]) -> Vec<Subscription> {

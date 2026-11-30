@@ -406,7 +406,7 @@ RACE = { "won": { "edge": 0, "public": 0 },
 |---|---|
 | `pending` | The public subscription is not confirmed yet, or the edge has defined none of the venue's instruments yet. That is startup. |
 | `racing` | The subscription is live and the edge defines the symbol. Counts accrue only in this state. |
-| `no_edge` | The subscription is live, but the edge does not deliver this symbol to this host: the venue's catalog has instruments and this symbol is not among them, or it has none 30 s after the input first connected. It moves to `racing` if the edge later defines the symbol. |
+| `no_edge` | The subscription is live, but the edge does not deliver this symbol to this host: the venue's catalog has instruments but the input resolves this symbol to none of them, or it has none 30 s after the input first connected. It moves to `racing` if the edge later defines the symbol. |
 | `refused` | The venue rejected the name, so it is not subscribed again until restart. See [Inputs](input-sources.md). |
 
 ## Admin surface (`/admin`)

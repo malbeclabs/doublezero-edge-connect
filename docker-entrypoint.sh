@@ -16,7 +16,7 @@ BASE_ENTRYPOINT="${BASE_ENTRYPOINT:-/usr/local/bin/docker-entrypoint.sh}"
 DZ_SOCK="${DZ_SOCK:-/run/doublezerod/doublezerod.sock}"
 
 # The previous run's socket fails doublezerod's bind but passes both waits; no daemon is up yet.
-if [ -e "$DZ_SOCK" ]; then
+if [ -e "$DZ_SOCK" ] || [ -L "$DZ_SOCK" ]; then
     echo "[bridge-entrypoint] removing existing $DZ_SOCK before starting doublezerod" >&2
     rm -f "$DZ_SOCK"
 fi

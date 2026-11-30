@@ -222,8 +222,8 @@ struct Race {
     state: SubState,
     figures: Figures,
     firsts: Firsts,
-    /// The Source ID the public copies carry: where the venue's name spans several, only that
-    /// floor's edge copies race them.
+    /// The Source ID the public copies carry, once one has arrived; the input's own until then.
+    /// Where the venue's name spans several IDs, only that floor's edge copies race them.
     public_id: Option<u16>,
 }
 
@@ -328,7 +328,7 @@ impl RaceBoard {
 
     /// `symbol`'s live race in the input for `venue`, for a copy under `source_id` from `side`. By
     /// name, not Source ID: an input races every ID its name carries, as Hyperliquid's builder DEXes
-    /// share its public socket.
+    /// share its public socket, but one floor at a time (`Race::public_id`).
     fn live(
         &mut self,
         venue: &str,
@@ -337,15 +337,17 @@ impl RaceBoard {
         kind: Kind,
         side: usize,
     ) -> Option<&mut Race> {
-        let v = self.venues.values_mut().find(|v| v.venue == venue)?;
+        let (&own, v) = self.venues.iter_mut().find(|(_, v)| v.venue == venue)?;
         let i = *v.index.get(symbol)?;
-        let race = v.symbols[i].1[kind.idx()]
-            .as_mut()
-            .filter(|r| r.state == SubState::Live)?;
+        let race = v.symbols[i].1[kind.idx()].as_mut()?;
         if side == PUBLIC {
+            if race.public_id.unwrap_or(own) != source_id {
+                // The old floor's unpaired copies must not pair with the new floor's.
+                race.firsts.forget_all();
+            }
             race.public_id = Some(source_id);
         }
-        (race.public_id.unwrap_or(source_id) == source_id).then_some(race)
+        (race.state == SubState::Live && race.public_id.unwrap_or(own) == source_id).then_some(race)
     }
 
     /// A quote that reached the staleness floor from `side`; `opened` when it opened its tick.
@@ -366,8 +368,9 @@ impl RaceBoard {
     pub fn snapshot(&self) -> RaceSnapshot {
         let mut venues: Vec<VenueSnapshot> = self
             .venues
-            .values()
-            .map(|v| VenueSnapshot {
+            .iter()
+            .map(|(&source_id, v)| VenueSnapshot {
+                source_id,
                 venue: v.venue.clone(),
                 up: v.up,
                 reconnects: v.reconnects,
@@ -398,6 +401,8 @@ pub struct RaceSnapshot {
 }
 
 pub struct VenueSnapshot {
+    /// The input's own Source ID, which `/v1/race` resolves its symbols from.
+    pub source_id: u16,
     pub venue: String,
     pub up: bool,
     pub reconnects: u64,
@@ -537,7 +542,8 @@ mod tests {
             .unwrap()
     }
 
-    /// Where several IDs carry one symbol, only the floor the public copies race counts.
+    /// Where several IDs carry one symbol, one floor counts: the input's own until a public copy
+    /// names another, then that one.
     #[test]
     fn only_the_floor_the_public_copies_race_counts() {
         let mut b = RaceBoard::default();
@@ -547,13 +553,35 @@ mod tests {
             source_id,
             ..quote("xyz:CL", ts, ts)
         };
-        b.on_quote(&at(1, 1_000), PUBLIC, true);
-        b.on_quote(&at(7, 2_000), EDGE, true);
-        b.on_quote(&at(1, 3_000), EDGE, true);
-        assert_eq!(figures(&b, "xyz:CL", Kind::Quotes).won, [1, 1]);
+        b.on_quote(&at(7, 1_000), EDGE, true);
+        b.on_quote(&at(1, 2_000), EDGE, true);
+        b.on_quote(&at(7, 3_000), PUBLIC, true);
+        b.on_quote(&at(1, 4_000), EDGE, true);
+        b.on_quote(&at(7, 5_000), EDGE, true);
+        assert_eq!(figures(&b, "xyz:CL", Kind::Quotes).won, [2, 1]);
     }
 
-    /// An input races every Source ID its venue's name carries, as the builder DEX's 7 under 1's.
+    /// Public copies moving to another floor forget the old floor's unpaired copies.
+    #[test]
+    fn a_new_floor_never_pairs_with_the_old_ones_copies() {
+        let mut b = RaceBoard::default();
+        b.register(SRC, "HYPERLIQUID", [("xyz:CL", Kind::Quotes)]);
+        b.set_state(SRC, "xyz:CL", Kind::Quotes, SubState::Live);
+        let at = |source_id: u16, ts: u64, recv_ts_ns: u64| NormalizedQuote {
+            source_id,
+            ..quote("xyz:CL", ts, recv_ts_ns)
+        };
+        b.on_quote(&at(1, 1_000, 10), PUBLIC, true);
+        b.on_quote(&at(7, 2_000, 20), PUBLIC, true);
+        b.on_quote(&at(7, 1_000, 30), EDGE, false);
+        assert_eq!(
+            figures(&b, "xyz:CL", Kind::Quotes).lead[PUBLIC].quantile(0.5),
+            None
+        );
+    }
+
+    /// An input races every Source ID its venue's name carries, as the builder DEX's 7 under 1's,
+    /// once its public copies name it.
     #[test]
     fn another_source_id_under_the_inputs_name_counts() {
         let mut b = RaceBoard::default();
@@ -561,6 +589,7 @@ mod tests {
         b.set_state(SRC, "xyz:CL", Kind::Quotes, SubState::Live);
         let mut q = quote("xyz:CL", 1_000, 10);
         q.source_id = 7;
+        b.on_quote(&q, PUBLIC, false);
         b.on_quote(&q, EDGE, true);
         q.venue = "PHOENIX".into();
         q.source_id = 2;
