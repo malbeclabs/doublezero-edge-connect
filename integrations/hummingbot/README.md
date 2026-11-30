@@ -59,7 +59,7 @@ class DoubleZeroBook(StrategyV2Base):
         self.logger().info(f"BTC-USD mid {mid}")
 ```
 
-In v2.18, a V2 script starts from a config file in `conf/scripts/`: here `dz_book.yml`, holding the one line `script_file_name: dz_book.py`. Start it with `start --v2 dz_book.yml` in the interactive client, or `hbot start dz_book.yml`.
+Hummingbot imports a script before it builds the script's connectors, which is what lets the call take effect. Hummingbot reloads the script on every `start`; calling `use_doublezero` again replaces the URL.
 
 The example runs on paper trading, which needs no keys but needs `hyperliquid_perpetual` among the paper exchanges in `conf/conf_client.yml`:
 
@@ -71,22 +71,22 @@ paper_trade:
 
 A paper script that places orders also needs a `USD` balance under `paper_trade.paper_trade_account_balance`, which has none by default. Paper trading has no funding. To trade live, set `CONNECTOR` to `hyperliquid_perpetual` and add its keys first, with `connect hyperliquid_perpetual` in the interactive client or `hbot connect hyperliquid_perpetual`.
 
-Hummingbot imports a script before it builds the script's connectors, which is what lets the call take effect. Hummingbot reloads the script on every `start`; calling `use_doublezero` again replaces the URL.
+In v2.18, a V2 script starts from a config file in `conf/scripts/`: here `dz_book.yml`, holding the one line `script_file_name: dz_book.py`. Start it with `start --v2 dz_book.yml` in the interactive client, or `hbot start dz_book.yml`.
 
-**The replacement is process-wide and lasts until Hummingbot exits.** Every connector of that type reads edge-connect from then on, including those that `MarketDataProvider` and paper trading build, and those of strategies that never call `use_doublezero`, V1 strategies among them. The interactive client imports every script in `scripts/` when it starts, so there, one script that calls `use_doublezero` applies it whichever strategy you run. Run strategies that should read the venue's own feed from an install without such a script.
+**The replacement is process-wide and lasts until Hummingbot exits.** Every connector of that type reads edge-connect from then on, including those that `MarketDataProvider` and paper trading build, and those of strategies that never call `use_doublezero`, V1 strategies among them. The interactive client imports every script in `scripts/` when it starts, so there, one script that calls `use_doublezero` applies it whichever strategy you run. Run strategies that should read the venue's own feed from an install without such a script. `hbot`, by contrast, imports no script but the one it starts: there, a strategy reads edge-connect only if that script, or a controller it loads, calls `use_doublezero`, and otherwise reads the venue's own feed, with no warning.
 
 **Which URL.** The bridge serves `ws://127.0.0.1:8081` by default.
 
 - Hummingbot on the bridge's machine, outside Docker or in a container on the host network (Hummingbot's own `docker-compose.yml` runs it that way): `ws://127.0.0.1:8081`.
 - A bridge on another host: `ws://<host>:8081`, with the bridge started with `WS_BIND=0.0.0.0:8081`. It has no TLS or authentication, so firewall the port. Across a network you do not trust, anyone on the path can rewrite the books you quote against: put the bridge behind a TLS reverse proxy and use `wss://<host>` instead.
 
-**Controllers.** A V2 controller can call `use_doublezero` at its module's top level instead: Hummingbot imports a script's controllers while it loads their configs, before it builds any connector. That holds while the script's `init_markets` calls `load_controller_configs`, as `StrategyV2Base`'s does and `v2_with_controllers.py` inherits; a script that overrides it without that call must call `use_doublezero` itself. Hummingbot's own controllers, and the `v2_with_controllers.py` that runs them, never call it. Unlike the interactive client, `hbot` imports no script but the one it starts, so a stock controller started with `hbot` reads the venue's own feed, with no warning.
+**Controllers.** A V2 controller can call `use_doublezero` at its module's top level instead: Hummingbot imports a script's controllers while it loads their configs, before it builds any connector. That holds while the script's `init_markets` calls `load_controller_configs`, as `StrategyV2Base`'s does and `v2_with_controllers.py` inherits; a script that overrides it without that call must call `use_doublezero` itself. Hummingbot's own controllers, and the `v2_with_controllers.py` that runs them, never call it.
 
-**V1 strategies cannot call it**, since they load no user code before their connectors are built, though the scope above still reaches them.
+**V1 strategies cannot call it**, since they load no user code before their connectors are built, though in the interactive client the scope above still reaches them.
 
 ## What to expect
 
-- The adapter logs nothing while it works. On the bridge's host, `ss -tn state established '( sport = :8081 )'` lists the bot's connections; none, with no adapter warning in Hummingbot's log, means `use_doublezero` never ran.
+- The adapter logs nothing while it works. On the bridge's host, `ss -tn state established '( sport = :8081 )'` lists the bot's connections; none, with no adapter warning in Hummingbot's log, means no connector reads edge-connect: `use_doublezero` never ran, or did not name the strategy's connector.
 - A pair's first book comes from edge-connect's replay rather than the venue's REST API, and edge-connect's later corrections arrive as ordinary book updates. Hummingbot sees a book only at the end of each logical event, never mid-event.
 - A pair edge-connect does not carry stops the connector's startup with an error naming it, once edge-connect's catalog has lacked it for 60 seconds. So does a symbol two edge-connect markets share, and a pair whose subscription edge-connect refuses. Until then, a warning every 30 seconds says what the pair is waiting for. For `not connected`, check the URL, then run `doublezero-edge diagnose` on the bridge's host, since the bridge serves its WebSocket only while subscribed to a market-data group. A pair added at runtime that is refused this way is removed from the connector again.
 - When edge-connect is unreachable, the adapter reconnects with back-off, and the book holds its last state meanwhile, as it does when the venue's own feed drops.
