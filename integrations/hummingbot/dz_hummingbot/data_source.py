@@ -1,6 +1,7 @@
 """Order-book data sources that read edge-connect instead of the venue."""
 
 import asyncio
+import logging
 import time
 from collections import defaultdict, deque
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
@@ -13,6 +14,7 @@ from hummingbot.core.data_type.perpetual_api_order_book_data_source import Perpe
 from hummingbot.core.web_assistant.connections.data_types import WSJSONRequest
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.core.web_assistant.ws_assistant import WSAssistant
+from hummingbot.logger import HummingbotLogger
 
 from .assembler import BookAssembler, Level, MarketKey, market_key
 from .client import EdgeConnectClient
@@ -67,6 +69,11 @@ class DoubleZeroOrderBookDataSource(OrderBookTrackerDataSource):
         self._live: Set[Tuple[str, str]] = set()
         self._refused: Dict[str, str] = {}
         self._catalog_read_at: Optional[float] = None
+
+    @classmethod
+    def logger(cls) -> HummingbotLogger:
+        # Hummingbot's logging resets disable every logger outside the names its config covers.
+        return logging.getLogger(f"hummingbot.connector.dz_hummingbot.{cls.__name__}")
 
     async def get_last_traded_prices(self, trading_pairs: List[str], domain: Optional[str] = None) -> Dict[str, float]:
         return await self._venue.get_last_traded_prices(trading_pairs=trading_pairs, domain=domain)

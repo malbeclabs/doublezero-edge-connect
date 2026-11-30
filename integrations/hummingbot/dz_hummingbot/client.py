@@ -19,7 +19,8 @@ BACKOFF_MAX_SECONDS = 30.0
 STABLE_SESSION_SECONDS = 30.0
 TRANSPORT_ERRORS = (OSError, asyncio.TimeoutError, aiohttp.ClientError, aiohttp.WebSocketError)
 
-logger = logging.getLogger(__name__)
+# Hummingbot's logging resets disable every logger outside the names its config covers.
+logger = logging.getLogger("hummingbot.connector.dz_hummingbot.client")
 
 
 class EdgeConnectClient:
