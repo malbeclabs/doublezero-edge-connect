@@ -512,6 +512,7 @@ impl Drop for ReceiverRegistration {
 /// Consumers gray out / restore the upstream source on these. Best-effort (ignored if no subscriber is
 /// connected). Public for ingest drivers outside `drive`; call it only from a [`FeedHealth`]
 /// `on_edge` callback, so each transition is published under the health lock, in aggregate order.
+/// It requires `feeds::init`, and broadcasts only for venues revealed through [`DatagramCtx::emit`].
 /// `stale_ms` is only meaningful on a `down` edge.
 ///
 /// `venue` here is the feed **row's** static identity — used only for the health-map lookup above it
