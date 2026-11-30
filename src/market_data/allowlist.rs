@@ -55,7 +55,10 @@ use std::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::ingest::{feeds::Feed, sources};
+use crate::{
+    ingest::{feeds::Feed, sources},
+    market_data::native,
+};
 
 /// The only file version this build reads.
 pub const SUPPORTED_VERSION: u32 = 1;
@@ -110,6 +113,10 @@ pub struct AllowedFeed {
     pub asset_class: Option<Arc<str>>,
     pub example_symbol: Option<Arc<str>>,
     pub status: FeedStatus,
+    /// The registry `(venue, category)` of the rows carrying `code`; `None` for a retired entry
+    /// whose rows have left the registry. Kept on the entry, not beside it, so reordering or
+    /// filtering `feeds` cannot pair an entry with another's scope.
+    pub registry_scope: Option<(&'static str, &'static str)>,
 }
 
 /// The loaded allowlist.
@@ -119,9 +126,6 @@ pub struct Allowlist {
     pub feeds: Vec<AllowedFeed>,
     /// SHA-256 of the file's bytes as read.
     pub sha256: [u8; 32],
-    /// Per feed, the registry `(venue, category)` of its row, `None` for a retired entry with no
-    /// row. Parallel to `feeds`.
-    rows: Vec<Option<(&'static str, &'static str)>>,
 }
 
 impl Allowlist {
@@ -131,9 +135,7 @@ impl Allowlist {
     pub fn serves(&self, venue: &str, category: &str) -> Option<&AllowedFeed> {
         self.feeds
             .iter()
-            .zip(&self.rows)
-            .find(|(f, row)| !f.status.is_retired() && **row == Some((venue, category)))
-            .map(|(f, _)| f)
+            .find(|f| !f.status.is_retired() && f.registry_scope == Some((venue, category)))
     }
 
     /// The entry for a group code, retired ones included.
@@ -169,6 +171,14 @@ pub enum AllowlistError {
         code: String,
         date: String,
     },
+    /// A retired entry's written `category` is not one a native id can carry (`[a-z0-9-]+`).
+    BadCategory {
+        code: String,
+        category: String,
+    },
+    /// The registry has rows of more than one `(venue, category)` under this code, so the entry
+    /// cannot say which engine it names.
+    MixedCode(String),
     ZeroThreshold(String),
     /// Two entries whose rows share a registry `(venue, category)` name different venue ids.
     SplitVenue {
@@ -207,6 +217,15 @@ impl fmt::Display for AllowlistError {
             Self::BadDate { code, date } => write!(
                 f,
                 "allowlist entry {code:?} has date {date:?}; expected YYYY-MM-DD"
+            ),
+            Self::BadCategory { code, category } => write!(
+                f,
+                "allowlist entry {code:?} has category {category:?}; expected [a-z0-9-]+"
+            ),
+            Self::MixedCode(c) => write!(
+                f,
+                "registry rows under code {c:?} span several (venue, category) pairs; \
+                 the allowlist cannot serve one of them alone"
             ),
             Self::ZeroThreshold(c) => {
                 write!(f, "allowlist entry {c:?} has threshold_ms 0")
@@ -281,7 +300,6 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
     }
 
     let mut feeds = Vec::with_capacity(doc.feeds.len());
-    let mut rows = Vec::with_capacity(doc.feeds.len());
     // Registry (venue, category) -> the venue id the first entry on it chose.
     let mut ids: HashMap<(&'static str, &'static str), Arc<str>> = HashMap::new();
 
@@ -292,13 +310,20 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
         if !valid_venue_id(&e.venue) {
             return Err(AllowlistError::BadVenueId(e.venue));
         }
-        // The first row carrying the code: codes are unique per row in every published registry.
-        let row = registry.iter().find(|f| f.code == e.code);
-        if row.is_none() && e.status != FileStatus::Retired {
+        // Every row carrying the code. A group may carry several rows (a venue's top-of-book and
+        // book on one group); they must all belong to one engine for the entry to name it.
+        let rows: Vec<&Feed> = registry.iter().filter(|f| f.code == e.code).collect();
+        if rows.is_empty() && e.status != FileStatus::Retired {
             return Err(AllowlistError::UnknownCode(e.code));
         }
+        if rows
+            .iter()
+            .any(|r| (r.venue, r.category) != (rows[0].venue, rows[0].category))
+        {
+            return Err(AllowlistError::MixedCode(e.code));
+        }
         let venue: Arc<str> = e.venue.as_str().into();
-        if let Some(row) = row {
+        if let Some(row) = rows.first() {
             let key = (row.venue, row.category);
             match ids.get(&key) {
                 Some(id) if **id != *venue => {
@@ -314,18 +339,15 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
                 }
             }
         }
-        rows.push(row.map(|r| (r.venue, r.category)));
-        feeds.push(entry(e, venue, row)?);
+        feeds.push(entry(e, venue, &rows)?);
     }
-    Ok(Allowlist {
-        feeds,
-        sha256,
-        rows,
-    })
+    Ok(Allowlist { feeds, sha256 })
 }
 
 /// Validate one entry's status and the fields that depend on it.
-fn entry(e: FileEntry, venue: Arc<str>, row: Option<&Feed>) -> Result<AllowedFeed, AllowlistError> {
+/// `rows` are the registry rows under the entry's code, all of one `(venue, category)`.
+fn entry(e: FileEntry, venue: Arc<str>, rows: &[&Feed]) -> Result<AllowedFeed, AllowlistError> {
+    let row = rows.first().copied();
     let code = e.code;
     let missing = |field| AllowlistError::MissingField {
         code: code.clone(),
@@ -376,21 +398,37 @@ fn entry(e: FileEntry, venue: Arc<str>, row: Option<&Feed>) -> Result<AllowedFee
         FileStatus::Retired => {
             let reason: Arc<str> = e.reason.ok_or_else(|| missing("reason"))?.into();
             let date = dated(e.date)?;
-            // The row wins while it exists; the written parts stand in once it has left the
-            // registry, or where the row cannot say (an undeclared Source ID shared by two
-            // engines, a flat row whose publishers carry no channel id).
-            let row_source = row.and_then(|r| {
-                r.source_id
-                    .or_else(|| match sources::source_ids_of(r.venue)[..] {
-                        [one] => Some(one),
-                        _ => None,
-                    })
-            });
-            let mut row_channels: Vec<u8> = row
-                .map(|r| r.publishers.iter().filter_map(|p| p.channel).collect())
-                .unwrap_or_default();
+            // The rows win while they exist; the written parts stand in once they have left the
+            // registry, or where the rows cannot say (an undeclared Source ID shared by two
+            // engines, rows that disagree on one, a flat row whose publishers carry no channel).
+            let resolved: Vec<Option<u16>> = rows
+                .iter()
+                .map(|r| {
+                    r.source_id
+                        .or_else(|| match sources::source_ids_of(r.venue)[..] {
+                            [one] => Some(one),
+                            _ => None,
+                        })
+                })
+                .collect();
+            let row_source = match resolved.first() {
+                Some(&first) if resolved.iter().all(|s| *s == first) => first,
+                _ => None,
+            };
+            let mut row_channels: Vec<u8> = rows
+                .iter()
+                .flat_map(|r| r.publishers.iter().filter_map(|p| p.channel))
+                .collect();
             row_channels.sort_unstable();
             row_channels.dedup();
+            if row.is_none() {
+                if let Some(category) = e.category.as_ref().filter(|c| !native::is_category(c)) {
+                    return Err(AllowlistError::BadCategory {
+                        code,
+                        category: category.clone(),
+                    });
+                }
+            }
             FeedStatus::Retired {
                 reason,
                 date,
@@ -422,6 +460,7 @@ fn entry(e: FileEntry, venue: Arc<str>, row: Option<&Feed>) -> Result<AllowedFee
         asset_class: e.asset_class.map(Arc::from),
         example_symbol: e.example_symbol.map(Arc::from),
         status,
+        registry_scope: row.map(|r| (r.venue, r.category)),
     })
 }
 
@@ -434,14 +473,29 @@ fn valid_venue_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// `YYYY-MM-DD` by shape: four digits, two, two. The date is shown to callers, never computed on.
+/// A real calendar date spelled `YYYY-MM-DD`. It is shown to callers as the feed's date, so an
+/// impossible one (`2026-02-30`) is refused rather than published.
 fn valid_date(date: &str) -> bool {
     let b = date.as_bytes();
-    b.len() == 10
+    let shaped = b.len() == 10
         && b.iter().enumerate().all(|(i, c)| match i {
             4 | 7 => *c == b'-',
             _ => c.is_ascii_digit(),
-        })
+        });
+    if !shaped {
+        return false;
+    }
+    let num = |r: std::ops::Range<usize>| date[r].parse::<u32>().unwrap_or(0);
+    let (year, month, day) = (num(0..4), num(5..7), num(8..10));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
 }
 
 #[cfg(test)]
@@ -737,6 +791,129 @@ mod tests {
             { "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
               "status": "retiring", "date": "15 Dec 2026" } ] }"#);
         assert!(matches!(e, AllowlistError::BadDate { .. }), "got {e:?}");
+    }
+
+    #[test]
+    fn an_impossible_date_is_refused() {
+        for date in [
+            "2026-00-10",
+            "2026-13-01",
+            "2026-02-30",
+            "2026-02-29",
+            "2026-04-31",
+            "2026-01-00",
+            "1900-02-29",
+        ] {
+            let doc = format!(
+                r#"{{ "version": 1, "feeds": [
+                    {{ "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+                       "status": "retiring", "date": "{date}" }} ] }}"#
+            );
+            assert!(
+                matches!(err(&doc), AllowlistError::BadDate { .. }),
+                "date {date}"
+            );
+        }
+        for date in ["2028-02-29", "2000-02-29", "2026-12-31"] {
+            ok(&format!(
+                r#"{{ "version": 1, "feeds": [
+                    {{ "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+                       "status": "retiring", "date": "{date}" }} ] }}"#
+            ));
+        }
+    }
+
+    #[test]
+    fn a_written_category_a_native_id_cannot_carry_is_refused() {
+        for category in ["hl:perps", "", "Perps"] {
+            let doc = format!(
+                r#"{{ "version": 1, "feeds": [
+                    {{ "code": "edge-gone-tob", "venue": "gone", "status": "retired",
+                       "reason": "r", "date": "2026-10-01", "category": "{category}" }} ] }}"#
+            );
+            assert!(
+                matches!(err(&doc), AllowlistError::BadCategory { .. }),
+                "category {category:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn serves_survives_reordering_the_feeds() {
+        let mut a = ok(EXAMPLE);
+        a.feeds.reverse();
+        a.feeds.retain(|f| &*f.code != "edge-hyper-hl-mbo");
+        assert_eq!(
+            &*a.serves("HYPERLIQUID", "hl-perps").unwrap().code,
+            "edge-hyper-hl-tob"
+        );
+        assert_eq!(
+            &*a.serves("HYPERLIQUID", "xyz-perps").unwrap().code,
+            "edge-hyper-xyz-tob"
+        );
+    }
+
+    #[test]
+    fn a_code_on_rows_of_one_engine_resolves_every_row() {
+        // Two rows on one group code, as a venue's top-of-book and book can be.
+        let base = *reg()
+            .iter()
+            .find(|f| f.code == "edge-kalshi-sports-mbp")
+            .unwrap();
+        let tob = *reg()
+            .iter()
+            .find(|f| f.code == "edge-kalshi-sports-tob")
+            .unwrap();
+        let sibling = Feed {
+            code: base.code,
+            ..tob
+        };
+        assert_eq!(
+            (sibling.venue, sibling.category),
+            (base.venue, base.category)
+        );
+        let registry = [base, sibling];
+        let doc = r#"{ "version": 1, "feeds": [
+            { "code": "edge-kalshi-sports-mbp", "venue": "kalshi", "status": "retired",
+              "reason": "r", "date": "2026-11-30" } ] }"#;
+        let a = parse(doc.as_bytes(), &registry).unwrap();
+        let mut want: Vec<u8> = registry
+            .iter()
+            .flat_map(|r| r.publishers.iter().filter_map(|p| p.channel))
+            .collect();
+        want.sort_unstable();
+        want.dedup();
+        match &a.by_code("edge-kalshi-sports-mbp").unwrap().status {
+            FeedStatus::Retired { channels, .. } => assert_eq!(channels, &want),
+            other => panic!("expected retired, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_code_on_rows_of_two_engines_is_refused() {
+        let hl = *reg()
+            .iter()
+            .find(|f| f.code == "edge-hyper-hl-tob")
+            .unwrap();
+        let xyz = *reg()
+            .iter()
+            .find(|f| f.code == "edge-hyper-xyz-tob")
+            .unwrap();
+        let registry = [
+            hl,
+            Feed {
+                code: hl.code,
+                ..xyz
+            },
+        ];
+        let doc = r#"{ "version": 1, "feeds": [
+            { "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "threshold_ms": 5000,
+              "status": "active" } ] }"#;
+        let e = parse(doc.as_bytes(), &registry).unwrap_err();
+        assert!(
+            matches!(e, AllowlistError::MixedCode(ref c) if c == "edge-hyper-hl-tob"),
+            "got {e:?}"
+        );
     }
 
     #[test]
