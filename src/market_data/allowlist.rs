@@ -45,16 +45,17 @@
 //!
 //! The file's SHA-256 is kept so the running copy can be identified against the one on disk.
 
-use std::collections::HashMap;
-use std::fmt;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    fmt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::ingest::feeds::Feed;
-use crate::ingest::sources;
+use crate::ingest::{feeds::Feed, sources};
 
 /// The only file version this build reads.
 pub const SUPPORTED_VERSION: u32 = 1;
