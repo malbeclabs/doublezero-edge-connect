@@ -508,11 +508,11 @@ impl Drop for ReceiverRegistration {
 }
 
 /// Broadcast a venue-level feed-health transition (PROTOCOL.md `status`): `"down"` when every one of
-/// the venue's quote publishers has gone silent past [`IDLE_REJOIN`], `"ok"` when one recovers.
+/// the venue's quote publishers has gone silent past `IDLE_REJOIN`, `"ok"` when one recovers.
 /// Consumers gray out / restore the upstream source on these. Best-effort (ignored if no subscriber is
-/// connected). Called only from `FeedHealth`'s `on_edge`, i.e. only on a venue-level edge, and with
-/// that lock held — so two receivers can't publish contradictory states out of order. `stale_ms` is
-/// only meaningful on a `down` edge.
+/// connected). Public for ingest drivers outside `drive`; call it only from a [`FeedHealth`]
+/// `on_edge` callback, so each transition is published under the health lock, in aggregate order.
+/// `stale_ms` is only meaningful on a `down` edge.
 ///
 /// `venue` here is the feed **row's** static identity — used only for the health-map lookup above it
 /// and the `dz_feed_up`/`dz_feed_stale_ms` gauges, which stay keyed on the row's `StatusKey` (an
@@ -532,8 +532,8 @@ impl Drop for ReceiverRegistration {
 /// worse, silently overwriting a genuine `down` the other venue's own aggregate just published.
 ///
 /// `status` is the row's [`StatusKey`]: a row that declares its Source ID reports that ID alone,
-/// and its gauges carry it as the `source_id` label (see [`status_targets`]).
-fn emit_status(arbiter: &SharedArbiter, status: StatusKey, up: bool, stale_ms: u64) {
+/// and its gauges carry it as the `source_id` label (see `status_targets`).
+pub fn emit_status(arbiter: &SharedArbiter, status: StatusKey, up: bool, stale_ms: u64) {
     let venue = status.0;
     let state = if up { "ok" } else { "down" };
     let stale_ms = if up { 0 } else { stale_ms };
@@ -1294,13 +1294,14 @@ mod tests {
         let venue = "KALSHI";
         record_revealed(venue, 3);
         let (arbiter, mut rx) = test_arbiter();
-        emit_status(&arbiter, (venue, None), true, 0);
+        emit_status(&arbiter, (venue, None), true, 5_000);
         match &*rx.try_recv().expect("a status was emitted") {
             FeedMessage::Status(s) => {
                 assert_eq!(s.venue.as_ref(), venue);
                 assert_eq!(s.source_name.as_ref(), venue);
                 assert_eq!(s.source_id, 3);
                 assert_eq!(s.state, "ok");
+                assert_eq!(s.stale_ms, 0, "an `ok` edge carries no staleness");
             }
             other => panic!("expected a status, got {other:?}"),
         }
@@ -1533,7 +1534,11 @@ mod tests {
         let (arbiter, mut rx) = test_arbiter();
         emit_status(&arbiter, (row, None), false, 1_234);
         match &*rx.try_recv().expect("the row's own venue still reports") {
-            FeedMessage::Status(s) => assert_eq!(s.venue.as_ref(), "HYPERLIQUID"),
+            FeedMessage::Status(s) => {
+                assert_eq!(s.venue.as_ref(), "HYPERLIQUID");
+                assert_eq!(s.state, "down");
+                assert_eq!(s.stale_ms, 1_234);
+            }
             other => panic!("expected a status, got {other:?}"),
         }
         assert!(
