@@ -129,13 +129,14 @@ pub struct Allowlist {
 }
 
 impl Allowlist {
-    /// The served (non-retired) entry for a registry `(venue, category)`, if any. Every row of one
-    /// `(venue, category)` carries the same venue id, so this answers which id a catalog entry is
-    /// served under; per-row fields such as `status` and `threshold_ms` are [`Self::by_code`]'s.
-    pub fn serves(&self, venue: &str, category: &str) -> Option<&AllowedFeed> {
+    /// The venue id a registry `(venue, category)` is served under, if any entry on it is not
+    /// retired. Only the id: every row of one scope carries the same one, while per-row fields such
+    /// as `status` differ between them and are [`Self::by_code`]'s.
+    pub fn serves(&self, venue: &str, category: &str) -> Option<&Arc<str>> {
         self.feeds
             .iter()
             .find(|f| !f.status.is_retired() && f.registry_scope == Some((venue, category)))
+            .map(|f| &f.venue)
     }
 
     /// The entry for a group code, retired ones included.
@@ -179,6 +180,18 @@ pub enum AllowlistError {
     /// The registry has rows of more than one `(venue, category)` under this code, so the entry
     /// cannot say which engine it names.
     MixedCode(String),
+    /// One venue id names rows of two engines: two registry venues, or two declared Source IDs.
+    SharedVenueId {
+        id: String,
+        codes: (String, String),
+    },
+    /// A retired entry with no registry row writes a `(source_id, category)` a registry row still
+    /// carries, so its native ids would also name that row's live instruments.
+    RetiredScopeInUse {
+        code: String,
+        source_id: u16,
+        category: String,
+    },
     ZeroThreshold(String),
     /// Two entries whose rows share a registry `(venue, category)` name different venue ids.
     SplitVenue {
@@ -227,6 +240,21 @@ impl fmt::Display for AllowlistError {
                 "registry rows under code {c:?} span several (venue, category) pairs; \
                  the allowlist cannot serve one of them alone"
             ),
+            Self::SharedVenueId { id, codes } => write!(
+                f,
+                "allowlist venue id {id:?} names {:?} and {:?}, which are different engines; \
+                 give each engine its own id",
+                codes.0, codes.1
+            ),
+            Self::RetiredScopeInUse {
+                code,
+                source_id,
+                category,
+            } => write!(
+                f,
+                "retired allowlist entry {code:?} writes source_id {source_id} and category \
+                 {category:?}, which a registry row still carries; remove them or correct them"
+            ),
             Self::ZeroThreshold(c) => {
                 write!(f, "allowlist entry {c:?} has threshold_ms 0")
             }
@@ -246,11 +274,20 @@ impl fmt::Display for AllowlistError {
 
 impl std::error::Error for AllowlistError {}
 
+/// Only the version, read leniently first so a newer file is refused for its version rather than
+/// for the fields it added.
+#[derive(Deserialize)]
+struct VersionOnly {
+    version: u32,
+}
+
 /// The file as written. Every level refuses unknown fields.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileDoc {
-    version: u32,
+    /// Checked by [`VersionOnly`]; declared so `deny_unknown_fields` accepts it.
+    #[serde(rename = "version")]
+    _version: u32,
     feeds: Vec<FileEntry>,
 }
 
@@ -294,14 +331,17 @@ pub fn load(path: &Path, registry: &[Feed]) -> Result<Allowlist, AllowlistError>
 /// Validate an allowlist document against the loaded registry rows.
 pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistError> {
     let sha256: [u8; 32] = Sha256::digest(bytes).into();
-    let doc: FileDoc = serde_json::from_slice(bytes).map_err(AllowlistError::Parse)?;
-    if doc.version != SUPPORTED_VERSION {
-        return Err(AllowlistError::UnsupportedVersion(doc.version));
+    let VersionOnly { version } = serde_json::from_slice(bytes).map_err(AllowlistError::Parse)?;
+    if version != SUPPORTED_VERSION {
+        return Err(AllowlistError::UnsupportedVersion(version));
     }
+    let doc: FileDoc = serde_json::from_slice(bytes).map_err(AllowlistError::Parse)?;
 
     let mut feeds = Vec::with_capacity(doc.feeds.len());
     // Registry (venue, category) -> the venue id the first entry on it chose.
     let mut ids: HashMap<(&'static str, &'static str), Arc<str>> = HashMap::new();
+    // And back: venue id -> the first row named by it, with that entry's code.
+    let mut engines: HashMap<Arc<str>, (&Feed, String)> = HashMap::new();
 
     for e in doc.feeds {
         if feeds.iter().any(|f: &AllowedFeed| *f.code == *e.code) {
@@ -338,15 +378,38 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
                     ids.insert(key, venue.clone());
                 }
             }
+            // Different registry venues, or two declared Source IDs, are two engines. Categories
+            // of one undeclared venue may share an id (Kalshi's tickers are unique across them).
+            match engines.get(&venue) {
+                Some((first, first_code))
+                    if first.venue != row.venue
+                        || matches!((first.source_id, row.source_id),
+                                    (Some(a), Some(b)) if a != b) =>
+                {
+                    return Err(AllowlistError::SharedVenueId {
+                        id: e.venue,
+                        codes: (first_code.clone(), e.code),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    engines.insert(venue.clone(), (*row, e.code.clone()));
+                }
+            }
         }
-        feeds.push(entry(e, venue, &rows)?);
+        feeds.push(entry(e, venue, &rows, registry)?);
     }
     Ok(Allowlist { feeds, sha256 })
 }
 
 /// Validate one entry's status and the fields that depend on it.
 /// `rows` are the registry rows under the entry's code, all of one `(venue, category)`.
-fn entry(e: FileEntry, venue: Arc<str>, rows: &[&Feed]) -> Result<AllowedFeed, AllowlistError> {
+fn entry(
+    e: FileEntry,
+    venue: Arc<str>,
+    rows: &[&Feed],
+    registry: &[Feed],
+) -> Result<AllowedFeed, AllowlistError> {
     let row = rows.first().copied();
     let code = e.code;
     let missing = |field| AllowlistError::MissingField {
@@ -427,6 +490,20 @@ fn entry(e: FileEntry, venue: Arc<str>, rows: &[&Feed]) -> Result<AllowedFeed, A
                         code,
                         category: category.clone(),
                     });
+                }
+                if let (Some(source_id), Some(category)) = (e.source_id, e.category.as_ref()) {
+                    let live = registry.iter().any(|r| {
+                        r.category == category
+                            && (r.source_id == Some(source_id)
+                                || sources::source_ids_of(r.venue).contains(&source_id))
+                    });
+                    if live {
+                        return Err(AllowlistError::RetiredScopeInUse {
+                            code,
+                            source_id,
+                            category: category.clone(),
+                        });
+                    }
                 }
             }
             FeedStatus::Retired {
@@ -571,11 +648,11 @@ mod tests {
     fn serves_finds_a_non_retired_feed_by_registry_venue_and_category() {
         let a = ok(EXAMPLE);
         assert_eq!(
-            &*a.serves("HYPERLIQUID", "hl-perps").unwrap().venue,
+            &**a.serves("HYPERLIQUID", "hl-perps").unwrap(),
             "hyperliquid"
         );
         assert_eq!(
-            &*a.serves("HYPERLIQUID", "xyz-perps").unwrap().venue,
+            &**a.serves("HYPERLIQUID", "xyz-perps").unwrap(),
             "hyperliquid-xyz"
         );
         assert!(a.serves("PHOENIX", "perps").is_none());
@@ -844,12 +921,12 @@ mod tests {
         a.feeds.reverse();
         a.feeds.retain(|f| &*f.code != "edge-hyper-hl-mbo");
         assert_eq!(
-            &*a.serves("HYPERLIQUID", "hl-perps").unwrap().code,
-            "edge-hyper-hl-tob"
+            &**a.serves("HYPERLIQUID", "hl-perps").unwrap(),
+            "hyperliquid"
         );
         assert_eq!(
-            &*a.serves("HYPERLIQUID", "xyz-perps").unwrap().code,
-            "edge-hyper-xyz-tob"
+            &**a.serves("HYPERLIQUID", "xyz-perps").unwrap(),
+            "hyperliquid-xyz"
         );
     }
 
@@ -912,6 +989,70 @@ mod tests {
         let e = parse(doc.as_bytes(), &registry).unwrap_err();
         assert!(
             matches!(e, AllowlistError::MixedCode(ref c) if c == "edge-hyper-hl-tob"),
+            "got {e:?}"
+        );
+    }
+
+    #[test]
+    fn one_venue_id_on_two_registry_venues_is_refused() {
+        let e = err(r#"{ "version": 1, "feeds": [
+            { "code": "edge-hyper-hl-tob", "venue": "x", "threshold_ms": 5000, "status": "active" },
+            { "code": "edge-phoenix-tob", "venue": "x", "threshold_ms": 5000, "status": "active" } ] }"#);
+        assert!(
+            matches!(e, AllowlistError::SharedVenueId { .. }),
+            "got {e:?}"
+        );
+    }
+
+    #[test]
+    fn one_venue_id_on_two_declared_source_ids_is_refused() {
+        // Binance's USD-M and spot rows share the name and declare Source IDs 6 and 8.
+        let e = err(r#"{ "version": 1, "feeds": [
+            { "code": "edge-binance-usdsm-tob", "venue": "binance", "threshold_ms": 5000,
+              "status": "active" },
+            { "code": "edge-binance-spot-tob", "venue": "binance", "threshold_ms": 5000,
+              "status": "active" } ] }"#);
+        assert!(
+            matches!(e, AllowlistError::SharedVenueId { .. }),
+            "got {e:?}"
+        );
+    }
+
+    #[test]
+    fn categories_of_one_undeclared_venue_may_share_an_id() {
+        let a = ok(r#"{ "version": 1, "feeds": [
+            { "code": "edge-kalshi-perps-tob", "venue": "kalshi", "threshold_ms": 5000,
+              "status": "active" },
+            { "code": "edge-kalshi-sports-mbp", "venue": "kalshi", "threshold_ms": 5000,
+              "status": "active" } ] }"#);
+        assert_eq!(a.feeds.len(), 2);
+    }
+
+    #[test]
+    fn a_rowless_retired_entry_cannot_claim_a_registry_rows_scope() {
+        let row = reg()
+            .iter()
+            .find(|f| f.code == "edge-binance-spot-tob")
+            .unwrap();
+        let doc = format!(
+            r#"{{ "version": 1, "feeds": [
+                {{ "code": "edge-gone-tob", "venue": "other", "status": "retired",
+                   "reason": "r", "date": "2026-10-01",
+                   "source_id": {}, "category": "{}" }} ] }}"#,
+            row.source_id.unwrap(),
+            row.category
+        );
+        assert!(
+            matches!(err(&doc), AllowlistError::RetiredScopeInUse { .. }),
+            "doc {doc}"
+        );
+    }
+
+    #[test]
+    fn a_newer_version_is_refused_for_its_version_whatever_it_adds() {
+        let e = err(r#"{ "version": 2, "feeds": [], "new": 1 }"#);
+        assert!(
+            matches!(e, AllowlistError::UnsupportedVersion(2)),
             "got {e:?}"
         );
     }
