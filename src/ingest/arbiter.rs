@@ -4328,6 +4328,19 @@ mod tests {
         assert!(!f.admit("BTC", 1000, 1, 9, 0).emitted());
     }
 
+    /// A non-leader's copies interleaved with the leader's A, B, A are dropped, even the A′ that
+    /// differs from the leader's last content.
+    #[test]
+    fn quote_leader_return_survives_an_interleaved_non_leader() {
+        let (a, b) = (1u8, 2u8);
+        let mut f: StalenessFloor<&str, u8, u8> = StalenessFloor::default();
+        assert!(f.admit("BTC", 1000, 1, a, 0).emitted());
+        assert!(!f.admit("BTC", 1000, 2, b, 0).emitted());
+        assert!(f.admit("BTC", 1000, 2, a, 0).emitted());
+        assert!(!f.admit("BTC", 1000, 1, b, 0).emitted());
+        assert!(f.admit("BTC", 1000, 1, a, 0).emitted());
+    }
+
     /// A new tick's first cross-publisher follower is reported as a `Contest` with the lead time;
     /// later followers of the same tick drop silently (one contest sample per tick).
     #[test]

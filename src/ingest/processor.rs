@@ -332,7 +332,8 @@ fn remove_instrument(
 
 /// Top-of-Book & Trades processor: drives the reference-data state machine on the refdata feed
 /// and emits normalized quotes (gated per-instrument on a known definition) on the market-data
-/// feed. Holds the per-channel sequence tracker used to drop stale/out-of-order quote datagrams.
+/// feed. Holds the per-channel sequence tracker used to drop stale/out-of-order and redelivered
+/// quote datagrams.
 pub struct TobProcessor {
     /// Per-publisher reference-data state (see [`PerPublisher`]).
     state: PerPublisher<InstrumentDefinition>,
@@ -342,6 +343,8 @@ pub struct TobProcessor {
     warned_invalid_manifest: bool,
     /// Rate limit for the per-datagram decode-error warning.
     decode_warn: WarnRateLimit,
+    /// Rate limit for the warning on a datagram that repeats its channel's last sequence.
+    duplicate_warn: WarnRateLimit,
     /// Whether this receiver currently owns its venue's tape. A runtime flag, not a static one: a
     /// venue's rows are separately subscription-gated, so which of them serves the tape is the
     /// reconciler's decision and moves without respawning this task (see [`TapeOwner`]).
@@ -388,6 +391,7 @@ impl TobProcessor {
             seq: PublisherSeq::default(),
             warned_invalid_manifest: false,
             decode_warn: WarnRateLimit::default(),
+            duplicate_warn: WarnRateLimit::default(),
             tape,
             seq_events: SeqEvents::default(),
             revealed: HashMap::new(),
@@ -566,14 +570,27 @@ impl DatagramProcessor for TobProcessor {
             );
             self.seq_events.record(ctx.venue, ctx.category, &check);
             match check {
-                SeqCheck::Stale | SeqCheck::Duplicate => {
+                SeqCheck::Stale => {
                     debug!(
                         venue = ctx.venue,
                         channel = header.channel_id,
                         sequence = header.sequence,
-                        ?check,
-                        "dropping a stale or redelivered quote datagram"
+                        "dropping stale/out-of-order quote datagram (sequence below last seen)"
                     );
+                    false
+                }
+                SeqCheck::Duplicate => {
+                    if let Some(suppressed) = self.duplicate_warn.allow() {
+                        warn!(
+                            venue = ctx.venue,
+                            channel = header.channel_id,
+                            sequence = header.sequence,
+                            suppressed,
+                            "dropped a quote datagram repeating its channel's last sequence: a \
+                             redelivery, or a publisher reusing sequence numbers and losing that \
+                             datagram's quotes and trades"
+                        );
+                    }
                     false
                 }
                 SeqCheck::Reset => {
@@ -586,7 +603,9 @@ impl DatagramProcessor for TobProcessor {
                     );
                     // A new publisher era, whether or not its `ChannelReset` reached us: quotes
                     // from the old one must not stand in for live ones. This datagram's own quotes
-                    // are processed below, after the drop.
+                    // are processed below, after the drop. A datagram of the previous era reordered
+                    // behind this one reads as `Reset` too, so within one tick its older quote can
+                    // still follow a newer one out.
                     self.forget_channel_quotes(ctx, header.channel_id);
                     true
                 }

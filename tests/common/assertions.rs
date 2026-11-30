@@ -48,7 +48,8 @@ pub fn instrument_before_price(msgs: &[Value]) {
 ///
 /// **Quotes and depth: consecutive, not per tick.** A book can return to an earlier state within
 /// one `source_ts` (A, B, A) and the arbiter emits that return, so only a repeat of the message
-/// before it is a duplicate.
+/// before it is a duplicate. A redelivered two-quote datagram (A, B, A, B) therefore passes, as a
+/// book going A, B, A, B would: `a_redelivered_two_quote_datagram_collapses` pins its gate on input.
 ///
 /// **Key design — business-content only, BY DESIGN.** Per-receipt timestamps
 /// (`recv_ts_ns`, `kernel_rx_ts_ns`, `ws_send_ts_ns`) are deliberately excluded.

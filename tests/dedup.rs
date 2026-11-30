@@ -430,6 +430,87 @@ fn duplicate_multicast_quote_packet_collapses() {
     );
 }
 
+/// The redelivery the sequence gate exists for, which no captured datagram has the shape of: two
+/// quotes for one instrument, whose second copy the floor would emit again. Each two consecutive
+/// mktdata datagrams of one publisher are packed into one and every packed datagram is delivered
+/// twice: the emitted quotes must equal one delivery's.
+#[test]
+fn a_redelivered_two_quote_datagram_collapses() {
+    let recs = read_combined("tests/fixtures/tob_btc_dual.combined.bin");
+    let pub_ip = recs
+        .iter()
+        .find(|(_ip, role, _)| *role == 1)
+        .map(|(ip, _, _)| *ip)
+        .expect("fixture has mktdata");
+    // Packed under the first datagram's header, so the sequence still rises.
+    let mut packed = Vec::new();
+    let mut held: Option<Vec<u8>> = None;
+    for (ip, role, datagram) in &recs {
+        if *role == 0 {
+            packed.push((*ip, 0, datagram.clone()));
+        } else if *ip == pub_ip {
+            match held.take() {
+                None => held = Some(datagram.clone()),
+                Some(mut first) => {
+                    first[20] += datagram[20]; // Msg Count
+                    first.extend_from_slice(&datagram[24..]);
+                    let len = first.len() as u16;
+                    first[22..24].copy_from_slice(&len.to_le_bytes()); // Frame Length
+                    packed.push((*ip, 1, first));
+                }
+            }
+        }
+    }
+    // Only two differing quotes for one instrument at one tick need the gate: the floor collapses
+    // any other repeat.
+    let exercising = packed
+        .iter()
+        .filter(|(_, role, _)| *role == 1)
+        .filter(|(_, _, d)| {
+            let (_h, msgs) = codec::decode_datagram(d).expect("packed datagram decodes");
+            let quotes: Vec<_> = msgs
+                .iter()
+                .filter_map(|m| match m {
+                    codec::Message::Quote(q) => Some(q),
+                    _ => None,
+                })
+                .collect();
+            quotes.windows(2).any(|w| {
+                let content = |q: &codec::Quote| {
+                    (
+                        q.bid_price_raw,
+                        q.bid_qty_raw,
+                        q.ask_price_raw,
+                        q.ask_qty_raw,
+                    )
+                };
+                w[0].instrument_id == w[1].instrument_id
+                    && w[0].source_ts == w[1].source_ts
+                    && content(w[0]) != content(w[1])
+            })
+        })
+        .count();
+    assert!(exercising > 0, "no packed datagram needs the sequence gate");
+
+    let mut doubled = Vec::new();
+    for r in &packed {
+        doubled.push(r.clone());
+        if r.1 == 1 {
+            doubled.push(r.clone());
+        }
+    }
+    let quotes = |msgs: Vec<Value>| -> Vec<Value> {
+        msgs.into_iter().filter(|m| m["type"] == "quote").collect()
+    };
+    let single = quotes(replay(&packed));
+    assert!(!single.is_empty(), "packed feed emitted no quotes");
+    assert_eq!(
+        single,
+        quotes(replay(&doubled)),
+        "delivering every packed datagram twice changed the emitted quotes"
+    );
+}
+
 /// Cross-publisher duplicate at the packet level: replay one publisher, then replay it with each
 /// mktdata datagram **also** delivered from a second publisher IP (a mirror of the same feed). The
 /// leader (first to open each tick) wins and the mirror is a non-leader no-op, so the emitted quote
