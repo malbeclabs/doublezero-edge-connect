@@ -145,8 +145,10 @@ class DataSourceTest(unittest.IsolatedAsyncioTestCase):
         self.tasks.append(asyncio.ensure_future(ds.listen_for_subscriptions()))
 
     async def reconnected(self, ds, connections=2):
-        # Subscriptions are answered after the connection's replay, so their replays are in by then.
-        await until(lambda: self.stub.connections == connections and ("BTC", "trade") in ds._live, timeout=10)
+        # Subscriptions are answered after the connection's replay, so their replays are in by then. `_live`
+        # holds the previous connection's answers until the client connects again.
+        await until(lambda: self.stub.connections == connections and ds._client.connected
+                    and ("BTC", "trade") in ds._live, timeout=10)
 
     async def test_first_book_comes_from_the_replay_then_diffs_and_trades_follow(self):
         book = await self.start_tracker(self.data_source())
