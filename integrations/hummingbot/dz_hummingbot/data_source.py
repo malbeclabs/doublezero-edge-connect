@@ -285,13 +285,14 @@ class DoubleZeroOrderBookDataSource(OrderBookTrackerDataSource):
             elif msg["last"] and self._assembler.is_withdrawn(key) and self._servable(key):
                 bids, asks = self._assembler.restore(key)
                 self._send_diff(trading_pair, bids, asks, msg.get("source_ts_ns", 0))
-        elif served is not None and served not in markets and self._catalog_read_at and self._servable(key):
-            # The served market was not in this connection's catalog and this one now carries the symbol.
+        elif (served is not None and (served not in markets or key[0] == served[0])
+              and self._catalog_read_at and self._servable(key)):
+            # The served market is not in this connection's catalog, or was renumbered, which keeps the Source ID.
             self.logger().warning(f"edge-connect now serves {symbol!r} as {key}; {trading_pair} follows it from {served}")
             bids, asks = self._assembler.replace(served, key)
             self._served[trading_pair] = key
             self._send_diff(trading_pair, bids, asks, msg.get("source_ts_ns", 0))
-        elif served is not None and new_market:
+        elif served is not None and new_market and key[0] != served[0]:
             self.logger().error(f"edge-connect also serves {symbol!r} as {key}; {trading_pair} stays on {served}")
 
     def _send_diff(self, trading_pair: str, bids: List[Level], asks: List[Level], source_ts_ns: int):

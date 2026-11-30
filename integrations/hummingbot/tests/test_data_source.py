@@ -333,6 +333,25 @@ class DataSourceTest(unittest.IsolatedAsyncioTestCase):
         await self.stub.push(order_book("BTC", [order("ask", 99.0, 1.0, 3)], instrument_id=9))
         await until(lambda: levels(book.ask_entries()) == [(98.0, 2.0), (99.0, 1.0)])
 
+    async def test_a_market_renumbered_on_the_connection_is_followed(self):
+        book = await self.start_tracker(self.data_source())
+
+        await self.stub.push(order_book("BTC", [CLEAR, order("bid", 97.0, 1.0, 1)], instrument_id=9),
+                             order_book("BTC", [order("ask", 98.0, 2.0, 2)], instrument_id=9))
+
+        await until(lambda: levels(book.ask_entries()) == [(98.0, 2.0)])
+        self.assertEqual(levels(book.bid_entries()), [(97.0, 1.0)])
+
+    async def test_another_source_ids_market_under_the_symbol_is_not_followed(self):
+        book = await self.start_tracker(self.data_source())
+
+        await self.stub.push(order_book("BTC", [CLEAR, order("bid", 1.0, 1.0, 1)], source_id=7),
+                             order_book("BTC", [order("ask", 2.0, 1.0, 2)], source_id=7),
+                             order_book("BTC", [order("ask", 102.0, 4.0, 5)]))
+
+        await until(lambda: levels(book.ask_entries()) == [(101.0, 1.5), (102.0, 4.0)])
+        self.assertEqual(levels(book.bid_entries()), [(99.0, 5.0), (100.0, 3.0)])
+
     async def test_other_venues_and_symbols_are_ignored(self):
         self.stub.catalog.append(dict(BTC_BOOK, source_name="PHOENIX", venue="PHOENIX", instrument_id=3,
                                       changes=[CLEAR, order("bid", 1.0, 1.0, 1)]))
