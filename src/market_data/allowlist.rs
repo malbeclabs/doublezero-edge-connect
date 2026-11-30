@@ -29,8 +29,12 @@
 //!   URL. **One id per engine**: the registry files several engines under one name (Hyperliquid's
 //!   native perps and each builder DEX are all `HYPERLIQUID`), and one shared id would make every
 //!   symbol the engines have in common ambiguous for good. So every row of one registry
-//!   `(venue, category)` must carry the same id, and different categories may carry different
-//!   ones.
+//!   `(venue, category)` must carry the same id, and two scopes may share one only when both
+//!   resolve to the same single Source ID (a row's declared one, else the only ID its venue name
+//!   has): Kalshi's categories, all ID 3, may; Hyperliquid's native perps and builder DEX may not.
+//! - **The registry `(venue, category)` is the unit that is served**, not the code: the catalog is
+//!   keyed by it, so listing any served row of a scope serves the scope's instruments, whichever
+//!   row carries them. A scope's entries must therefore agree on being retired or not.
 //! - `quote_currency` and `asset_class` are optional and come only from here; the wire does not
 //!   state them reliably. `threshold_ms` is the freshness threshold and is required on a served
 //!   entry. `retry_after_s` (default 5) is what a cold channel's instruments send in
@@ -180,9 +184,13 @@ pub enum AllowlistError {
     /// The registry has rows of more than one `(venue, category)` under this code, so the entry
     /// cannot say which engine it names.
     MixedCode(String),
-    /// One venue id names rows of two engines: two registry venues, or two declared Source IDs.
+    /// One venue id names two scopes that do not resolve to the same single Source ID.
     SharedVenueId {
         id: String,
+        codes: (String, String),
+    },
+    /// A scope has both retired and served entries; it is served or retired as a whole.
+    MixedScopeStatus {
         codes: (String, String),
     },
     /// A retired entry with no registry row writes a `(source_id, category)` a registry row still
@@ -244,6 +252,12 @@ impl fmt::Display for AllowlistError {
                 f,
                 "allowlist venue id {id:?} names {:?} and {:?}, which are different engines; \
                  give each engine its own id",
+                codes.0, codes.1
+            ),
+            Self::MixedScopeStatus { codes } => write!(
+                f,
+                "allowlist entries {:?} and {:?} carry one registry venue and category, but only \
+                 one is retired; retire both or neither",
                 codes.0, codes.1
             ),
             Self::RetiredScopeInUse {
@@ -338,10 +352,10 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
     let doc: FileDoc = serde_json::from_slice(bytes).map_err(AllowlistError::Parse)?;
 
     let mut feeds = Vec::with_capacity(doc.feeds.len());
-    // Registry (venue, category) -> the venue id the first entry on it chose.
-    let mut ids: HashMap<(&'static str, &'static str), Arc<str>> = HashMap::new();
-    // And back: venue id -> the first row named by it, with that entry's code.
-    let mut engines: HashMap<Arc<str>, (&Feed, String)> = HashMap::new();
+    // Registry scope -> the venue id, retirement and code of the first entry on it.
+    let mut scopes: HashMap<Scope, (Arc<str>, bool, String)> = HashMap::new();
+    // Venue id -> per scope named by it, its resolved Source ID and the first entry's code.
+    let mut engines: HashMap<Arc<str>, Vec<(Option<u16>, String)>> = HashMap::new();
 
     for e in doc.feeds {
         if feeds.iter().any(|f: &AllowedFeed| *f.code == *e.code) {
@@ -364,36 +378,37 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
         }
         let venue: Arc<str> = e.venue.as_str().into();
         if let Some(row) = rows.first() {
-            let key = (row.venue, row.category);
-            match ids.get(&key) {
-                Some(id) if **id != *venue => {
+            let scope = (row.venue, row.category);
+            let retired = e.status == FileStatus::Retired;
+            match scopes.get(&scope) {
+                Some((id, _, _)) if **id != *venue => {
                     return Err(AllowlistError::SplitVenue {
                         registry_venue: row.venue.to_owned(),
                         category: row.category.to_owned(),
                         ids: (id.to_string(), e.venue),
                     });
                 }
-                Some(_) => {}
-                None => {
-                    ids.insert(key, venue.clone());
-                }
-            }
-            // Different registry venues, or two declared Source IDs, are two engines. Categories
-            // of one undeclared venue may share an id (Kalshi's tickers are unique across them).
-            match engines.get(&venue) {
-                Some((first, first_code))
-                    if first.venue != row.venue
-                        || matches!((first.source_id, row.source_id),
-                                    (Some(a), Some(b)) if a != b) =>
-                {
-                    return Err(AllowlistError::SharedVenueId {
-                        id: e.venue,
-                        codes: (first_code.clone(), e.code),
+                Some((_, was_retired, first)) if *was_retired != retired => {
+                    return Err(AllowlistError::MixedScopeStatus {
+                        codes: (first.clone(), e.code),
                     });
                 }
                 Some(_) => {}
                 None => {
-                    engines.insert(venue.clone(), (*row, e.code.clone()));
+                    scopes.insert(scope, (venue.clone(), retired, e.code.clone()));
+                    let engine = engine_id(row);
+                    let named = engines.entry(venue.clone()).or_default();
+                    // Checked against every scope already under the id, so order cannot matter.
+                    if let Some((_, other)) = named
+                        .iter()
+                        .find(|(id, _)| engine.is_none() || *id != engine)
+                    {
+                        return Err(AllowlistError::SharedVenueId {
+                            id: e.venue,
+                            codes: (other.clone(), e.code),
+                        });
+                    }
+                    named.push((engine, e.code.clone()));
                 }
             }
         }
@@ -464,16 +479,7 @@ fn entry(
             // The rows win while they exist; the written parts stand in once they have left the
             // registry, or where the rows cannot say (an undeclared Source ID shared by two
             // engines, rows that disagree on one, a flat row whose publishers carry no channel).
-            let resolved: Vec<Option<u16>> = rows
-                .iter()
-                .map(|r| {
-                    r.source_id
-                        .or_else(|| match sources::source_ids_of(r.venue)[..] {
-                            [one] => Some(one),
-                            _ => None,
-                        })
-                })
-                .collect();
+            let resolved: Vec<Option<u16>> = rows.iter().map(|r| engine_id(r)).collect();
             let row_source = match resolved.first() {
                 Some(&first) if resolved.iter().all(|s| *s == first) => first,
                 _ => None,
@@ -539,6 +545,19 @@ fn entry(
         status,
         registry_scope: row.map(|r| (r.venue, r.category)),
     })
+}
+
+/// A registry `(venue, category)`.
+type Scope = (&'static str, &'static str);
+
+/// The Source ID a row's engine has: its declared one, else the only one its venue name has.
+/// `None` where the name carries several and the row declares none.
+fn engine_id(row: &Feed) -> Option<u16> {
+    row.source_id
+        .or_else(|| match sources::source_ids_of(row.venue)[..] {
+            [one] => Some(one),
+            _ => None,
+        })
 }
 
 /// Lowercase `[a-z0-9-]`, 1 to [`MAX_VENUE_ID_LEN`] characters.
@@ -1014,6 +1033,65 @@ mod tests {
               "status": "active" } ] }"#);
         assert!(
             matches!(e, AllowlistError::SharedVenueId { .. }),
+            "got {e:?}"
+        );
+    }
+
+    #[test]
+    fn one_venue_id_on_two_engines_of_one_name_is_refused_in_either_order() {
+        // Native perps (ID 1) and the XYZ builder DEX (ID 7): neither row declares an ID and the
+        // name carries both, so they cannot be shown to be one engine.
+        let hl = r#"{ "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "threshold_ms": 5000,
+                      "status": "active" }"#;
+        let xyz = r#"{ "code": "edge-hyper-xyz-tob", "venue": "hyperliquid", "threshold_ms": 5000,
+                       "status": "active" }"#;
+        for (a, b) in [(hl, xyz), (xyz, hl)] {
+            let doc = format!(r#"{{ "version": 1, "feeds": [ {a}, {b} ] }}"#);
+            assert!(
+                matches!(err(&doc), AllowlistError::SharedVenueId { .. }),
+                "doc {doc}"
+            );
+        }
+    }
+
+    #[test]
+    fn undeclared_rows_of_a_name_with_two_ids_cannot_share_an_id() {
+        // As the hosted registry has Binance: both rows without a declared Source ID.
+        let usdsm = Feed {
+            source_id: None,
+            ..*reg()
+                .iter()
+                .find(|f| f.code == "edge-binance-usdsm-tob")
+                .unwrap()
+        };
+        let spot = Feed {
+            source_id: None,
+            ..*reg()
+                .iter()
+                .find(|f| f.code == "edge-binance-spot-tob")
+                .unwrap()
+        };
+        let doc = r#"{ "version": 1, "feeds": [
+            { "code": "edge-binance-usdsm-tob", "venue": "binance", "threshold_ms": 5000,
+              "status": "active" },
+            { "code": "edge-binance-spot-tob", "venue": "binance", "threshold_ms": 5000,
+              "status": "active" } ] }"#;
+        let e = parse(doc.as_bytes(), &[usdsm, spot]).unwrap_err();
+        assert!(
+            matches!(e, AllowlistError::SharedVenueId { .. }),
+            "got {e:?}"
+        );
+    }
+
+    #[test]
+    fn a_scope_cannot_be_partly_retired() {
+        let e = err(r#"{ "version": 1, "feeds": [
+            { "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "threshold_ms": 5000,
+              "status": "active" },
+            { "code": "edge-hyper-hl-mbo", "venue": "hyperliquid", "status": "retired",
+              "reason": "r", "date": "2026-11-30" } ] }"#);
+        assert!(
+            matches!(e, AllowlistError::MixedScopeStatus { .. }),
             "got {e:?}"
         );
     }
