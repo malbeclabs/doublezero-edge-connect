@@ -34,7 +34,7 @@
 //!   has): Kalshi's categories, all ID 3, may; Hyperliquid's native perps and builder DEX may not.
 //! - **The registry `(venue, category)` is the unit that is served**, not the code: the catalog is
 //!   keyed by it, so listing any served row of a scope serves the scope's instruments, whichever
-//!   row carries them. A scope's entries must therefore agree on being retired or not.
+//!   row carries them. A scope's entries must therefore have the same status, date and reason.
 //! - `quote_currency` and `asset_class` are optional and come only from here; the wire does not
 //!   state them reliably. `threshold_ms` is the freshness threshold and is required on a served
 //!   entry. `retry_after_s` (default 5) is what a cold channel's instruments send in
@@ -189,7 +189,7 @@ pub enum AllowlistError {
         id: String,
         codes: (String, String),
     },
-    /// A scope has both retired and served entries; it is served or retired as a whole.
+    /// A scope's entries disagree on status (or a date or reason); it is served as a whole.
     MixedScopeStatus {
         codes: (String, String),
     },
@@ -256,8 +256,8 @@ impl fmt::Display for AllowlistError {
             ),
             Self::MixedScopeStatus { codes } => write!(
                 f,
-                "allowlist entries {:?} and {:?} carry one registry venue and category, but only \
-                 one is retired; retire both or neither",
+                "allowlist entries {:?} and {:?} carry one registry venue and category but \
+                 different statuses; give them the same status, date and reason",
                 codes.0, codes.1
             ),
             Self::RetiredScopeInUse {
@@ -352,8 +352,8 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
     let doc: FileDoc = serde_json::from_slice(bytes).map_err(AllowlistError::Parse)?;
 
     let mut feeds = Vec::with_capacity(doc.feeds.len());
-    // Registry scope -> the venue id, retirement and code of the first entry on it.
-    let mut scopes: HashMap<Scope, (Arc<str>, bool, String)> = HashMap::new();
+    // Registry scope -> the venue id, status and code of the first entry on it.
+    let mut scopes: HashMap<Scope, (Arc<str>, FeedStatus, String)> = HashMap::new();
     // Venue id -> per scope named by it, its resolved Source ID and the first entry's code.
     let mut engines: HashMap<Arc<str>, Vec<(Option<u16>, String)>> = HashMap::new();
 
@@ -377,25 +377,27 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
             return Err(AllowlistError::MixedCode(e.code));
         }
         let venue: Arc<str> = e.venue.as_str().into();
+        let (code, id) = (e.code.clone(), e.venue.clone());
+        let allowed = entry(e, venue.clone(), &rows, registry)?;
         if let Some(row) = rows.first() {
             let scope = (row.venue, row.category);
-            let retired = e.status == FileStatus::Retired;
+            let state = scope_state(&allowed.status);
             match scopes.get(&scope) {
-                Some((id, _, _)) if **id != *venue => {
+                Some((first_id, _, _)) if **first_id != *venue => {
                     return Err(AllowlistError::SplitVenue {
                         registry_venue: row.venue.to_owned(),
                         category: row.category.to_owned(),
-                        ids: (id.to_string(), e.venue),
+                        ids: (first_id.to_string(), id),
                     });
                 }
-                Some((_, was_retired, first)) if *was_retired != retired => {
+                Some((_, first_state, first)) if *first_state != state => {
                     return Err(AllowlistError::MixedScopeStatus {
-                        codes: (first.clone(), e.code),
+                        codes: (first.clone(), code),
                     });
                 }
                 Some(_) => {}
                 None => {
-                    scopes.insert(scope, (venue.clone(), retired, e.code.clone()));
+                    scopes.insert(scope, (venue.clone(), state, code.clone()));
                     let engine = engine_id(row);
                     let named = engines.entry(venue.clone()).or_default();
                     // Checked against every scope already under the id, so order cannot matter.
@@ -404,15 +406,15 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
                         .find(|(id, _)| engine.is_none() || *id != engine)
                     {
                         return Err(AllowlistError::SharedVenueId {
-                            id: e.venue,
-                            codes: (other.clone(), e.code),
+                            id,
+                            codes: (other.clone(), code),
                         });
                     }
-                    named.push((engine, e.code.clone()));
+                    named.push((engine, code));
                 }
             }
         }
-        feeds.push(entry(e, venue, &rows, registry)?);
+        feeds.push(allowed);
     }
     Ok(Allowlist { feeds, sha256 })
 }
@@ -550,6 +552,22 @@ fn entry(
 /// A registry `(venue, category)`.
 type Scope = (&'static str, &'static str);
 
+/// What a scope's entries must agree on: the status with a retired entry's per-code former
+/// instruments and native-id parts left out, since those differ between a scope's rows.
+fn scope_state(status: &FeedStatus) -> FeedStatus {
+    match status {
+        FeedStatus::Retired { reason, date, .. } => FeedStatus::Retired {
+            reason: reason.clone(),
+            date: date.clone(),
+            instruments: Vec::new(),
+            source_id: None,
+            category: None,
+            channels: Vec::new(),
+        },
+        other => other.clone(),
+    }
+}
+
 /// The Source ID a row's engine has: its declared one, else the only one its venue name has.
 /// `None` where the name carries several and the row declares none.
 fn engine_id(row: &Feed) -> Option<u16> {
@@ -618,10 +636,10 @@ mod tests {
           "quote_currency": "USDC", "threshold_ms": 5000, "status": "active",
           "example_symbol": "BTC" },
         { "code": "edge-hyper-hl-mbo", "venue": "hyperliquid",
+          "quote_currency": "USDC", "threshold_ms": 5000, "status": "active" },
+        { "code": "edge-hyper-xyz-tob", "venue": "hyperliquid-xyz",
           "quote_currency": "USDC", "threshold_ms": 5000, "status": "retiring",
           "date": "2026-12-15" },
-        { "code": "edge-hyper-xyz-tob", "venue": "hyperliquid-xyz",
-          "quote_currency": "USDC", "threshold_ms": 5000, "status": "active" },
         { "code": "edge-example-tob", "venue": "example", "status": "retired",
           "reason": "rights withdrawn", "date": "2026-11-30", "instruments": ["ABC", "DEF"],
           "source_id": 7, "category": "example", "channels": [1, 2] }
@@ -639,9 +657,13 @@ mod tests {
         assert_eq!(tob.example_symbol.as_deref(), Some("BTC"));
         assert_eq!(tob.asset_class, None);
         assert_eq!(tob.status, FeedStatus::Active);
-        let mbo = a.by_code("edge-hyper-hl-mbo").unwrap();
         assert_eq!(
-            mbo.status,
+            a.by_code("edge-hyper-hl-mbo").unwrap().status,
+            FeedStatus::Active
+        );
+        let xyz = a.by_code("edge-hyper-xyz-tob").unwrap();
+        assert_eq!(
+            xyz.status,
             FeedStatus::Retiring {
                 date: "2026-12-15".into()
             }
@@ -1094,6 +1116,44 @@ mod tests {
             matches!(e, AllowlistError::MixedScopeStatus { .. }),
             "got {e:?}"
         );
+    }
+
+    #[test]
+    fn a_scopes_entries_must_share_one_status() {
+        let tob = r#"{ "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "threshold_ms": 5000,
+                       "status": "active" }"#;
+        for mbo in [
+            r#""status": "halted""#,
+            r#""status": "retiring", "date": "2026-12-15""#,
+        ] {
+            let doc = format!(
+                r#"{{ "version": 1, "feeds": [ {tob},
+                    {{ "code": "edge-hyper-hl-mbo", "venue": "hyperliquid", "threshold_ms": 5000,
+                       {mbo} }} ] }}"#
+            );
+            assert!(
+                matches!(err(&doc), AllowlistError::MixedScopeStatus { .. }),
+                "mbo {mbo}"
+            );
+        }
+        let retiring = |code: &str, date: &str| {
+            format!(
+                r#"{{ "code": "{code}", "venue": "hyperliquid", "threshold_ms": 5000,
+                      "status": "retiring", "date": "{date}" }}"#
+            )
+        };
+        let doc = |d2: &str| {
+            format!(
+                r#"{{ "version": 1, "feeds": [ {}, {} ] }}"#,
+                retiring("edge-hyper-hl-tob", "2026-12-15"),
+                retiring("edge-hyper-hl-mbo", d2)
+            )
+        };
+        assert!(matches!(
+            err(&doc("2026-12-31")),
+            AllowlistError::MixedScopeStatus { .. }
+        ));
+        ok(&doc("2026-12-15"));
     }
 
     #[test]
