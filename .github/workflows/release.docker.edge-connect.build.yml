@@ -209,9 +209,16 @@ jobs:
               pinned="${IMAGE}:${MOVING}-${safe}"
             fi
             # A version names one commit: refuse to move it, but let a re-run of that commit through.
-            if published="$(docker buildx imagetools inspect --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}' "$pinned" 2>/dev/null)" \
-              && [ "$published" != "$SHA" ]; then
-              echo "::error::$pinned is already published from ${published:-another commit}"
+            # Only the registry's "not found" means unpublished; any other failure refuses.
+            err="$(mktemp)"
+            if published="$(docker buildx imagetools inspect --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}' "$pinned" 2>"$err")"; then
+              if [ "$published" != "$SHA" ]; then
+                echo "::error::$pinned is already published from ${published:-another commit}"
+                exit 1
+              fi
+            elif ! grep -qF -- "$pinned: not found" "$err"; then
+              cat "$err" >&2
+              echo "::error::cannot tell whether $pinned is already published"
               exit 1
             fi
             tags="${tags}"$'\n'"${pinned}"
