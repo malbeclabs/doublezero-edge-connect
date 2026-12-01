@@ -66,4 +66,4 @@ windows-sys = { version = "0.61", features = ["Win32_System_Performance"] }
 [dev-dependencies]
 serial_test = "4"
 # Used only by examples/pcap2datagrams.rs (dev tooling) — not compiled into the release binary.
-pcap-file = "2"
+pcap-file = "3"
