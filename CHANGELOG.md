@@ -379,7 +379,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their SHA-256; `cargo-deny` runs the same checks as before. `actionlint.yml` is replaced by
   `actions-lint.yml` (actionlint plus zizmor), every kept checkout drops its token, and
   `.github/CODEOWNERS` now owns the CI configuration and `deny.toml` (malbeclabs/infra#3339).
-- **A versioned image is released by dispatching `release.docker.edge-connect` on `main` with a `version`, not by pushing a `v*` tag, which now publishes nothing.** The pinned `:<env>-X.Y.Z` tags are unchanged, and a version already published from another commit is refused. Only `main` publishes, and a pushed image no longer restores layers from the Actions cache. The four image workflows pass actions-lint, so they can be re-enabled (malbeclabs/infra#3348).
+- **A versioned image is released by dispatching `release.docker.edge-connect` on `main` with a `version`, not by pushing a `v*` tag, which now publishes nothing.** The pinned `:<env>-X.Y.Z` tags are unchanged, and a version already published from another commit is refused. Only `main` publishes, and a pushed image no longer restores layers from the Actions cache. The four image workflows now pass actions-lint, a step toward re-enabling them (malbeclabs/infra#3348).
 - **A feed-registry row that shares its venue name with other Source IDs but declares no `source_id`
   is reported at load** (`info`, once per `(venue, category)`): its engines' health and status are
   reported together under the name. The hosted Hyperliquid rows are such rows today. Refusing them is
