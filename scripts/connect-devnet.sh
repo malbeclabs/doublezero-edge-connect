@@ -651,11 +651,18 @@ PASSTHROUGH=(
   DZ_ARB_BOOK_RESEAT_SECS DZ_ARB_QUOTE_ID_MAX_JUMP
   DZ_SHRED_DISABLE DZ_SHRED_DEDUP_MODE DZ_SHRED_RPC_URL DZ_SHRED_FORWARD DZ_SHRED_SOURCES
   DZ_SHRED_CODE_PREFIX DZ_SHRED_PORT DZ_SHRED_DEDUP_WINDOW_SLOTS
-  RUST_LOG
+  DZ_PROFILE RUST_LOG
 )
 env_args=()
+# A market-data host turns surfaces off by setting them empty (DZ_ADMIN_BIND=""), and the bridge
+# refuses to start if one arrives at its default instead, so under that profile a variable is
+# relayed whenever it is set. Otherwise an empty value is dropped, as it always was.
 for v in "${PASSTHROUGH[@]}"; do
-  [ -n "${!v:-}" ] && env_args+=(-e "$v=${!v}")
+  if [ "${DZ_PROFILE:-}" = market-data ]; then
+    [ "${!v+set}" = set ] && env_args+=(-e "$v=${!v}")
+  else
+    [ -n "${!v:-}" ] && env_args+=(-e "$v=${!v}")
+  fi
 done
 # See 4c above: force DZ_FEED_REGISTRY_URL empty on the container so the bind-mounted file wins
 # over the image's baked-in default, rather than being silently shadowed by it.

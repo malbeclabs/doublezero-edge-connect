@@ -18,7 +18,7 @@ use clap::Parser;
 use tokio::{sync::broadcast, task::JoinHandle};
 use tracing::{error, info, warn};
 
-use doublezero_edge_connect::{history, ingest, metrics, model, shred, sinks};
+use doublezero_edge_connect::{history, ingest, metrics, model, profile, shred, sinks};
 use ingest::{
     arbiter::{Arbiter, SharedArbiter, TRADE_DEDUP_WINDOW},
     feeds,
@@ -30,6 +30,18 @@ use ingest::{
     about = "DoubleZero Edge multicast -> WebSocket bridge"
 )]
 struct Args {
+    /// Deployment profile. `standard` (the default) checks nothing. `market-data` turns nothing on:
+    /// it refuses to start, before the feed registry loads or anything binds, unless only the
+    /// surfaces a market-data host needs are on (see `profile.rs`). Shown in `/v1/status` and
+    /// `dz_profile_info`.
+    #[arg(
+        long = "profile",
+        env = "DZ_PROFILE",
+        value_enum,
+        default_value_t = profile::Profile::Standard
+    )]
+    profile: profile::Profile,
+
     /// Venue(s) to ingest, by name, repeatable (e.g. `--feed Hyperliquid`). Each name must
     /// be a known feed (see `feeds.rs`). Omit to ingest ALL known feeds.
     #[arg(long = "feed", env = "DZ_FEEDS", value_delimiter = ',')]
@@ -464,6 +476,25 @@ fn parse_win_rate(s: &str) -> Result<f64, String> {
     }
 }
 
+/// The resolved settings the market-data profile checks (`profile::REVIEWED_ARGS` marks which).
+fn profile_settings(args: &Args) -> profile::Settings<'_> {
+    profile::Settings {
+        ws_bind: &args.ws_bind,
+        hl_ws_bind: &args.hl_ws_bind,
+        binance_ws_bind: &args.binance_ws_bind,
+        kalshi_ws_bind: &args.kalshi_ws_bind,
+        ws_input_coins: &args.ws_input_coins,
+        phoenix_ws_input_markets: &args.phoenix_ws_input_markets,
+        shred_disable: args.shred_disable,
+        shred_sources: &args.shred_sources,
+        admin_bind: &args.admin_bind,
+        metrics_bind: &args.metrics_bind,
+        api_bind: &args.api_bind,
+        feed_registry_url: &args.feed_registry_url,
+        feed_registry: &args.feed_registry,
+    }
+}
+
 /// Resolve the `--feed` selection to a list of feeds: empty selection means all known feeds.
 fn select_feeds(selection: &[String]) -> Result<Vec<&'static feeds::Feed>> {
     if selection.is_empty() {
@@ -626,6 +657,21 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     info!(?args, "starting doublezero-edge-connect");
+
+    // The profile check reads only the parsed arguments, and runs before the registry loads (a URL
+    // origin fetches) and before anything binds, so a refused process has had no effect.
+    if args.profile == profile::Profile::MarketData {
+        let refused = profile::check_market_data(&profile_settings(&args));
+        if !refused.is_empty() {
+            return Err(profile::refusal(&refused));
+        }
+    }
+    profile::set_active(args.profile);
+    metrics::metrics()
+        .profile_info
+        .with_label_values(&[args.profile.as_str()])
+        .set(1);
+    info!(profile = args.profile.as_str(), "profile active");
 
     // Resolve the feed registry before anything reads it. The rows are data supplied to the
     // container, not compiled-in constants: which group carries which feed, on which ports, is the
@@ -1045,6 +1091,174 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
+    use profile::{check_market_data, Coverage, REVIEWED_ARGS};
+
+    /// A market-data command line that passes, as `(flag, value)` pairs (`None` for a switch).
+    fn market_data_argv() -> Vec<(&'static str, Option<&'static str>)> {
+        vec![
+            ("--profile", Some("market-data")),
+            ("--ws-bind", Some("")),
+            ("--hl-ws-bind", Some("")),
+            ("--binance-ws-bind", Some("")),
+            ("--kalshi-ws-bind", Some("")),
+            ("--shred-forward-disable", None),
+            ("--admin-bind", Some("")),
+            ("--metrics-bind", Some("127.0.0.1:9090")),
+            ("--feed-registry", Some("/r.json")),
+        ]
+    }
+
+    fn parse(argv: &[(&'static str, Option<&'static str>)]) -> Args {
+        let mut v = vec!["x"];
+        for (flag, value) in argv {
+            v.push(flag);
+            v.extend(value);
+        }
+        Args::parse_from(v)
+    }
+
+    fn violations(args: &Args) -> Vec<&'static str> {
+        check_market_data(&profile_settings(args))
+            .into_iter()
+            .map(|v| v.env)
+            .collect()
+    }
+
+    #[test]
+    fn the_profile_defaults_to_standard() {
+        assert_eq!(Args::parse_from(["x"]).profile, profile::Profile::Standard);
+    }
+
+    #[test]
+    fn the_market_data_command_line_passes() {
+        assert_eq!(violations(&parse(&market_data_argv())), Vec::<&str>::new());
+    }
+
+    /// The surfaces that are on by default are refused without anyone setting them, and metrics,
+    /// off by default, must be turned on.
+    #[test]
+    fn market_data_with_defaults_is_refused() {
+        let args = Args::parse_from([
+            "x",
+            "--profile",
+            "market-data",
+            "--feed-registry",
+            "/r.json",
+        ]);
+        assert_eq!(
+            violations(&args),
+            [
+                "WS_BIND",
+                "HL_WS_BIND",
+                "BINANCE_WS_BIND",
+                "KALSHI_WS_BIND",
+                "DZ_SHRED_DISABLE",
+                "DZ_ADMIN_BIND",
+                "METRICS_BIND",
+            ]
+        );
+    }
+
+    /// Clap's own `help`/`version` are not `Args` fields.
+    fn arg_ids() -> Vec<String> {
+        Args::command()
+            .get_arguments()
+            .map(|a| a.get_id().as_str().to_owned())
+            .filter(|id| id != "help" && id != "version")
+            .collect()
+    }
+
+    #[test]
+    fn every_flag_is_reviewed_for_the_market_data_profile() {
+        let ids = arg_ids();
+        for id in &ids {
+            assert!(
+                REVIEWED_ARGS.iter().any(|(r, _)| r == id),
+                "`{id}` is not classified for the market-data profile: add it to \
+                 profile::REVIEWED_ARGS as Checked (it exposes a surface, adds an input or changes \
+                 where data comes from, so it needs a Settings field and a rule) or Harmless"
+            );
+        }
+        for (r, _) in REVIEWED_ARGS {
+            assert!(
+                ids.iter().any(|id| id == r),
+                "profile::REVIEWED_ARGS lists `{r}`, which is no longer an argument"
+            );
+        }
+    }
+
+    /// Each `Checked` argument, set to a value the profile refuses, is reported, so a `Checked`
+    /// entry with no rule behind it fails here.
+    #[test]
+    fn every_checked_flag_is_in_settings() {
+        type Edit = fn(&mut Vec<(&'static str, Option<&'static str>)>);
+        fn set(
+            v: &mut Vec<(&'static str, Option<&'static str>)>,
+            flag: &'static str,
+            value: &'static str,
+        ) {
+            v.retain(|(f, _)| *f != flag);
+            v.push((flag, Some(value)));
+        }
+        let cases: &[(&str, &str, Edit)] = &[
+            ("ws_bind", "WS_BIND", |v| {
+                set(v, "--ws-bind", "0.0.0.0:8081")
+            }),
+            ("hl_ws_bind", "HL_WS_BIND", |v| {
+                set(v, "--hl-ws-bind", "127.0.0.1:8082")
+            }),
+            ("binance_ws_bind", "BINANCE_WS_BIND", |v| {
+                set(v, "--binance-ws-bind", "127.0.0.1:8083")
+            }),
+            ("kalshi_ws_bind", "KALSHI_WS_BIND", |v| {
+                set(v, "--kalshi-ws-bind", "127.0.0.1:8084")
+            }),
+            ("ws_input_coins", "WS_INPUT_COINS", |v| {
+                set(v, "--ws-input-coins", "BTC")
+            }),
+            (
+                "phoenix_ws_input_markets",
+                "PHOENIX_WS_INPUT_MARKETS",
+                |v| set(v, "--phoenix-ws-input-markets", "SOL"),
+            ),
+            ("shred_disable", "DZ_SHRED_DISABLE", |v| {
+                v.retain(|(f, _)| *f != "--shred-forward-disable")
+            }),
+            ("shred_sources", "DZ_SHRED_SOURCES", |v| {
+                set(v, "--shred-source", "233.84.178.1:7733")
+            }),
+            ("admin_bind", "DZ_ADMIN_BIND", |v| {
+                set(v, "--admin-bind", "127.0.0.1:9098")
+            }),
+            ("metrics_bind", "METRICS_BIND", |v| {
+                set(v, "--metrics-bind", "0.0.0.0:9090")
+            }),
+            ("api_bind", "DZ_API_BIND", |v| {
+                set(v, "--api-bind", "0.0.0.0:9099")
+            }),
+            ("feed_registry_url", "DZ_FEED_REGISTRY_URL", |v| {
+                set(v, "--feed-registry-url", "https://example.com/r.json")
+            }),
+            ("feed_registry", "DZ_FEED_REGISTRY", |v| {
+                v.retain(|(f, _)| *f != "--feed-registry")
+            }),
+        ];
+        let mut checked: Vec<&str> = REVIEWED_ARGS
+            .iter()
+            .filter(|(_, c)| *c == Coverage::Checked)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut covered: Vec<&str> = cases.iter().map(|(id, _, _)| *id).collect();
+        checked.sort_unstable();
+        covered.sort_unstable();
+        assert_eq!(covered, checked, "every Checked argument needs a case here");
+        for (id, env, edit) in cases {
+            let mut argv = market_data_argv();
+            edit(&mut argv);
+            assert_eq!(violations(&parse(&argv)), [*env], "{id}");
+        }
+    }
 
     /// `main` installs the registry before anything reads it; a unit test has no `main`, so it
     /// installs the built-in document itself. Idempotent, so every test can call it.

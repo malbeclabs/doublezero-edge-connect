@@ -223,4 +223,21 @@ fn the_registry_line_renders_the_same_from_either_server_generation() {
         "{new}"
     );
     assert_eq!(old, new, "\n--- old server ---\n{old}\n--- new ---\n{new}");
+    assert!(!new.contains("sha256="), "{new}");
+    assert!(!new.contains("profile:"), "{new}");
+}
+
+#[test]
+fn the_registry_hash_and_profile_render_from_a_server_that_reports_them() {
+    let out =
+        render::render_table(Endpoint::Status, &fixture("status_registry_sha256.json")).unwrap();
+    let sha = "3f".repeat(32);
+    assert!(out.starts_with("profile: market-data\n"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "registry: origin=file /etc/doublezero-edge/registry.json  version=1  rows=6  \
+             receivers=56  sha256={sha}"
+        )),
+        "{out}"
+    );
 }

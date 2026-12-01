@@ -173,6 +173,10 @@ pub struct StatusResponse {
     /// Absent on an older server that predates the feed-registry resolution report.
     #[serde(default)]
     pub registry: RegistryBlock,
+    /// The deployment profile the server runs (`standard`, `market-data`). Absent on a server that
+    /// predates it.
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -349,6 +353,9 @@ pub struct RegistryBlock {
     pub rows: usize,
     #[serde(default)]
     pub receivers: usize,
+    /// The SHA-256 of the document as loaded, lowercase hex. Absent on a server that predates it.
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 /// `GET /admin/channels`'s response shape — only the field `channels list` needs (the channel

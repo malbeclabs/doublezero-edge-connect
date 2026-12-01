@@ -508,6 +508,8 @@ pub struct Metrics {
     /// Always `1`, labelled with the lowercase hex SHA-256 of the feed-registry document this
     /// process installed, so a fleet query can tell which hosts run which document.
     pub feed_registry_info: IntGaugeVec,
+    /// Always `1`, labelled with the deployment profile this process runs (`--profile`).
+    pub profile_info: IntGaugeVec,
 }
 
 /// Build an [`IntCounterVec`] and register it, panicking on a registration error (a duplicate name
@@ -1383,6 +1385,12 @@ impl Metrics {
                 "Always 1, labelled with the SHA-256 of the installed feed-registry document",
                 &["sha256"],
             ),
+            profile_info: gauge_vec(
+                &registry,
+                "dz_profile_info",
+                "Always 1, labelled with the deployment profile this process runs",
+                &["profile"],
+            ),
             registry,
         }
     }
@@ -1572,6 +1580,7 @@ mod tests {
             .inc();
         m.history_feed_lagged.inc();
         m.feed_registry_info.with_label_values(&["0123abcd"]).set(1);
+        m.profile_info.with_label_values(&["standard"]).set(1);
 
         let mut buf = Vec::new();
         let encoder = TextEncoder::new();
@@ -1582,6 +1591,7 @@ mod tests {
 
         for name in [
             "dz_feed_registry_info",
+            "dz_profile_info",
             "dz_datagrams_received_total",
             "dz_emit_total",
             "dz_ws_clients",

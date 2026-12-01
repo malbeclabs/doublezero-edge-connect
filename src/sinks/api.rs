@@ -1184,6 +1184,7 @@ fn status(state: &ApiState) -> Response {
     };
 
     ok_json(json!({
+        "profile": crate::profile::active().as_str(),
         "venues": venues_json,
         "history": history_json,
         "channels": channels_block(state),
@@ -4218,6 +4219,7 @@ mod tests {
         let installed = crate::ingest::feeds::registry_info().expect("installed");
         assert_eq!(r["sha256"], installed.sha256);
         assert_eq!(r["sha256"], expected.sha256);
+        assert_eq!(body["profile"], crate::profile::active().as_str());
     }
 
     /// The registry rung filters by `(venue, category)`, not by venue: on a made-up venue whose
