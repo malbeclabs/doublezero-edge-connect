@@ -253,6 +253,9 @@ fn render_best_bid_ask(body: &Value) -> Result<String, String> {
 fn render_status(body: &Value) -> Result<String, String> {
     let parsed: StatusResponse = parse(body)?;
     let mut out = String::new();
+    if let Some(profile) = &parsed.profile {
+        out.push_str(&format!("profile: {profile}\n"));
+    }
     if !parsed.registry.origin.is_empty() {
         out.push_str(&render_registry_line(&parsed.registry));
         out.push_str("\n\n");
@@ -343,10 +346,14 @@ pub(crate) fn render_channels_block(channels: &ChannelsBlock) -> String {
 /// `status`, not a report in its own right. `pub(crate)` because `diagnose` reports the identical
 /// block off `/admin/diagnostics` and must read the same there.
 pub(crate) fn render_registry_line(r: &RegistryBlock) -> String {
-    format!(
+    let mut line = format!(
         "registry: origin={}  version={}  rows={}  receivers={}",
         r.origin, r.version, r.rows, r.receivers
-    )
+    );
+    if let Some(sha256) = &r.sha256 {
+        line.push_str(&format!("  sha256={sha256}"));
+    }
+    line
 }
 
 fn render_process_line(p: &ProcessBlock) -> String {
@@ -585,6 +592,31 @@ mod tests {
     fn the_registry_line_is_omitted_on_an_older_server() {
         let out = render_status(&fixture_status_healthy()).unwrap();
         assert!(!out.contains("registry:"), "{out}");
+        assert!(!out.contains("profile:"), "{out}");
+    }
+
+    /// A server that reports the document's hash and its profile gets both shown: the hash at the
+    /// end of the registry line, the profile on its own line above it.
+    #[test]
+    fn the_registry_hash_and_the_profile_are_shown_when_reported() {
+        let sha = "a".repeat(64);
+        let mut body = fixture_status_healthy();
+        body["profile"] = serde_json::json!("market-data");
+        body["registry"] = serde_json::json!({
+            "origin": "file /etc/doublezero-edge/registry.json",
+            "version": 3,
+            "rows": 12,
+            "receivers": 27,
+            "sha256": sha,
+        });
+        let out = render_status(&body).unwrap();
+        assert!(
+            out.starts_with(&format!(
+                "profile: market-data\nregistry: origin=file /etc/doublezero-edge/registry.json  \
+                 version=3  rows=12  receivers=27  sha256={sha}\n"
+            )),
+            "{out}"
+        );
     }
 
     /// `bound` and `allowed` must read as visibly distinct columns, not be collapsed into one

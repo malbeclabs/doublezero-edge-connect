@@ -511,6 +511,8 @@ pub struct Metrics {
     /// Instrument symbols the market-data API will not serve, by venue and reason (`empty`,
     /// `too_long`, `outside_allowlist`), counted once per catalog write that changes the symbol.
     pub symbols_unservable: IntCounterVec,
+    /// Always `1`, labelled with the deployment profile this process runs (`--profile`).
+    pub profile_info: IntGaugeVec,
 }
 
 /// Build an [`IntCounterVec`] and register it, panicking on a registration error (a duplicate name
@@ -1392,6 +1394,12 @@ impl Metrics {
                 "Instrument symbols the market-data API will not serve, by venue and reason",
                 &["venue", "reason"],
             ),
+            profile_info: gauge_vec(
+                &registry,
+                "dz_profile_info",
+                "Always 1, labelled with the deployment profile this process runs",
+                &["profile"],
+            ),
             registry,
         }
     }
@@ -1584,6 +1592,7 @@ mod tests {
         m.symbols_unservable
             .with_label_values(&["Hyperliquid", "empty"])
             .inc();
+        m.profile_info.with_label_values(&["standard"]).set(1);
 
         let mut buf = Vec::new();
         let encoder = TextEncoder::new();
@@ -1595,6 +1604,7 @@ mod tests {
         for name in [
             "dz_feed_registry_info",
             "dz_symbols_unservable_total",
+            "dz_profile_info",
             "dz_datagrams_received_total",
             "dz_emit_total",
             "dz_ws_clients",

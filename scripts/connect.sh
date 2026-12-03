@@ -730,7 +730,7 @@ PASSTHROUGH=(
   DZ_ARB_BOOK_RESEAT_SECS DZ_ARB_QUOTE_ID_MAX_JUMP
   DZ_SHRED_DISABLE DZ_SHRED_DEDUP_MODE DZ_SHRED_RPC_URL DZ_SHRED_FORWARD DZ_SHRED_SOURCES
   DZ_SHRED_CODE_PREFIX DZ_SHRED_PORT DZ_SHRED_DEDUP_WINDOW_SLOTS
-  RUST_LOG
+  DZ_PROFILE RUST_LOG
 )
 env_args=()
 for v in "${PASSTHROUGH[@]}"; do
@@ -745,6 +745,15 @@ done
 for v in WS_BIND HL_WS_BIND BINANCE_WS_BIND KALSHI_WS_BIND; do
   [ "${!v+set}" = set ] && env_args+=(-e "$v=${!v}")
 done
+# A market-data host turns the admin surface and /v1 off by setting them empty, and the bridge
+# refuses to start if the admin surface arrives at its default instead, so under that profile an
+# empty value of these two is relayed too. Only these: the script itself exports other variables
+# empty (DZ_FEEDS), which the bridge would read as a value.
+if [ "${DZ_PROFILE:-}" = market-data ]; then
+  for v in DZ_ADMIN_BIND DZ_API_BIND; do
+    if [ "${!v+set}" = set ] && [ -z "${!v}" ]; then env_args+=(-e "$v="); fi
+  done
+fi
 $SUDO docker run -d --name "$DZ_NAME" \
   --restart unless-stopped \
   --stop-timeout 60 \
