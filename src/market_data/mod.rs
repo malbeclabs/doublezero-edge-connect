@@ -9,3 +9,4 @@ pub mod allowlist;
 pub mod native;
 pub mod near_match;
 pub mod response;
+pub mod snapshot;
