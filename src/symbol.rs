@@ -7,6 +7,10 @@
 //! a symbol that is not [`SymbolVerdict::Clean`] is left out of market-data output, never cleaned
 //! up into something else (a cleaned-up look-alike is exactly the attack).
 //!
+//! `#` is left out on purpose, although Hyperliquid names many markets `#<n>`: it starts a URL
+//! fragment, and `products::parse` already uses it to separate a product id from its suffix.
+//! Those markets wait for a name mapping rather than being served under that symbol.
+//!
 //! The allowlist is ASCII: letters, digits and `._:/-`. A symbol that passes is therefore already
 //! in Unicode normal form NFC and holds no control or format character. A change that admits a
 //! non-ASCII script must add those two checks with it.

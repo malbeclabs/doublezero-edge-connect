@@ -98,7 +98,7 @@ the publisher's **base port** (the market-data port of its block, e.g. `9201`), 
 
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|
-| `dz_symbols_unservable_total` | counter | `venue`, `reason` | Catalog writes whose symbol the market-data API will not serve under its own name: `empty`, `too_long` (over 64 bytes) or `outside_allowlist` (a character other than ASCII letters, digits and `._:/-`). Counted when a symbol is judged, which is once per catalog entry until its symbol changes, so a refdata burst re-announcing it does not count again. Also logged at `warn` once per venue, category and reason. The WebSocket and `/v1` still carry these symbols as received. |
+| `dz_symbols_unservable_total` | counter | `venue`, `reason` | Catalog writes whose symbol the market-data API will not serve under its own name: `empty`, `too_long` (over 64 bytes) or `outside_allowlist` (a character other than ASCII letters, digits and `._:/-`). Counted when a symbol is judged, which is once per catalog entry until its symbol changes, so a refdata burst re-announcing it does not count again. Also logged at `warn` once per venue, category and reason. The WebSocket and `/v1` still carry these symbols as received. **Expect a steady nonzero count on Hyperliquid:** it names many markets `#<n>`, and `#` is refused on purpose (it starts a URL fragment and separates a product id from its suffix), so a Hyperliquid host counts a few hundred `outside_allowlist` at startup. Watch for a change in it, not for it being nonzero. |
 
 ## Source ID resolution (`src/ingest/processor.rs`, `src/ingest/sources.rs`)
 
