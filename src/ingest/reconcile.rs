@@ -38,6 +38,7 @@ use crate::{
     ingest::{
         arbiter::SharedArbiter,
         channel_filter::ChannelFilter,
+        channel_state::{ChannelBoard, HostLink, LinkView},
         diagnostics::{Activation, Detection, Polled, ReceiverState, SharedDiagnostics},
         feeds::{Feed, FeedKind},
         health::{FeedHealth, SharedFeedHealth, TapeLiveness},
@@ -254,6 +255,12 @@ pub struct ReconcilerConfig {
     /// `sinks::admin` serves. Write-only from here — nothing in this module ever reads it back, so
     /// a diagnostics change can never influence what runs.
     pub diagnostics: SharedDiagnostics,
+    /// Per-channel instance cells the receivers write, when something reads them. `None` (the
+    /// default) and the processors write nothing.
+    pub channel_board: Option<ChannelBoard>,
+    /// Where each tick's verdict on this host's own DoubleZero connection is published, when
+    /// something reads it. Today the outcome is otherwise only logged and reported in diagnostics.
+    pub host_link: Option<HostLink>,
 }
 
 /// The activation target computed from the current subscriptions.
@@ -402,6 +409,9 @@ impl Reconciler {
         // than a desired set that was never applied.
         if let Some(desired) = outcome.desired.take() {
             self.apply_desired(desired).await;
+        }
+        if let Some(link) = &self.cfg.host_link {
+            record_host_link(link, &outcome.polled, crate::model::now_ns());
         }
         self.publish_diagnostics(&outcome);
     }
@@ -782,6 +792,7 @@ impl Reconciler {
                 self.cfg.depth.clone(),
                 self.health.clone(),
                 tape.clone(),
+                self.cfg.channel_board.clone(),
             ));
             self.active.insert(key, (h, tape));
         }
@@ -1270,6 +1281,29 @@ async fn feed_history(
             Err(broadcast::error::RecvError::Closed) => return,
         }
     }
+}
+
+/// Publish one tick's `doublezero status` outcome into `link`. A successful read stamps its time
+/// and whether a session is in the healthy state. A failed read keeps the last successful one's time
+/// and verdict, adding why it failed: the reader decides how long a verdict stays good, so one
+/// transient failure need not count as the tunnel being down. No CLI never stamps a time.
+fn record_host_link(link: &HostLink, polled: &Polled, now_ns: u64) {
+    let mut view = link.load();
+    match polled.detection {
+        Detection::Ok => {
+            view = LinkView {
+                detected_at_ns: now_ns,
+                session_up: polled.sessions.iter().any(|s| {
+                    s.session_status.as_deref() == Some(subscriptions::HEALTHY_SESSION_STATUS)
+                }),
+                detail: None,
+            };
+        }
+        Detection::Unavailable => view.detail = polled.detail.clone(),
+        Detection::CliMissing => view.detail = Some("doublezero CLI not found".into()),
+        Detection::Pending | Detection::GatingDisabled => return,
+    }
+    link.store(view);
 }
 
 #[cfg(test)]
@@ -2897,6 +2931,8 @@ mod tests {
                 dedup_window_slots: 1,
             },
             diagnostics: Default::default(),
+            channel_board: None,
+            host_link: None,
         })
     }
 
@@ -3401,5 +3437,95 @@ mod tests {
         r.apply_api(false).await;
         assert!(r.api_task.is_none());
         assert!(r.history_writer.is_none());
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Host link
+    // ---------------------------------------------------------------------------------------------
+
+    fn polled_with_session(status: &str) -> Polled {
+        Polled {
+            detection: Detection::Ok,
+            sessions: vec![subscriptions::Session {
+                session_status: Some(status.to_string()),
+                ..Default::default()
+            }],
+            ..Polled::default()
+        }
+    }
+
+    #[test]
+    fn host_link_records_a_healthy_session() {
+        let link = HostLink::new();
+        record_host_link(
+            &link,
+            &polled_with_session(subscriptions::HEALTHY_SESSION_STATUS),
+            100,
+        );
+        assert_eq!(
+            link.load(),
+            LinkView {
+                detected_at_ns: 100,
+                session_up: true,
+                detail: None,
+            }
+        );
+    }
+
+    /// A failed read keeps the last successful one's time and verdict, so a reader decides how long
+    /// to trust it, and carries the CLI's own words for the log.
+    #[test]
+    fn host_link_records_unavailable_with_its_detail() {
+        let link = HostLink::new();
+        record_host_link(
+            &link,
+            &polled_with_session(subscriptions::HEALTHY_SESSION_STATUS),
+            100,
+        );
+        let failed = Polled {
+            detection: Detection::Unavailable,
+            detail: Some("Please start the doublezerod service.".into()),
+            ..Polled::default()
+        };
+        record_host_link(&link, &failed, 200);
+        assert_eq!(
+            link.load(),
+            LinkView {
+                detected_at_ns: 100,
+                session_up: true,
+                detail: Some("Please start the doublezerod service.".into()),
+            }
+        );
+        // No CLI at all never counts as a successful read.
+        let missing = HostLink::new();
+        record_host_link(
+            &missing,
+            &Polled {
+                detection: Detection::CliMissing,
+                ..Polled::default()
+            },
+            300,
+        );
+        assert_eq!(missing.load().detected_at_ns, 0);
+        assert!(missing.load().detail.is_some());
+    }
+
+    #[test]
+    fn host_link_records_a_disconnected_session() {
+        let link = HostLink::new();
+        record_host_link(
+            &link,
+            &polled_with_session(subscriptions::HEALTHY_SESSION_STATUS),
+            100,
+        );
+        record_host_link(&link, &polled_with_session("disconnected"), 300);
+        assert_eq!(
+            link.load(),
+            LinkView {
+                detected_at_ns: 300,
+                session_up: false,
+                detail: None,
+            }
+        );
     }
 }

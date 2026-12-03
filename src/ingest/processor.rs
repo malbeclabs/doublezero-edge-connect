@@ -24,8 +24,10 @@ use crate::{
         arbiter::{lock, Transport},
         authority::MarketKey,
         book::{BookState, DeltaKind, DeltaOp, Level, OrderChange},
+        channel_state::{ChannelBoard, InstanceTracker},
         codec::{apply_exponent, decode_datagram, InstrumentDefinition, Message},
         codec_mbo, codec_mbp, codec_midpoint,
+        feeds::FeedKind,
         pricebook::{
             BeginOutcome, BookDelta, DeltaOp as PriceDeltaOp, DeltaOutcome, Divergence, PriceBook,
             Status as BookStatus, MAX_BUFFERED_DELTAS,
@@ -430,6 +432,9 @@ pub struct TobProcessor {
     /// with the Source ID, so no separate "what was it last announced under" memo is needed the
     /// way a mutable `symbol` key used to require.
     pending_channel: HashMap<(IpAddr, u32), u8>,
+    /// This receiver's per-channel instance cells; inert unless a board was supplied (see
+    /// [`crate::ingest::channel_state`]).
+    instances: InstanceTracker,
 }
 
 impl TobProcessor {
@@ -446,7 +451,15 @@ impl TobProcessor {
             pending_channel: HashMap::new(),
             category: None,
             channel_sources: HashMap::new(),
+            instances: InstanceTracker::new(None, FeedKind::TopOfBook),
         }
+    }
+
+    /// Write this receiver's per-channel liveness, list completeness and book readiness to
+    /// `board`. `None` (the default) writes nothing.
+    pub fn with_channel_board(mut self, board: Option<ChannelBoard>) -> Self {
+        self.instances = InstanceTracker::new(board, FeedKind::TopOfBook);
+        self
     }
 
     /// This receiver's category as the interned `Arc` a quote carries, resolved once rather than per
@@ -600,7 +613,10 @@ impl DatagramProcessor for TobProcessor {
                 // Not part of `forget_publisher`, which a `ChannelReset` also runs: those IDs must
                 // outlive a reset (see `channel_sources`), but not the publisher.
                 self.channel_sources.retain(|(p, _), _| *p != evicted);
+                self.instances.forget_publisher(evicted);
             }
+            self.instances
+                .on_refdata(ctx, header.channel_id, header.reset_count);
         }
 
         // Per edge-feed-spec, the datagram Sequence Number is monotonically increasing per channel and
@@ -664,7 +680,16 @@ impl DatagramProcessor for TobProcessor {
             true
         };
 
+        // Whether this datagram confirms its channel live, marked once after the loop.
+        let mut live = false;
         for msg in messages {
+            live |= matches!(
+                msg,
+                Message::ManifestSummary(_)
+                    | Message::Quote(_)
+                    | Message::Trade(_)
+                    | Message::Heartbeat
+            );
             match msg {
                 Message::ManifestSummary(m) if handle_refdata => {
                     // TEMP WORKAROUND: the live DZ Edge HL publisher currently emits
@@ -686,6 +711,12 @@ impl DatagramProcessor for TobProcessor {
                     }
                     self.state.get(ctx.publisher).on_manifest(
                         true,
+                        m.manifest_seq,
+                        m.instrument_count,
+                    );
+                    self.instances.on_manifest(
+                        ctx,
+                        header.channel_id,
                         m.manifest_seq,
                         m.instrument_count,
                     );
@@ -734,6 +765,8 @@ impl DatagramProcessor for TobProcessor {
                     }
                     let instrument_id = d.instrument_id;
                     let eager_source_id = d.source_id;
+                    self.instances
+                        .on_definition(ctx, header.channel_id, instrument_id);
                     self.state.get(ctx.publisher).on_instrument_definition(d);
                     // `reveal_if_needed` requires the definition it just stored above, so this
                     // must come after `on_instrument_definition`, not before.
@@ -743,6 +776,7 @@ impl DatagramProcessor for TobProcessor {
                 }
                 Message::ChannelReset(ts) if handle_refdata => {
                     warn!(ts, "channel reset; discarding reference-data state");
+                    self.instances.reset(ctx, header.channel_id);
                     // Before `forget_publisher` below clears what this publisher revealed.
                     self.forget_channel_quotes(ctx, header.channel_id);
                     // A channel reset belongs to the publisher that sent it, not the port block.
@@ -754,6 +788,7 @@ impl DatagramProcessor for TobProcessor {
                 }
                 Message::EndOfSession(ts) if handle_refdata => {
                     info!(ts, "end of session");
+                    self.instances.mark_ended(ctx, header.channel_id);
                     self.forget_channel_quotes(ctx, header.channel_id);
                 }
                 Message::Quote(q) if handle_quotes && quotes_fresh => {
@@ -887,6 +922,9 @@ impl DatagramProcessor for TobProcessor {
                 _ => {}
             }
         }
+        if live {
+            self.instances.mark_live(ctx, header.channel_id);
+        }
     }
 }
 
@@ -910,6 +948,9 @@ pub struct MidpointProcessor {
     /// offset is subtracted before it is stored and why a Source ID change's `InstrumentSnapshot`
     /// purge reads its current value directly rather than a separate memo.
     pending_channel: HashMap<(IpAddr, u32), u8>,
+    /// This receiver's per-channel instance cells; inert unless a board was supplied (see
+    /// [`crate::ingest::channel_state`]).
+    instances: InstanceTracker,
 }
 
 impl Default for MidpointProcessor {
@@ -927,7 +968,15 @@ impl MidpointProcessor {
             seq_events: SeqEvents::default(),
             revealed: HashMap::new(),
             pending_channel: HashMap::new(),
+            instances: InstanceTracker::new(None, FeedKind::Midpoint),
         }
+    }
+
+    /// Write this receiver's per-channel liveness, list completeness and book readiness to
+    /// `board`. `None` (the default) writes nothing.
+    pub fn with_channel_board(mut self, board: Option<ChannelBoard>) -> Self {
+        self.instances = InstanceTracker::new(board, FeedKind::Midpoint);
+        self
     }
 
     /// Emit the deferred `NormalizedInstrument` the moment `(publisher, instrument_id)` reveals a
@@ -1014,7 +1063,10 @@ impl DatagramProcessor for MidpointProcessor {
             // that can evict a publisher.
             if let Some(evicted) = self.state.take_evicted() {
                 self.forget_publisher(evicted);
+                self.instances.forget_publisher(evicted);
             }
+            self.instances
+                .on_refdata(ctx, header.channel_id, header.reset_count);
         }
 
         // Same stale/out-of-order rejection as quotes: a midpoint is full state per instrument.
@@ -1031,7 +1083,15 @@ impl DatagramProcessor for MidpointProcessor {
             true
         };
 
+        // Whether this datagram confirms its channel live, marked once after the loop.
+        let mut live = false;
         for msg in messages {
+            live |= matches!(
+                msg,
+                codec_midpoint::Message::ManifestSummary(_)
+                    | codec_midpoint::Message::Midpoint(_)
+                    | codec_midpoint::Message::Heartbeat
+            );
             match msg {
                 codec_midpoint::Message::ManifestSummary(m) if handle_refdata => {
                     // Unlike the Top-of-Book HL publisher (which emits Valid=0 - see TobProcessor),
@@ -1039,6 +1099,12 @@ impl DatagramProcessor for MidpointProcessor {
                     // turns out to share that defect, apply the same override here.
                     self.state.get(ctx.publisher).on_manifest(
                         m.valid,
+                        m.manifest_seq,
+                        m.instrument_count,
+                    );
+                    self.instances.on_manifest(
+                        ctx,
+                        header.channel_id,
                         m.manifest_seq,
                         m.instrument_count,
                     );
@@ -1070,10 +1136,13 @@ impl DatagramProcessor for MidpointProcessor {
                         upsert_instrument(ctx.instruments, &inst);
                         ctx.emit(FeedMessage::Instrument(inst));
                     }
+                    self.instances
+                        .on_definition(ctx, header.channel_id, d.instrument_id);
                     self.state.get(ctx.publisher).on_instrument_definition(d);
                 }
                 codec_midpoint::Message::EndOfSession(ts) if handle_refdata => {
                     info!(ts, "midpoint end of session");
+                    self.instances.mark_ended(ctx, header.channel_id);
                 }
                 codec_midpoint::Message::Midpoint(mp) if handle_mids && mids_fresh => {
                     let Some(def) = self.state.def(ctx.publisher, mp.instrument_id) else {
@@ -1102,6 +1171,9 @@ impl DatagramProcessor for MidpointProcessor {
                 }
                 _ => {}
             }
+        }
+        if live {
+            self.instances.mark_live(ctx, header.channel_id);
         }
     }
 }
@@ -1196,6 +1268,9 @@ pub struct MboProcessor {
     decode_warn: WarnRateLimit,
     /// Whether this receiver currently owns its venue's tape — see [`TobProcessor::tape`].
     tape: TapeOwner,
+    /// This receiver's per-channel instance cells; inert unless a board was supplied (see
+    /// [`crate::ingest::channel_state`]).
+    instances: InstanceTracker,
 }
 
 impl MboProcessor {
@@ -1216,7 +1291,15 @@ impl MboProcessor {
             warned_invalid_manifest: false,
             decode_warn: WarnRateLimit::default(),
             tape,
+            instances: InstanceTracker::new(None, FeedKind::MarketByOrder),
         }
+    }
+
+    /// Write this receiver's per-channel liveness, list completeness and book readiness to
+    /// `board`. `None` (the default) writes nothing.
+    pub fn with_channel_board(mut self, board: Option<ChannelBoard>) -> Self {
+        self.instances = InstanceTracker::new(board, FeedKind::MarketByOrder);
+        self
     }
 
     /// Reveal `(publisher, instrument)` on its first delta-carrying message, emitting the deferred
@@ -1555,6 +1638,28 @@ impl MboProcessor {
     /// change still republishes promptly while a flip-flop costs one republish per interval. A snapshot
     /// install is deliberately not limited: it needs no rate limit because forging one costs the
     /// attacker the whole book.
+    /// Whether every instrument this publisher has defined on `wire_channel` has a synced book —
+    /// a complete snapshot cycle, as the channel board records it. Walks this publisher's
+    /// definitions, so callers ask only until the instance has earned it.
+    fn channel_books_synced(&self, ctx: &DatagramCtx, wire_channel: u8) -> bool {
+        let channel = ctx.canonical_channel(wire_channel);
+        let mut any = false;
+        for (&(publisher, id), &c) in &self.pending_channel {
+            if publisher != ctx.publisher || c != channel {
+                continue;
+            }
+            any = true;
+            if !self
+                .books
+                .get(&(publisher, id))
+                .is_some_and(BookState::is_synced)
+            {
+                return false;
+            }
+        }
+        any
+    }
+
     fn reveal_rebaseline_due(&mut self, key: (IpAddr, u32)) -> bool {
         let now = now_mono_ns();
         match self.reveal_rebaselined_ns.get(&key) {
@@ -1795,7 +1900,10 @@ impl DatagramProcessor for MboProcessor {
             // for a publisher that never sent a single byte of real reference data.
             if let Some(evicted) = self.state.take_evicted() {
                 self.forget_publisher(evicted, ctx);
+                self.instances.forget_publisher(evicted);
             }
+            self.instances
+                .on_refdata(ctx, header.channel_id, header.reset_count);
         }
 
         // Instruments whose book changed this datagram; depth is emitted once per datagram per instrument
@@ -1814,7 +1922,23 @@ impl DatagramProcessor for MboProcessor {
         let mut cleared: BTreeSet<u32> = BTreeSet::new();
         self.datagram_changes.clear();
 
+        // Whether this datagram confirms its channel live, marked once after the loop.
+        let mut live = false;
         for msg in messages {
+            live |= matches!(
+                msg,
+                codec_mbo::Message::ManifestSummary(_)
+                    | codec_mbo::Message::OrderAdd(_)
+                    | codec_mbo::Message::OrderCancel(_)
+                    | codec_mbo::Message::OrderExecute(_)
+                    | codec_mbo::Message::Trade(_)
+                    | codec_mbo::Message::InstrumentReset(_)
+                    | codec_mbo::Message::SnapshotBegin(_)
+                    | codec_mbo::Message::SnapshotOrder(_)
+                    | codec_mbo::Message::SnapshotEnd(_)
+                    | codec_mbo::Message::BatchBoundary(_, _)
+                    | codec_mbo::Message::Heartbeat
+            );
             match msg {
                 codec_mbo::Message::ManifestSummary(m) if handle_refdata => {
                     // Same TEMP WORKAROUND as TobProcessor: the live DZ Edge HL publisher emits
@@ -1834,6 +1958,12 @@ impl DatagramProcessor for MboProcessor {
                     }
                     self.state.get(ctx.publisher).on_manifest(
                         true,
+                        m.manifest_seq,
+                        m.instrument_count,
+                    );
+                    self.instances.on_manifest(
+                        ctx,
+                        header.channel_id,
                         m.manifest_seq,
                         m.instrument_count,
                     );
@@ -1874,6 +2004,8 @@ impl DatagramProcessor for MboProcessor {
                     }
                     let instrument_id = d.instrument_id;
                     let eager_source_id = d.source_id;
+                    self.instances
+                        .on_definition(ctx, header.channel_id, instrument_id);
                     self.state.get(ctx.publisher).on_instrument_definition(d);
                     // Discard the re-baseline signal deliberately: no book exists yet for a
                     // freshly-defined instrument (only refdata has arrived), so forcing one here
@@ -1886,6 +2018,7 @@ impl DatagramProcessor for MboProcessor {
                 }
                 codec_mbo::Message::EndOfSession(ts) => {
                     info!(ts, "mbo end of session");
+                    self.instances.mark_ended(ctx, header.channel_id);
                     // Session boundary: the venue may restart its event clock and sequences, so
                     // drop this publisher's books to `Recovering` and clear the venue's latched
                     // depth-floor entries — a post-session `source_ts` below the old high-water
@@ -2216,6 +2349,11 @@ impl DatagramProcessor for MboProcessor {
                         }
                     }
                     touched.insert(s.instrument_id);
+                    if self.instances.books_pending(ctx, header.channel_id)
+                        && self.channel_books_synced(ctx, header.channel_id)
+                    {
+                        self.instances.set_books_ready(ctx, header.channel_id);
+                    }
                 }
                 // BatchBoundary is an emission-coalescing hint; we already emit once per datagram.
                 codec_mbo::Message::BatchBoundary(_, _) | codec_mbo::Message::Heartbeat => {}
@@ -2225,6 +2363,9 @@ impl DatagramProcessor for MboProcessor {
                 // `handle_refdata`-gated paths get in `TobProcessor`/`MidpointProcessor`.
                 _ => {}
             }
+        }
+        if live {
+            self.instances.mark_live(ctx, header.channel_id);
         }
 
         // Sync state first: the arbiter decides whether a re-baseline is safe from these, so a path must
@@ -2493,6 +2634,9 @@ pub struct MbpProcessor {
     seq: PublisherSeq,
     /// Pre-resolved datagram-sequence metric children (bound lazily on the first datagram).
     seq_events: SeqEvents,
+    /// This receiver's per-channel instance cells; inert unless a board was supplied (see
+    /// [`crate::ingest::channel_state`]).
+    instances: InstanceTracker,
 }
 
 impl MbpProcessor {
@@ -2526,7 +2670,15 @@ impl MbpProcessor {
                 ..PublisherSeq::default()
             },
             seq_events: SeqEvents::default(),
+            instances: InstanceTracker::new(None, FeedKind::MarketByPrice),
         }
+    }
+
+    /// Write this receiver's per-channel liveness, list completeness and book readiness to
+    /// `board`. `None` (the default) writes nothing.
+    pub fn with_channel_board(mut self, board: Option<ChannelBoard>) -> Self {
+        self.instances = InstanceTracker::new(board, FeedKind::MarketByPrice);
+        self
     }
 
     /// Reveal a book key on its first delta/print-carrying message, emitting the deferred
@@ -2886,6 +3038,7 @@ impl MbpProcessor {
     /// reset clears every channel's definitions — an over-approximation that self-heals on the next
     /// reference-data burst.
     fn on_channel_reset(&mut self, ctx: &DatagramCtx, channel: u8, reset_count: u8) {
+        self.instances.reset(ctx, channel);
         let keys: Vec<PriceBookKey> = self
             .books
             .keys()
@@ -3286,7 +3439,9 @@ impl DatagramProcessor for MbpProcessor {
             // [`Self::forget_publisher`], and `MboProcessor`'s identical drain.
             if let Some(evicted) = self.state.take_evicted() {
                 self.forget_publisher(evicted, ctx);
+                self.instances.forget_publisher(evicted);
             }
+            self.instances.on_refdata(ctx, channel, header.reset_count);
         }
         // §4.9: a reset is any CHANGE of `Reset Count` — `!=`, never `>`, so the `255 -> 0` wrap is
         // not silently ignored while deltas keep applying against discarded publisher state.
@@ -3333,7 +3488,22 @@ impl DatagramProcessor for MbpProcessor {
         // Moved out so the `&mut self` book calls below can borrow it; put back before returning.
         let mut cleared = std::mem::take(&mut self.cleared);
 
+        // Whether this datagram confirms its channel live, marked once after the loop.
+        let mut live = false;
         for msg in messages {
+            live |= matches!(
+                msg,
+                codec_mbp::Message::ManifestSummary(_)
+                    | codec_mbp::Message::LevelUpdate(_)
+                    | codec_mbp::Message::BookClear(_)
+                    | codec_mbp::Message::SnapshotBegin(_)
+                    | codec_mbp::Message::SnapshotLevel(_)
+                    | codec_mbp::Message::SnapshotEnd(_)
+                    | codec_mbp::Message::InstrumentReset(_)
+                    | codec_mbp::Message::BatchBoundary(_)
+                    | codec_mbp::Message::Trade(_)
+                    | codec_mbp::Message::Heartbeat(_)
+            );
             match msg {
                 codec_mbp::Message::ManifestSummary(m) if handle_refdata => {
                     // Same TEMP WORKAROUND as the sibling processors: a live publisher emitting
@@ -3353,6 +3523,8 @@ impl DatagramProcessor for MbpProcessor {
                         m.manifest_seq,
                         m.instrument_count,
                     );
+                    self.instances
+                        .on_manifest(ctx, channel, m.manifest_seq, m.instrument_count);
                 }
                 codec_mbp::Message::InstrumentDefinition(d) if handle_refdata => {
                     // A v1 `InstrumentDefinition` carries no wire Source ID; deferred until the
@@ -3387,6 +3559,7 @@ impl DatagramProcessor for MbpProcessor {
                         }
                     }
                     let eager_source_id = d.source_id;
+                    self.instances.on_definition(ctx, channel, key.2);
                     self.state.get(ctx.publisher).on_instrument_definition(d);
                     // Discard the re-baseline signal deliberately: no book exists yet for a
                     // freshly-defined instrument (only refdata has arrived), so forcing one here
@@ -3816,6 +3989,7 @@ impl DatagramProcessor for MbpProcessor {
                 }
                 codec_mbp::Message::EndOfSession(ts) => {
                     info!(ts, channel, "mbp end of session");
+                    self.instances.mark_ended(ctx, channel);
                     // §4.7: per-path and per-channel — the shard whose session ended. Dropping every
                     // publisher's books (as the order-keyed processor does) would tear down a live
                     // peer path's published book; reporting each market unhealthy is what hands
@@ -4039,6 +4213,9 @@ impl DatagramProcessor for MbpProcessor {
                 // `handle_refdata`-gated paths get in the three sibling processors.
                 _ => {}
             }
+        }
+        if live {
+            self.instances.mark_live(ctx, channel);
         }
 
         cleared.clear();
@@ -12426,5 +12603,511 @@ mod tests {
                 .get()
         };
         assert_eq!((count("from_price"), count("entire_side")), (1, 1));
+    }
+
+    // ---- Per-channel instance board ----
+
+    use crate::ingest::channel_state::{CellView, ChannelBoard};
+
+    const PUB_A: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1));
+    const PUB_B: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2));
+
+    /// `f` re-stamped on `channel` with `reset_count`: the 24-byte datagram header is shared by
+    /// every protocol (channel at byte 3, `Reset Count` at byte 21).
+    fn stamped(mut f: Vec<u8>, channel: u8, reset_count: u8) -> Vec<u8> {
+        f[3] = channel;
+        f[21] = reset_count;
+        f
+    }
+
+    /// A context from `publisher` on `role`, received at `now`.
+    fn board_ctx<'a>(
+        arbiter: &'a SharedArbiter,
+        instruments: &'a crate::model::InstrumentSnapshot,
+        role: PortRole,
+        publisher: IpAddr,
+        now: u64,
+    ) -> DatagramCtx<'a> {
+        let mut c = tob_ctx(arbiter, instruments, role, publisher);
+        c.recv_ts_ns = now;
+        c
+    }
+
+    fn cell(board: &ChannelBoard, channel: u8, publisher: IpAddr) -> CellView {
+        board
+            .views()
+            .into_iter()
+            .find(|(k, _)| k.channel == channel && k.publisher == publisher)
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| panic!("no instance for channel {channel} from {publisher}"))
+    }
+
+    fn tob_heartbeat() -> Vec<u8> {
+        vec![crate::ingest::codec::MSG_HEARTBEAT, 4, 0, 0]
+    }
+
+    fn mid_def(id: u32) -> Vec<u8> {
+        midpoint_wire::encode_instrument(&codec_midpoint::InstrumentDefinition {
+            instrument_id: id,
+            symbol: format!("INST-{id}").into(),
+            price_exponent: 0,
+            default_method: 0,
+            manifest_seq: 1,
+        })
+    }
+
+    fn mid_print(id: u32) -> Vec<u8> {
+        midpoint_wire::encode_midpoint(&codec_midpoint::Midpoint {
+            instrument_id: id,
+            source_id: 1,
+            method: 0,
+            quality_flags: 0,
+            book_ts: 1,
+            compute_ts: 1,
+            mid_price_raw: 10,
+        })
+    }
+
+    /// `mbp_refdata`'s definitions alone, without the manifest that would itself move `live_at`.
+    fn mbp_defs(ids: &[u32]) -> Vec<Vec<u8>> {
+        mbp_refdata(ids).into_iter().skip(1).collect()
+    }
+
+    /// Each kind: a definition alone creates the instance without confirming the channel live; the
+    /// first market-data message does.
+    #[test]
+    fn live_at_moves_on_market_data() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let ctx = |role, now| board_ctx(&arbiter, &instruments, role, PUB_A, now);
+
+        let board = ChannelBoard::new();
+        let mut tob = TobProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        tob.on_datagram(
+            &tob_datagram(0, &[enc_instrument_def(41, "INST-41", 1)]),
+            &ctx(PortRole::Refdata, 10),
+        );
+        assert_eq!(
+            cell(&board, 0, PUB_A).live_at_ns,
+            0,
+            "a definition is not liveness"
+        );
+        tob.on_datagram(
+            &tob_datagram(1, &[enc_tob_quote(41, 1, 5)]),
+            &ctx(PortRole::Mktdata, 20),
+        );
+        assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 20);
+
+        let board = ChannelBoard::new();
+        let mut mid = MidpointProcessor::new().with_channel_board(Some(board.clone()));
+        mid.on_datagram(
+            &midpoint_datagram_seq(0, &[mid_def(41)]),
+            &ctx(PortRole::Refdata, 10),
+        );
+        assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 0);
+        mid.on_datagram(
+            &midpoint_datagram_seq(1, &[mid_print(41)]),
+            &ctx(PortRole::Mktdata, 20),
+        );
+        assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 20);
+
+        let board = ChannelBoard::new();
+        let mut mbo = MboProcessor::new(Arc::new(Mutex::new(HashMap::new())), tape(false))
+            .with_channel_board(Some(board.clone()));
+        mbo.on_datagram(
+            &datagram(&[enc_instrument_def(0, "INST-0", 1)]),
+            &ctx(PortRole::Refdata, 10),
+        );
+        assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 0);
+        mbo.on_datagram(&datagram(&[add(1, 1, 1)]), &ctx(PortRole::Mktdata, 20));
+        assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 20);
+
+        let board = ChannelBoard::new();
+        let mut mbp = MbpProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        mbp.on_datagram(
+            &mbp_wire::datagram(0, 0, 0, &mbp_defs(&[7])),
+            &ctx(PortRole::Refdata, 10),
+        );
+        assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 0);
+        mbp.on_datagram(
+            &mbp_wire::datagram(0, 0, 1, &[mbp_level(7, 1, MBP_BID, 100, 5, 1)]),
+            &ctx(PortRole::Mktdata, 20),
+        );
+        assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 20);
+    }
+
+    #[test]
+    fn live_at_moves_on_a_heartbeat() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let ctx = |role, now| board_ctx(&arbiter, &instruments, role, PUB_A, now);
+
+        let board = ChannelBoard::new();
+        let mut tob = TobProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        tob.on_datagram(
+            &tob_datagram(0, &[enc_instrument_def(41, "INST-41", 1)]),
+            &ctx(PortRole::Refdata, 10),
+        );
+        tob.on_datagram(
+            &tob_datagram(1, &[tob_heartbeat()]),
+            &ctx(PortRole::Mktdata, 30),
+        );
+        assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 30);
+
+        let board = ChannelBoard::new();
+        let mut mid = MidpointProcessor::new().with_channel_board(Some(board.clone()));
+        mid.on_datagram(
+            &midpoint_datagram_seq(0, &[mid_def(41)]),
+            &ctx(PortRole::Refdata, 10),
+        );
+        mid.on_datagram(
+            &midpoint_datagram_seq(1, &[tob_heartbeat()]),
+            &ctx(PortRole::Mktdata, 30),
+        );
+        assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 30);
+
+        let board = ChannelBoard::new();
+        let mut mbo = MboProcessor::new(Arc::new(Mutex::new(HashMap::new())), tape(false))
+            .with_channel_board(Some(board.clone()));
+        mbo.on_datagram(
+            &datagram(&[enc_instrument_def(0, "INST-0", 1)]),
+            &ctx(PortRole::Refdata, 10),
+        );
+        mbo.on_datagram(&datagram(&[tob_heartbeat()]), &ctx(PortRole::Mktdata, 30));
+        assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 30);
+
+        let board = ChannelBoard::new();
+        let mut mbp = MbpProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        mbp.on_datagram(
+            &mbp_wire::datagram(0, 0, 0, &mbp_defs(&[7])),
+            &ctx(PortRole::Refdata, 10),
+        );
+        mbp.on_datagram(
+            &mbp_wire::datagram(0, 0, 1, &[mbp_wire::enc_heartbeat(1)]),
+            &ctx(PortRole::Mktdata, 30),
+        );
+        assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 30);
+    }
+
+    #[test]
+    fn live_at_moves_on_a_manifest_summary() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let ctx = |now| board_ctx(&arbiter, &instruments, PortRole::Refdata, PUB_A, now);
+
+        let board = ChannelBoard::new();
+        let mut tob = TobProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        tob.on_datagram(&tob_datagram(0, &[enc_manifest_summary(1, 1)]), &ctx(40));
+        assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 40);
+
+        let board = ChannelBoard::new();
+        let mut mbp = MbpProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        mbp.on_datagram(&mbp_wire::datagram(0, 0, 0, &mbp_refdata(&[])), &ctx(40));
+        assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 40);
+    }
+
+    #[test]
+    fn mbp_snapshot_messages_move_live_at() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let ctx = |role, now| board_ctx(&arbiter, &instruments, role, PUB_A, now);
+        let board = ChannelBoard::new();
+        let mut mbp = MbpProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        mbp.on_datagram(
+            &mbp_wire::datagram(0, 0, 0, &mbp_defs(&[7])),
+            &ctx(PortRole::Refdata, 10),
+        );
+        mbp.on_datagram(
+            &mbp_wire::datagram(0, 0, 0, &mbp_snapshot(7, 1, 0, 0, &[(MBP_BID, 100, 5)])),
+            &ctx(PortRole::Snapshot, 50),
+        );
+        assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 50);
+    }
+
+    /// One publisher, two channels on one port: each channel's list completes on its own count.
+    #[test]
+    fn list_complete_is_per_channel_on_a_flat_row() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let ctx = || board_ctx(&arbiter, &instruments, PortRole::Refdata, PUB_A, 1);
+
+        let board = ChannelBoard::new();
+        let mut tob = TobProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        tob.on_datagram(
+            &tob_datagram_on_channel(
+                1,
+                0,
+                &[
+                    enc_manifest_summary(1, 2),
+                    enc_instrument_def(1, "A", 1),
+                    enc_instrument_def(2, "B", 1),
+                ],
+            ),
+            &ctx(),
+        );
+        tob.on_datagram(
+            &tob_datagram_on_channel(
+                2,
+                0,
+                &[enc_manifest_summary(1, 2), enc_instrument_def(3, "C", 1)],
+            ),
+            &ctx(),
+        );
+        assert!(cell(&board, 1, PUB_A).list_complete);
+        assert!(!cell(&board, 2, PUB_A).list_complete);
+
+        let board = ChannelBoard::new();
+        let mut mbp = MbpProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        mbp.on_datagram(&mbp_wire::datagram(1, 0, 0, &mbp_refdata(&[1, 2])), &ctx());
+        let mut short = mbp_refdata(&[3, 4]);
+        short.pop();
+        mbp.on_datagram(&mbp_wire::datagram(2, 0, 0, &short), &ctx());
+        assert!(cell(&board, 1, PUB_A).list_complete);
+        assert!(!cell(&board, 2, PUB_A).list_complete);
+    }
+
+    /// A complete list for `publisher` on `channel` from a top-of-book processor.
+    fn tob_complete(
+        tob: &mut TobProcessor,
+        arbiter: &SharedArbiter,
+        instruments: &crate::model::InstrumentSnapshot,
+        channel: u8,
+        publisher: IpAddr,
+    ) {
+        tob.on_datagram(
+            &tob_datagram_on_channel(
+                channel,
+                0,
+                &[enc_manifest_summary(1, 1), enc_instrument_def(41, "X", 1)],
+            ),
+            &board_ctx(arbiter, instruments, PortRole::Refdata, publisher, 1),
+        );
+    }
+
+    /// Two publishers on one channel, and a second channel of the first: a `ChannelReset` clears only
+    /// the instance that sent it.
+    #[test]
+    fn channel_reset_clears_that_instances_flags_only() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let board = ChannelBoard::new();
+        let mut tob = TobProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        tob_complete(&mut tob, &arbiter, &instruments, 1, PUB_A);
+        tob_complete(&mut tob, &arbiter, &instruments, 1, PUB_B);
+        tob_complete(&mut tob, &arbiter, &instruments, 2, PUB_A);
+
+        tob.on_datagram(
+            &tob_datagram_on_channel(1, 1, &[enc_tob_channel_reset(9)]),
+            &board_ctx(&arbiter, &instruments, PortRole::Refdata, PUB_A, 2),
+        );
+        assert!(!cell(&board, 1, PUB_A).list_complete);
+        assert!(
+            cell(&board, 1, PUB_B).list_complete,
+            "the peer instance keeps its flags"
+        );
+        assert!(
+            cell(&board, 2, PUB_A).list_complete,
+            "the publisher's other channel keeps its flags"
+        );
+    }
+
+    #[test]
+    fn a_new_reset_count_clears_that_instances_flags() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let board = ChannelBoard::new();
+        let mut tob = TobProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        tob_complete(&mut tob, &arbiter, &instruments, 1, PUB_A);
+        tob_complete(&mut tob, &arbiter, &instruments, 1, PUB_B);
+        tob.on_datagram(
+            &stamped(tob_datagram(1, &[]), 1, 1),
+            &board_ctx(&arbiter, &instruments, PortRole::Refdata, PUB_A, 2),
+        );
+        assert!(!cell(&board, 1, PUB_A).list_complete);
+        assert!(cell(&board, 1, PUB_B).list_complete);
+
+        let board = ChannelBoard::new();
+        let mut mbp = MbpProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        let ctx = |publisher| board_ctx(&arbiter, &instruments, PortRole::Refdata, publisher, 1);
+        mbp.on_datagram(
+            &mbp_wire::datagram(1, 0, 0, &mbp_refdata(&[1])),
+            &ctx(PUB_A),
+        );
+        mbp.on_datagram(
+            &mbp_wire::datagram(1, 0, 0, &mbp_refdata(&[1])),
+            &ctx(PUB_B),
+        );
+        mbp.on_datagram(&mbp_wire::datagram(1, 255, 1, &[]), &ctx(PUB_A));
+        assert!(!cell(&board, 1, PUB_A).list_complete);
+        assert!(cell(&board, 1, PUB_B).list_complete);
+    }
+
+    /// `EndOfSession` is what a publisher sends when it shuts down, while its peers may be live: it
+    /// is recorded and leaves every flag as it was.
+    #[test]
+    fn end_of_session_records_ended_and_sets_no_halt() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let ctx = |role, now| board_ctx(&arbiter, &instruments, role, PUB_A, now);
+
+        let board = ChannelBoard::new();
+        let mut tob = TobProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        tob_complete(&mut tob, &arbiter, &instruments, 0, PUB_A);
+        tob.on_datagram(
+            &tob_datagram(1, &[enc_tob_end_of_session(1)]),
+            &ctx(PortRole::Refdata, 60),
+        );
+        let v = cell(&board, 0, PUB_A);
+        assert_eq!(v.ended_at_ns, 60);
+        assert!(v.list_complete);
+
+        let board = ChannelBoard::new();
+        let mut mbp = MbpProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        mbp.on_datagram(
+            &mbp_wire::datagram(0, 0, 0, &mbp_refdata(&[7])),
+            &ctx(PortRole::Refdata, 1),
+        );
+        mbp.on_datagram(
+            &mbp_wire::datagram(0, 0, 1, &[mbp_wire::enc_end_of_session(1)]),
+            &ctx(PortRole::Mktdata, 60),
+        );
+        let v = cell(&board, 0, PUB_A);
+        assert_eq!(v.ended_at_ns, 60);
+        assert!(v.list_complete);
+
+        let board = ChannelBoard::new();
+        let mut mbo = MboProcessor::new(Arc::new(Mutex::new(HashMap::new())), tape(false))
+            .with_channel_board(Some(board.clone()));
+        mbo.on_datagram(
+            &datagram(&[
+                enc_manifest_summary(1, 1),
+                enc_instrument_def(0, "INST-0", 1),
+            ]),
+            &ctx(PortRole::Refdata, 1),
+        );
+        mbo.on_datagram(
+            &datagram(&[enc_end_of_session(1)]),
+            &ctx(PortRole::Mktdata, 60),
+        );
+        let v = cell(&board, 0, PUB_A);
+        assert_eq!(v.ended_at_ns, 60);
+        assert!(v.list_complete);
+    }
+
+    fn mbo_empty_snapshot(id: u32, sid: u32) -> Vec<Vec<u8>> {
+        vec![
+            enc_snapshot_begin(&SnapshotBegin {
+                instrument_id: id,
+                anchor_seq: 0,
+                total_orders: 0,
+                snapshot_id: sid,
+                last_instrument_seq: 0,
+                ts: 1,
+            }),
+            enc_snapshot_end(&SnapshotEnd {
+                instrument_id: id,
+                anchor_seq: 0,
+                snapshot_id: sid,
+            }),
+        ]
+    }
+
+    /// Books are ready only once every instrument defined on the channel has a synced book.
+    #[test]
+    fn mbo_books_ready_after_a_full_snapshot_cycle() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let ctx = |role| board_ctx(&arbiter, &instruments, role, PUB_A, 1);
+        let board = ChannelBoard::new();
+        let mut mbo = MboProcessor::new(Arc::new(Mutex::new(HashMap::new())), tape(false))
+            .with_channel_board(Some(board.clone()));
+        mbo.on_datagram(
+            &datagram(&[
+                enc_manifest_summary(1, 2),
+                enc_instrument_def(0, "INST-0", 1),
+                enc_instrument_def(1, "INST-1", 1),
+            ]),
+            &ctx(PortRole::Refdata),
+        );
+        mbo.on_datagram(
+            &datagram(&mbo_empty_snapshot(0, 1)),
+            &ctx(PortRole::Snapshot),
+        );
+        assert!(
+            !cell(&board, 0, PUB_A).books_ready,
+            "instrument 1 has no book yet"
+        );
+        mbo.on_datagram(
+            &datagram(&mbo_empty_snapshot(1, 1)),
+            &ctx(PortRole::Snapshot),
+        );
+        assert!(cell(&board, 0, PUB_A).books_ready);
+    }
+
+    /// A mirror stamps channel `N + offset`: its instance files under the channel it mirrors and its
+    /// own address, and nothing files under the raw wire channel.
+    #[test]
+    fn mirror_publisher_marks_its_own_instance_on_the_canonical_channel() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let board = ChannelBoard::new();
+        let mut mbp = MbpProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        let mut ctx = mbp_ctx_mirrored("TV", &arbiter, &instruments, PortRole::Refdata, 100);
+        ctx.publisher = PUB_B;
+        ctx.recv_ts_ns = 70;
+        mbp.on_datagram(&mbp_wire::datagram(110, 0, 0, &mbp_refdata(&[7])), &ctx);
+        let views = board.views();
+        assert_eq!(views.len(), 1);
+        assert_eq!((views[0].0.channel, views[0].0.publisher), (10, PUB_B));
+        assert_eq!(views[0].1.live_at_ns, 70);
+        assert!(views[0].1.list_complete);
+    }
+
+    /// A new processor is what a receiver registered again starts with: each instance it hears from
+    /// must earn its list again, and an instance it has not heard from is left alone.
+    #[test]
+    fn re_registering_a_receiver_clears_its_instances_flags() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let board = ChannelBoard::new();
+        let mut first = TobProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        tob_complete(&mut first, &arbiter, &instruments, 1, PUB_A);
+        tob_complete(&mut first, &arbiter, &instruments, 1, PUB_B);
+        drop(first);
+
+        let mut second = TobProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        second.on_datagram(
+            &tob_datagram_on_channel(1, 0, &[enc_instrument_def(41, "X", 1)]),
+            &board_ctx(&arbiter, &instruments, PortRole::Refdata, PUB_A, 2),
+        );
+        assert!(!cell(&board, 1, PUB_A).list_complete);
+        assert!(cell(&board, 1, PUB_B).list_complete);
+        tob_complete(&mut second, &arbiter, &instruments, 1, PUB_A);
+        assert!(cell(&board, 1, PUB_A).list_complete);
+    }
+
+    /// Without a board the processors behave exactly as before.
+    #[test]
+    fn no_board_no_writes() {
+        let run = |board: Option<ChannelBoard>| {
+            let (arbiter, mut rx, instruments) = mbp_harness();
+            let mut tob = TobProcessor::new(tape(true)).with_channel_board(board);
+            let ctx = |role, now| board_ctx(&arbiter, &instruments, role, PUB_A, now);
+            tob.on_datagram(
+                &tob_datagram(
+                    0,
+                    &[enc_manifest_summary(1, 1), enc_instrument_def(41, "X", 1)],
+                ),
+                &ctx(PortRole::Refdata, 1),
+            );
+            tob.on_datagram(
+                &tob_datagram(
+                    1,
+                    &[
+                        enc_tob_quote(41, 1, 5),
+                        enc_tob_trade(41, 1, 9),
+                        tob_heartbeat(),
+                    ],
+                ),
+                &ctx(PortRole::Mktdata, 2),
+            );
+            tob.on_datagram(
+                &tob_datagram(2, &[enc_tob_channel_reset(3), enc_tob_end_of_session(4)]),
+                &ctx(PortRole::Refdata, 3),
+            );
+            format!("{:?}", drain_all(&mut rx))
+        };
+        let board = ChannelBoard::new();
+        assert_eq!(run(None), run(Some(board.clone())));
+        assert_eq!(board.views().len(), 1);
     }
 }

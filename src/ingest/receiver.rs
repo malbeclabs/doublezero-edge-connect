@@ -59,6 +59,7 @@ const IFACE_POLL: Duration = Duration::from_millis(500);
 use crate::{
     ingest::{
         arbiter::{lock, SharedArbiter, Transport},
+        channel_state::ChannelBoard,
         feeds::{feeds, Feed, FeedKind, FeedPorts, FeedPublisher},
         health::{FeedHealth, ReceiverKey, SharedFeedHealth, StatusKey},
         processor::{MboProcessor, MbpProcessor, MidpointProcessor, TobProcessor, MAX_PUBLISHERS},
@@ -1099,6 +1100,7 @@ pub async fn run_feed(
     depth: DepthSnapshot,
     health: SharedFeedHealth,
     tape: TapeOwner,
+    channel_board: Option<ChannelBoard>,
 ) -> Result<()> {
     let venue: &'static str = feed.venue;
     match feed.kind {
@@ -1119,7 +1121,7 @@ pub async fn run_feed(
                 instruments,
                 health,
                 feed.mirror_offset,
-                TobProcessor::new(tape),
+                TobProcessor::new(tape).with_channel_board(channel_board),
             )
             .await
         }
@@ -1140,7 +1142,7 @@ pub async fn run_feed(
                 instruments,
                 health,
                 feed.mirror_offset,
-                MidpointProcessor::new(),
+                MidpointProcessor::new().with_channel_board(channel_board),
             )
             .await
         }
@@ -1177,7 +1179,7 @@ pub async fn run_feed(
                 instruments,
                 health,
                 feed.mirror_offset,
-                MboProcessor::new(depth, tape),
+                MboProcessor::new(depth, tape).with_channel_board(channel_board),
             )
             .await
         }
@@ -1214,7 +1216,7 @@ pub async fn run_feed(
                 instruments,
                 health,
                 feed.mirror_offset,
-                MbpProcessor::new(tape),
+                MbpProcessor::new(tape).with_channel_board(channel_board),
             )
             .await
         }

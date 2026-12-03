@@ -1051,6 +1051,9 @@ async fn main() -> Result<()> {
             quote_map,
             shred: shred_params,
             diagnostics,
+            // Nothing reads per-channel state or the host link yet.
+            channel_board: None,
+            host_link: None,
         })
         .run(),
     );

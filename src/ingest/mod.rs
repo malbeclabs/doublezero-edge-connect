@@ -9,6 +9,7 @@ pub mod arbiter;
 pub mod authority;
 pub mod book;
 pub mod channel_filter;
+pub mod channel_state;
 pub mod codec;
 pub mod codec_common;
 pub mod codec_mbo;
