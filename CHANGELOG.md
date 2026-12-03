@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old way. PROTOCOL.md records the same note beside the deprecation.
 
 ### Security
+- **`pin-project-lite 0.2.17 -> 0.2.19`: 0.2.17 was yanked.** Lockfile only. `cargo-deny` is a required check and refuses a yanked crate.
 - **Seven RustSec advisories against the lockfile cleared, each at its minimum patched version.**
   `rustls 0.23.45 -> 0.23.46` (RUSTSEC-2026-0346/0347/0348/0349), `rustls-webpki 0.103.15 ->
   0.103.16` (0382), `webpki-roots 1.0.8 -> 1.0.10` (0381, distrusted emSign roots) and `tokio

@@ -14,8 +14,7 @@
 //! either checked here or harmless under the profile, and a test in `main.rs` fails on any argument
 //! missing from it.
 
-use std::net::SocketAddr;
-use std::sync::OnceLock;
+use std::{net::SocketAddr, sync::OnceLock};
 
 /// A deployment profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -106,13 +105,13 @@ pub fn check_market_data(s: &Settings) -> Vec<Violation> {
             "set KALSHI_WS_BIND=\"\"",
         ),
         (
-            !s.ws_input_coins.is_empty(),
+            named(s.ws_input_coins),
             "WS_INPUT_COINS",
             list(s.ws_input_coins),
             "unset WS_INPUT_COINS",
         ),
         (
-            !s.phoenix_ws_input_markets.is_empty(),
+            named(s.phoenix_ws_input_markets),
             "PHOENIX_WS_INPUT_MARKETS",
             list(s.phoenix_ws_input_markets),
             "unset PHOENIX_WS_INPUT_MARKETS",
@@ -126,7 +125,7 @@ pub fn check_market_data(s: &Settings) -> Vec<Violation> {
         ),
         // Disabling wins over explicit sources, but setting them says someone meant it to run.
         (
-            !s.shred_sources.is_empty(),
+            named(s.shred_sources),
             "DZ_SHRED_SOURCES",
             list(s.shred_sources),
             "unset DZ_SHRED_SOURCES",
@@ -190,6 +189,12 @@ pub fn refusal(v: &[Violation]) -> anyhow::Error {
 fn loopback(bind: &str) -> bool {
     bind.parse::<SocketAddr>()
         .is_ok_and(|a| a.ip().is_loopback())
+}
+
+/// A list naming at least one entry. An empty name turns nothing on (the public inputs drop it), and
+/// the installers relay a variable set to empty, so `WS_INPUT_COINS=""` must pass.
+fn named(list: &[String]) -> bool {
+    list.iter().any(|n| !n.is_empty())
 }
 
 fn loopback_or_empty(bind: &str) -> bool {
@@ -353,6 +358,19 @@ mod tests {
             },
             "PHOENIX_WS_INPUT_MARKETS",
         );
+    }
+
+    /// `WS_INPUT_COINS=""` parses to one empty name, which turns nothing on.
+    #[test]
+    fn an_empty_name_in_a_list_passes() {
+        let empty = [String::new()];
+        let s = Settings {
+            ws_input_coins: &empty,
+            phoenix_ws_input_markets: &empty,
+            shred_sources: &empty,
+            ..market_data_ok()
+        };
+        assert_eq!(check_market_data(&s), []);
     }
 
     #[test]
