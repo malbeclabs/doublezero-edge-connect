@@ -1725,6 +1725,7 @@ mod tests {
             crate::model::lock(&catalog).insert(
                 market.clone(),
                 crate::model::NormalizedInstrument {
+                    symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                     venue: "MBPDEPART".into(),
                     source_name: "MBPDEPART".into(),
                     source_id: 0,

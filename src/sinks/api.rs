@@ -1624,6 +1624,7 @@ mod tests {
         qty_exponent: i8,
     ) -> NormalizedInstrument {
         NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
             tick_size: 0,
             asset_class: 0,
             venue: venue.into(),

@@ -1287,6 +1287,7 @@ mod tests {
             "stamped, not left at 0"
         );
         let i = prepare(&FeedMessage::Instrument(NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
             tick_size: 0,
             asset_class: 0,
             venue: "KALSHI".into(),
@@ -1542,6 +1543,7 @@ mod tests {
                     n as u32,
                 ),
                 NormalizedInstrument {
+                    symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                     tick_size: 0,
                     asset_class: 0,
                     venue: "HYPERLIQUID".into(),
@@ -1650,6 +1652,7 @@ mod tests {
                     7u32,
                 ),
                 NormalizedInstrument {
+                    symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                     tick_size: 0,
                     asset_class: 0,
                     venue: "BINANCE".into(),
@@ -1785,6 +1788,7 @@ mod tests {
                     41u32,
                 ),
                 NormalizedInstrument {
+                    symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                     tick_size: 0,
                     asset_class: 0,
                     venue: "KALSHI".into(),
@@ -2419,6 +2423,7 @@ mod tests {
                 41u32,
             ),
             NormalizedInstrument {
+                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                 tick_size: 0,
                 asset_class: 0,
                 venue: "KALSHI".into(),
@@ -3075,6 +3080,7 @@ mod tests {
                 41u32,
             ),
             NormalizedInstrument {
+                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                 tick_size: 0,
                 asset_class: 0,
                 venue: "KALSHI".into(),

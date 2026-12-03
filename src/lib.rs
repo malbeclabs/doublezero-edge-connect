@@ -14,3 +14,4 @@ pub mod model;
 pub mod products;
 pub mod shred;
 pub mod sinks;
+pub mod symbol;

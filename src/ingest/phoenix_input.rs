@@ -406,6 +406,7 @@ mod tests {
         map.lock().unwrap().insert(
             (phoenix_venue().into(), PHOENIX_CATEGORY.into(), 0u8, 1u32),
             NormalizedInstrument {
+                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                 tick_size: 0,
                 asset_class: 0,
                 venue: phoenix_venue().into(),

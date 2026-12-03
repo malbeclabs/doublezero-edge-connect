@@ -434,6 +434,7 @@ mod tests {
                 1u32,
             ),
             NormalizedInstrument {
+                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                 tick_size: 0,
                 asset_class: 0,
                 venue: hl_venue().into(),
@@ -580,6 +581,7 @@ mod tests {
         instruments.lock().unwrap().insert(
             (hl_venue().into(), "hl-perps".into(), 7u8, 1u32),
             NormalizedInstrument {
+                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                 tick_size: 0,
                 asset_class: 0,
                 venue: hl_venue().into(),

@@ -2087,6 +2087,7 @@ mod tests {
         r.cfg.instruments.lock().unwrap().insert(
             ("KALSHI".into(), "events".into(), 10u8, 1u32),
             crate::model::NormalizedInstrument {
+                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                 tick_size: 0,
                 asset_class: 0,
                 venue: "KALSHI".into(),
@@ -2304,6 +2305,7 @@ mod tests {
         r.cfg.instruments.lock().unwrap().insert(
             catalog_key.clone(),
             crate::model::NormalizedInstrument {
+                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                 tick_size: 0,
                 asset_class: 0,
                 venue: "KALSHI".into(),
@@ -2396,6 +2398,7 @@ mod tests {
         r.cfg.instruments.lock().unwrap().insert(
             catalog_key.clone(),
             crate::model::NormalizedInstrument {
+                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                 tick_size: 0,
                 asset_class: 0,
                 venue: "KALSHI".into(),
@@ -2470,6 +2473,7 @@ mod tests {
         r.cfg.instruments.lock().unwrap().insert(
             catalog_key.clone(),
             crate::model::NormalizedInstrument {
+                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                 tick_size: 0,
                 asset_class: 0,
                 venue: "KALSHI".into(),
@@ -2565,6 +2569,7 @@ mod tests {
         r.cfg.instruments.lock().unwrap().insert(
             catalog_key.clone(),
             crate::model::NormalizedInstrument {
+                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                 tick_size: 0,
                 asset_class: 0,
                 venue: "KALSHI".into(),
@@ -2690,6 +2695,7 @@ mod tests {
         r.cfg.instruments.lock().unwrap().insert(
             catalog_key.clone(),
             crate::model::NormalizedInstrument {
+                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                 tick_size: 0,
                 asset_class: 0,
                 venue: "KALSHI".into(),
@@ -2918,6 +2924,7 @@ mod tests {
         instrument_id: u32,
     ) -> crate::model::NormalizedInstrument {
         crate::model::NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
             tick_size: 0,
             asset_class: 0,
             venue: venue.into(),

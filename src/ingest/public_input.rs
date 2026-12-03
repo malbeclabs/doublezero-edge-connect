@@ -550,6 +550,7 @@ mod tests {
         let mut map = std::collections::HashMap::new();
         for &(source_id, label, symbol, instrument_id) in entries {
             let i = crate::model::NormalizedInstrument {
+                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                 tick_size: 0,
                 asset_class: 0,
                 venue: label.into(),

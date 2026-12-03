@@ -281,6 +281,10 @@ impl<D: InstrumentDef> PerPublisher<D> {
 /// surfacing rather than silently clobbering. `category` is part of the key precisely so this
 /// never fires across two *different* universes that legitimately disagree on precision — see
 /// `InstrumentSnapshot`'s doc.
+///
+/// It also stamps the entry's `symbol_verdict`: reused from the entry it replaces when the symbol
+/// is unchanged, so a refdata burst re-announcing a symbol judges it once, and judged afresh
+/// otherwise, counting an unclean result on `dz_symbols_unservable_total`.
 fn upsert_instrument(instruments: &crate::model::InstrumentSnapshot, inst: &NormalizedInstrument) {
     let key = (
         SourceKey::of(inst),
@@ -289,6 +293,16 @@ fn upsert_instrument(instruments: &crate::model::InstrumentSnapshot, inst: &Norm
         inst.instrument_id,
     );
     let mut map = crate::model::lock(instruments);
+    let symbol_verdict = match map.get(&key) {
+        Some(prev) if prev.symbol == inst.symbol => prev.symbol_verdict,
+        _ => {
+            let v = crate::symbol::verdict(&inst.symbol);
+            if !v.is_clean() {
+                note_unservable_symbol(inst, v);
+            }
+            v
+        }
+    };
     if let Some(prev) = map.get(&key) {
         if prev.price_exponent != inst.price_exponent || prev.qty_exponent != inst.qty_exponent {
             warn!(
@@ -305,7 +319,41 @@ fn upsert_instrument(instruments: &crate::model::InstrumentSnapshot, inst: &Norm
             );
         }
     }
-    map.insert(key, inst.clone());
+    map.insert(
+        key,
+        NormalizedInstrument {
+            symbol_verdict,
+            ..inst.clone()
+        },
+    );
+}
+
+/// Count a symbol the market-data API will not serve, and log it: at `warn` the first time per
+/// `(venue, category, reason)`, at `debug` after, so a venue publishing many cannot flood the log.
+/// The symbol is logged escaped, since it is the untrusted text in question.
+fn note_unservable_symbol(inst: &NormalizedInstrument, v: crate::symbol::SymbolVerdict) {
+    /// `(venue, category, reason)` already logged at `warn`.
+    type Seen = std::sync::Mutex<HashSet<(Arc<str>, Arc<str>, &'static str)>>;
+    static SEEN: std::sync::OnceLock<Seen> = std::sync::OnceLock::new();
+    crate::metrics::metrics()
+        .symbols_unservable
+        .with_label_values(&[&inst.venue, v.reason()])
+        .inc();
+    let first = crate::model::lock(SEEN.get_or_init(Default::default)).insert((
+        inst.venue.clone(),
+        inst.category.clone(),
+        v.reason(),
+    ));
+    let symbol = inst.symbol.escape_debug();
+    if first {
+        warn!(venue = %inst.venue, category = %inst.category, reason = v.reason(), %symbol,
+            channel = inst.channel, instrument_id = inst.instrument_id,
+            "instrument symbol will not be served by the market-data API (further ones at debug)");
+    } else {
+        debug!(venue = %inst.venue, category = %inst.category, reason = v.reason(), %symbol,
+            channel = inst.channel, instrument_id = inst.instrument_id,
+            "instrument symbol will not be served by the market-data API");
+    }
 }
 
 /// Remove one `(venue, category, channel, instrument_id)` entry from the shared snapshot — the
@@ -473,6 +521,7 @@ impl TobProcessor {
             .insert(SourceKey::from_id(source_id));
         let source = venue_arc(source_label(source_id));
         let inst = NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
             venue: source.clone(),
             source_name: source.clone(),
             source_id,
@@ -666,6 +715,7 @@ impl DatagramProcessor for TobProcessor {
                         if d.source_id.is_none() || d.source_id == Some(source_id) {
                             let source = venue_arc(source_label(source_id));
                             let inst = NormalizedInstrument {
+                                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                                 venue: source.clone(),
                                 source_name: source.clone(),
                                 source_id,
@@ -910,6 +960,7 @@ impl MidpointProcessor {
         self.revealed.insert(key, source_id);
         let source = venue_arc(source_label(source_id));
         let inst = NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
             // The Midpoint feed keeps its own slimmed definition, which has no `Tick Size` field —
             // 0 is the "not stated" the consumer contract already defines for it.
             tick_size: 0,
@@ -1003,6 +1054,7 @@ impl DatagramProcessor for MidpointProcessor {
                     if let Some(&source_id) = self.revealed.get(&key) {
                         let source = venue_arc(source_label(source_id));
                         let inst = NormalizedInstrument {
+                            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                             tick_size: 0, // no `Tick Size` on the Midpoint definition — see above
                             asset_class: 0,
                             venue: source.clone(),
@@ -1235,6 +1287,7 @@ impl MboProcessor {
         );
         let source = venue_arc(source_label(source_id));
         let inst = NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
             venue: source.clone(),
             source_name: source.clone(),
             source_id,
@@ -1802,6 +1855,7 @@ impl DatagramProcessor for MboProcessor {
                         if d.source_id.is_none() || d.source_id == Some(source_id) {
                             let source = venue_arc(source_label(source_id));
                             let inst = NormalizedInstrument {
+                                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                                 venue: source.clone(),
                                 source_name: source.clone(),
                                 source_id,
@@ -2524,6 +2578,7 @@ impl MbpProcessor {
         );
         let source = venue_arc(source_label(source_id));
         let inst = NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
             venue: source.clone(),
             source_name: source.clone(),
             source_id,
@@ -3314,6 +3369,7 @@ impl DatagramProcessor for MbpProcessor {
                         if d.source_id.is_none() || d.source_id == Some(source_id) {
                             let source = venue_arc(source_label(source_id));
                             let inst = NormalizedInstrument {
+                                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                                 venue: source.clone(),
                                 source_name: source.clone(),
                                 source_id,
@@ -6657,6 +6713,7 @@ mod tests {
         let instruments: crate::model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
 
         let base = NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
             tick_size: 0,
             asset_class: 0,
             venue: "TestVenue".into(),
@@ -6706,6 +6763,133 @@ mod tests {
             );
             assert_eq!(entry.qty_exponent, -5, "last writer's qty_exponent wins");
         }
+    }
+
+    /// An instrument on `venue` (a name no other test uses, since the counter is process-global)
+    /// carrying `symbol`.
+    fn verdict_instrument(venue: &str, symbol: &str) -> NormalizedInstrument {
+        NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
+            tick_size: 0,
+            asset_class: 0,
+            venue: venue.into(),
+            source_name: venue.into(),
+            source_id: 0,
+            symbol: symbol.into(),
+            channel: 0,
+            instrument_id: 1,
+            category: "default".into(),
+            price_exponent: -2,
+            qty_exponent: -4,
+        }
+    }
+
+    fn stored(instruments: &crate::model::InstrumentSnapshot, venue: &str) -> NormalizedInstrument {
+        instruments
+            .lock()
+            .unwrap()
+            .get(&(venue.into(), "default".into(), 0u8, 1u32))
+            .cloned()
+            .expect("stored")
+    }
+
+    fn unservable(venue: &str, reason: &str) -> u64 {
+        crate::metrics::metrics()
+            .symbols_unservable
+            .with_label_values(&[venue, reason])
+            .get()
+    }
+
+    #[test]
+    fn upsert_stamps_the_symbol_verdict() {
+        use crate::symbol::SymbolVerdict;
+        let instruments: crate::model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        upsert_instrument(&instruments, &verdict_instrument("VerdictClean", "BTC"));
+        assert_eq!(
+            stored(&instruments, "VerdictClean").symbol_verdict,
+            SymbolVerdict::Clean
+        );
+
+        upsert_instrument(
+            &instruments,
+            &verdict_instrument("VerdictZwsp", "BTC\u{200B}"),
+        );
+        let entry = stored(&instruments, "VerdictZwsp");
+        assert_eq!(entry.symbol_verdict, SymbolVerdict::OutsideAllowlist);
+        assert_eq!(
+            &*entry.symbol, "BTC\u{200B}",
+            "the symbol is never rewritten"
+        );
+    }
+
+    /// A refdata burst re-announcing an unchanged symbol judges and counts it once.
+    #[test]
+    fn upsert_reuses_the_verdict_for_an_unchanged_symbol() {
+        let instruments: crate::model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        let inst = verdict_instrument("VerdictReuse", "BTC\u{200B}");
+        upsert_instrument(&instruments, &inst);
+        upsert_instrument(&instruments, &inst);
+        assert_eq!(unservable("VerdictReuse", "outside_allowlist"), 1);
+    }
+
+    #[test]
+    fn upsert_recomputes_when_the_symbol_changes() {
+        let instruments: crate::model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        upsert_instrument(&instruments, &verdict_instrument("VerdictChange", "BTC"));
+        upsert_instrument(
+            &instruments,
+            &verdict_instrument("VerdictChange", "BTC\u{0007}"),
+        );
+        assert_eq!(
+            stored(&instruments, "VerdictChange").symbol_verdict,
+            crate::symbol::SymbolVerdict::OutsideAllowlist
+        );
+        assert_eq!(unservable("VerdictChange", "outside_allowlist"), 1);
+    }
+
+    /// The verdict is for the market-data API alone: the paid WebSocket's `instrument` message
+    /// carries the symbol as received.
+    #[test]
+    fn the_ws_instrument_message_keeps_the_raw_symbol() {
+        let (arbiter, mut rx, instruments) = mbp_harness();
+        let mut proc = TobProcessor::new(tape(false));
+        proc.on_datagram(
+            &tob_datagram_on_channel(
+                5,
+                0,
+                &[
+                    enc_manifest_summary(1, 1),
+                    enc_instrument_def(41, "BTC\u{200B}", 1),
+                ],
+            ),
+            &make_ctx(&arbiter, &instruments, PortRole::Refdata),
+        );
+        // The definition is announced with the first quote that names it.
+        proc.on_datagram(
+            &tob_datagram_on_channel(5, 1, &[enc_tob_quote(41, 1, 1_000)]),
+            &make_ctx(&arbiter, &instruments, PortRole::Mktdata),
+        );
+        let mut announced = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let FeedMessage::Instrument(i) = &*m {
+                announced.push(i.clone());
+            }
+        }
+        assert_eq!(announced.len(), 1, "{announced:?}");
+        assert_eq!(&*announced[0].symbol, "BTC\u{200B}");
+        let json = serde_json::to_value(FeedMessage::Instrument(announced[0].clone())).unwrap();
+        assert_eq!(json["symbol"], "BTC\u{200B}");
+        assert!(json.get("symbol_verdict").is_none(), "{json}");
+        let catalog = instruments.lock().unwrap();
+        let entry = catalog
+            .values()
+            .find(|i| i.instrument_id == 41)
+            .expect("catalogued");
+        assert_eq!(&*entry.symbol, "BTC\u{200B}");
+        assert_eq!(
+            entry.symbol_verdict,
+            crate::symbol::SymbolVerdict::OutsideAllowlist
+        );
     }
 
     /// An `OrderAdd` for an instrument whose definition we don't yet hold must not mint a book — an

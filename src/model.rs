@@ -553,6 +553,12 @@ pub struct NormalizedInstrument {
     /// serialized: `sinks::kalshi` serves only Prediction Binary (`2`) markets.
     #[serde(skip)]
     pub asset_class: u8,
+    /// Whether `symbol` may be served under its own name to market-data clients
+    /// (`symbol::verdict`), stamped by the processor on each catalog write. Never serialized, and
+    /// never a rewrite: the paid WebSocket and `/v1` carry `symbol` as received. `Unchecked` on
+    /// every other writer's entry.
+    #[serde(skip)]
+    pub symbol_verdict: crate::symbol::SymbolVerdict,
 }
 
 /// A venue-level feed-health status (the PROTOCOL.md `status` candidate extension). Emitted when
@@ -1309,6 +1315,30 @@ pub fn now_mono_ns() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_instrument_keeps_its_symbol_verdict_off_the_wire() {
+        let inst = NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::OutsideAllowlist,
+            tick_size: 0,
+            asset_class: 0,
+            venue: "V".into(),
+            source_name: "V".into(),
+            source_id: 1,
+            symbol: "BTC\u{200B}".into(),
+            channel: 0,
+            instrument_id: 1,
+            category: "c".into(),
+            price_exponent: -2,
+            qty_exponent: -4,
+        };
+        let json = serde_json::to_value(&inst).unwrap();
+        assert!(json.get("symbol_verdict").is_none(), "{json}");
+        assert_eq!(json["symbol"], "BTC\u{200B}");
+        let back: NormalizedInstrument = serde_json::from_value(json).unwrap();
+        assert_eq!(back.symbol_verdict, crate::symbol::SymbolVerdict::Unchecked);
+        assert_eq!(&*back.symbol, "BTC\u{200B}");
+    }
 
     #[test]
     fn source_key_equality_includes_the_id() {

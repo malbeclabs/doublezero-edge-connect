@@ -5395,6 +5395,7 @@ mod tests {
             model::lock(&catalog).insert(
                 market(iid),
                 crate::model::NormalizedInstrument {
+                    symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
                     venue: "SHARED".into(),
                     source_name: "SHARED".into(),
                     source_id: 1,
@@ -5880,6 +5881,7 @@ mod tests {
         qty_exponent: i8,
     ) -> FeedMessage {
         FeedMessage::Instrument(crate::model::NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
             tick_size: 0,
             asset_class: 0,
             venue: "HYPERLIQUID".into(),

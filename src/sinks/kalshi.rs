@@ -1659,6 +1659,7 @@ mod tests {
     fn instrument(id: u32, symbol: &str, asset_class: u8, exps: (i8, i8)) -> NormalizedInstrument {
         let (k, source) = (key(id), SourceKey::from_id(KALSHI_SOURCE_ID));
         NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
             venue: source.name_arc().clone(),
             source_name: source.name_arc().clone(),
             source_id: KALSHI_SOURCE_ID,
