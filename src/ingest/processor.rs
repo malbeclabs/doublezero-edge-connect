@@ -683,13 +683,22 @@ impl DatagramProcessor for TobProcessor {
         // Whether this datagram confirms its channel live, marked once after the loop.
         let mut live = false;
         for msg in messages {
-            live |= matches!(
-                msg,
-                Message::ManifestSummary(_)
-                    | Message::Quote(_)
-                    | Message::Trade(_)
-                    | Message::Heartbeat
-            );
+            // A manifest or heartbeat confirms its own channel; market data confirms the channel its
+            // instrument was defined on, which a publisher may number differently from the
+            // market-data datagram (see `InstanceTracker`).
+            live |= matches!(msg, Message::ManifestSummary(_) | Message::Heartbeat);
+            if self.instances.enabled() {
+                let instrument = match &msg {
+                    Message::Quote(q) => Some(q.instrument_id),
+                    Message::Trade(t) => Some(t.instrument_id),
+                    _ => None,
+                };
+                if let Some(c) = instrument
+                    .and_then(|id| self.pending_channel.get(&(ctx.publisher, id)).copied())
+                {
+                    self.instances.mark_live_canonical(ctx, c);
+                }
+            }
             match msg {
                 Message::ManifestSummary(m) if handle_refdata => {
                     // TEMP WORKAROUND: the live DZ Edge HL publisher currently emits
@@ -717,6 +726,7 @@ impl DatagramProcessor for TobProcessor {
                     self.instances.on_manifest(
                         ctx,
                         header.channel_id,
+                        true,
                         m.manifest_seq,
                         m.instrument_count,
                     );
@@ -765,8 +775,12 @@ impl DatagramProcessor for TobProcessor {
                     }
                     let instrument_id = d.instrument_id;
                     let eager_source_id = d.source_id;
-                    self.instances
-                        .on_definition(ctx, header.channel_id, instrument_id);
+                    self.instances.on_definition(
+                        ctx,
+                        header.channel_id,
+                        d.manifest_seq,
+                        instrument_id,
+                    );
                     self.state.get(ctx.publisher).on_instrument_definition(d);
                     // `reveal_if_needed` requires the definition it just stored above, so this
                     // must come after `on_instrument_definition`, not before.
@@ -1086,12 +1100,18 @@ impl DatagramProcessor for MidpointProcessor {
         // Whether this datagram confirms its channel live, marked once after the loop.
         let mut live = false;
         for msg in messages {
+            // As in `TobProcessor`: market data confirms its instrument's defined channel.
             live |= matches!(
                 msg,
-                codec_midpoint::Message::ManifestSummary(_)
-                    | codec_midpoint::Message::Midpoint(_)
-                    | codec_midpoint::Message::Heartbeat
+                codec_midpoint::Message::ManifestSummary(_) | codec_midpoint::Message::Heartbeat
             );
+            if self.instances.enabled() {
+                if let codec_midpoint::Message::Midpoint(mp) = &msg {
+                    if let Some(&c) = self.pending_channel.get(&(ctx.publisher, mp.instrument_id)) {
+                        self.instances.mark_live_canonical(ctx, c);
+                    }
+                }
+            }
             match msg {
                 codec_midpoint::Message::ManifestSummary(m) if handle_refdata => {
                     // Unlike the Top-of-Book HL publisher (which emits Valid=0 - see TobProcessor),
@@ -1105,6 +1125,7 @@ impl DatagramProcessor for MidpointProcessor {
                     self.instances.on_manifest(
                         ctx,
                         header.channel_id,
+                        m.valid,
                         m.manifest_seq,
                         m.instrument_count,
                     );
@@ -1136,8 +1157,12 @@ impl DatagramProcessor for MidpointProcessor {
                         upsert_instrument(ctx.instruments, &inst);
                         ctx.emit(FeedMessage::Instrument(inst));
                     }
-                    self.instances
-                        .on_definition(ctx, header.channel_id, d.instrument_id);
+                    self.instances.on_definition(
+                        ctx,
+                        header.channel_id,
+                        d.manifest_seq,
+                        d.instrument_id,
+                    );
                     self.state.get(ctx.publisher).on_instrument_definition(d);
                 }
                 codec_midpoint::Message::EndOfSession(ts) if handle_refdata => {
@@ -1629,6 +1654,25 @@ impl MboProcessor {
         ctx.emit(FeedMessage::Depth(depth));
     }
 
+    /// Set `books_ready` on `wire_channel`'s instance once its list is complete under the current
+    /// manifest and every instrument that manifest defined has a synced book. Judged over the
+    /// manifest's own ids, never every id this publisher has ever defined on the channel: those
+    /// include delisted instruments, and a partial list would award it before the rest arrive.
+    /// Walks the books only while the instance can still earn the flag.
+    fn award_books_ready(&mut self, ctx: &DatagramCtx, wire_channel: u8) {
+        let Some(ids) = self.instances.books_due(ctx, wire_channel) else {
+            return;
+        };
+        let synced = ids.iter().all(|&id| {
+            self.books
+                .get(&(ctx.publisher, id))
+                .is_some_and(BookState::is_synced)
+        });
+        if synced {
+            self.instances.set_books_ready(ctx, wire_channel);
+        }
+    }
+
     /// Whether a reveal-forced full-book republish is due for `(publisher, instrument)`.
     ///
     /// A reveal fires whenever the wire Source ID for a key *changes*, and the wire is unauthenticated:
@@ -1638,28 +1682,6 @@ impl MboProcessor {
     /// change still republishes promptly while a flip-flop costs one republish per interval. A snapshot
     /// install is deliberately not limited: it needs no rate limit because forging one costs the
     /// attacker the whole book.
-    /// Whether every instrument this publisher has defined on `wire_channel` has a synced book —
-    /// a complete snapshot cycle, as the channel board records it. Walks this publisher's
-    /// definitions, so callers ask only until the instance has earned it.
-    fn channel_books_synced(&self, ctx: &DatagramCtx, wire_channel: u8) -> bool {
-        let channel = ctx.canonical_channel(wire_channel);
-        let mut any = false;
-        for (&(publisher, id), &c) in &self.pending_channel {
-            if publisher != ctx.publisher || c != channel {
-                continue;
-            }
-            any = true;
-            if !self
-                .books
-                .get(&(publisher, id))
-                .is_some_and(BookState::is_synced)
-            {
-                return false;
-            }
-        }
-        any
-    }
-
     fn reveal_rebaseline_due(&mut self, key: (IpAddr, u32)) -> bool {
         let now = now_mono_ns();
         match self.reveal_rebaselined_ns.get(&key) {
@@ -1924,21 +1946,35 @@ impl DatagramProcessor for MboProcessor {
 
         // Whether this datagram confirms its channel live, marked once after the loop.
         let mut live = false;
+        // A snapshot ended, or the list changed: `books_ready` may now be due.
+        let mut check_books = false;
         for msg in messages {
+            // As in `TobProcessor`: per-instrument market data confirms its instrument's defined
+            // channel; the rest confirms the datagram's own.
             live |= matches!(
                 msg,
                 codec_mbo::Message::ManifestSummary(_)
-                    | codec_mbo::Message::OrderAdd(_)
-                    | codec_mbo::Message::OrderCancel(_)
-                    | codec_mbo::Message::OrderExecute(_)
-                    | codec_mbo::Message::Trade(_)
-                    | codec_mbo::Message::InstrumentReset(_)
                     | codec_mbo::Message::SnapshotBegin(_)
                     | codec_mbo::Message::SnapshotOrder(_)
                     | codec_mbo::Message::SnapshotEnd(_)
                     | codec_mbo::Message::BatchBoundary(_, _)
                     | codec_mbo::Message::Heartbeat
             );
+            if self.instances.enabled() {
+                let instrument = match &msg {
+                    codec_mbo::Message::OrderAdd(o) => Some(o.instrument_id),
+                    codec_mbo::Message::OrderCancel(o) => Some(o.instrument_id),
+                    codec_mbo::Message::OrderExecute(o) => Some(o.instrument_id),
+                    codec_mbo::Message::Trade(t) => Some(t.instrument_id),
+                    codec_mbo::Message::InstrumentReset(r) => Some(r.instrument_id),
+                    _ => None,
+                };
+                if let Some(c) = instrument
+                    .and_then(|id| self.pending_channel.get(&(ctx.publisher, id)).copied())
+                {
+                    self.instances.mark_live_canonical(ctx, c);
+                }
+            }
             match msg {
                 codec_mbo::Message::ManifestSummary(m) if handle_refdata => {
                     // Same TEMP WORKAROUND as TobProcessor: the live DZ Edge HL publisher emits
@@ -1964,9 +2000,11 @@ impl DatagramProcessor for MboProcessor {
                     self.instances.on_manifest(
                         ctx,
                         header.channel_id,
+                        true,
                         m.manifest_seq,
                         m.instrument_count,
                     );
+                    check_books = true;
                 }
                 codec_mbo::Message::InstrumentDefinition(d) if handle_refdata => {
                     // A v1 `InstrumentDefinition` carries no wire Source ID; deferred until the
@@ -2004,8 +2042,13 @@ impl DatagramProcessor for MboProcessor {
                     }
                     let instrument_id = d.instrument_id;
                     let eager_source_id = d.source_id;
-                    self.instances
-                        .on_definition(ctx, header.channel_id, instrument_id);
+                    self.instances.on_definition(
+                        ctx,
+                        header.channel_id,
+                        d.manifest_seq,
+                        instrument_id,
+                    );
+                    check_books = true;
                     self.state.get(ctx.publisher).on_instrument_definition(d);
                     // Discard the re-baseline signal deliberately: no book exists yet for a
                     // freshly-defined instrument (only refdata has arrived), so forcing one here
@@ -2349,11 +2392,7 @@ impl DatagramProcessor for MboProcessor {
                         }
                     }
                     touched.insert(s.instrument_id);
-                    if self.instances.books_pending(ctx, header.channel_id)
-                        && self.channel_books_synced(ctx, header.channel_id)
-                    {
-                        self.instances.set_books_ready(ctx, header.channel_id);
-                    }
+                    check_books = true;
                 }
                 // BatchBoundary is an emission-coalescing hint; we already emit once per datagram.
                 codec_mbo::Message::BatchBoundary(_, _) | codec_mbo::Message::Heartbeat => {}
@@ -2366,6 +2405,11 @@ impl DatagramProcessor for MboProcessor {
         }
         if live {
             self.instances.mark_live(ctx, header.channel_id);
+        }
+        // After the loop, so a datagram that both completes the list and ends a snapshot is judged
+        // once, on its final state.
+        if check_books {
+            self.award_books_ready(ctx, header.channel_id);
         }
 
         // Sync state first: the arbiter decides whether a re-baseline is safe from these, so a path must
@@ -3523,8 +3567,13 @@ impl DatagramProcessor for MbpProcessor {
                         m.manifest_seq,
                         m.instrument_count,
                     );
-                    self.instances
-                        .on_manifest(ctx, channel, m.manifest_seq, m.instrument_count);
+                    self.instances.on_manifest(
+                        ctx,
+                        channel,
+                        true,
+                        m.manifest_seq,
+                        m.instrument_count,
+                    );
                 }
                 codec_mbp::Message::InstrumentDefinition(d) if handle_refdata => {
                     // A v1 `InstrumentDefinition` carries no wire Source ID; deferred until the
@@ -3559,7 +3608,8 @@ impl DatagramProcessor for MbpProcessor {
                         }
                     }
                     let eager_source_id = d.source_id;
-                    self.instances.on_definition(ctx, channel, key.2);
+                    self.instances
+                        .on_definition(ctx, channel, d.manifest_seq, key.2);
                     self.state.get(ctx.publisher).on_instrument_definition(d);
                     // Discard the re-baseline signal deliberately: no book exists yet for a
                     // freshly-defined instrument (only refdata has arrived), so forcing one here
@@ -13076,6 +13126,177 @@ mod tests {
     }
 
     /// Without a board the processors behave exactly as before.
+    /// A newer manifest un-completes the list at once, and a late definition from the previous
+    /// list never completes the new one: either would answer `404` for a newly listed instrument
+    /// instead of "retry" (review on #240).
+    #[test]
+    fn a_newer_manifest_takes_back_list_complete() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let ctx = || board_ctx(&arbiter, &instruments, PortRole::Refdata, PUB_A, 1);
+        let board = ChannelBoard::new();
+        let mut tob = TobProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        tob.on_datagram(
+            &tob_datagram_on_channel(
+                1,
+                0,
+                &[enc_manifest_summary(1, 1), enc_instrument_def(41, "X", 1)],
+            ),
+            &ctx(),
+        );
+        assert!(cell(&board, 1, PUB_A).list_complete);
+
+        tob.on_datagram(
+            &tob_datagram_on_channel(1, 0, &[enc_manifest_summary(2, 2)]),
+            &ctx(),
+        );
+        assert!(
+            !cell(&board, 1, PUB_A).list_complete,
+            "seq 2 announces two instruments and none is defined under it yet"
+        );
+        tob.on_datagram(
+            &tob_datagram_on_channel(
+                1,
+                0,
+                &[
+                    enc_instrument_def(41, "X", 1),
+                    enc_instrument_def(42, "Y", 1),
+                ],
+            ),
+            &ctx(),
+        );
+        assert!(
+            !cell(&board, 1, PUB_A).list_complete,
+            "definitions under seq 1 do not count for seq 2"
+        );
+        tob.on_datagram(
+            &tob_datagram_on_channel(
+                1,
+                0,
+                &[
+                    enc_instrument_def(41, "X", 2),
+                    enc_instrument_def(42, "Y", 2),
+                ],
+            ),
+            &ctx(),
+        );
+        assert!(cell(&board, 1, PUB_A).list_complete);
+    }
+
+    /// Midpoint passes the manifest's `Valid` to its subscriber, which then holds no list; the
+    /// board must agree, even when the invalid manifest announces zero instruments.
+    #[test]
+    fn midpoint_an_invalid_manifest_never_completes_the_list() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let ctx = || board_ctx(&arbiter, &instruments, PortRole::Refdata, PUB_A, 1);
+        let board = ChannelBoard::new();
+        let mut mid = MidpointProcessor::new().with_channel_board(Some(board.clone()));
+        let mut invalid = enc_manifest_summary(1, 0);
+        invalid[5] = 0; // body+1: valid = false
+        mid.on_datagram(&midpoint_datagram_seq(0, &[invalid]), &ctx());
+        assert!(!cell(&board, 0, PUB_A).list_complete);
+
+        mid.on_datagram(
+            &midpoint_datagram_seq(1, &[enc_manifest_summary(1, 1), mid_def(41)]),
+            &ctx(),
+        );
+        assert!(cell(&board, 0, PUB_A).list_complete);
+        let mut invalid = enc_manifest_summary(1, 0);
+        invalid[5] = 0;
+        mid.on_datagram(&midpoint_datagram_seq(2, &[invalid]), &ctx());
+        assert!(
+            !cell(&board, 0, PUB_A).list_complete,
+            "an invalid manifest takes the list back"
+        );
+    }
+
+    /// `books_ready` needs the whole current list: a snapshot cycle over a partial definition
+    /// burst must not award it, a new list takes it back, and a delisted instrument's book no
+    /// longer counts (review on #240).
+    #[test]
+    fn mbo_books_ready_waits_for_the_whole_list() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let ctx = |role| board_ctx(&arbiter, &instruments, role, PUB_A, 1);
+        let board = ChannelBoard::new();
+        let mut mbo = MboProcessor::new(Arc::new(Mutex::new(HashMap::new())), tape(false))
+            .with_channel_board(Some(board.clone()));
+        mbo.on_datagram(
+            &datagram(&[
+                enc_manifest_summary(1, 2),
+                enc_instrument_def(0, "INST-0", 1),
+            ]),
+            &ctx(PortRole::Refdata),
+        );
+        mbo.on_datagram(
+            &datagram(&mbo_empty_snapshot(0, 1)),
+            &ctx(PortRole::Snapshot),
+        );
+        assert!(
+            !cell(&board, 0, PUB_A).books_ready,
+            "every defined book is synced, but the list announces two"
+        );
+        mbo.on_datagram(
+            &datagram(&[enc_instrument_def(1, "INST-1", 1)]),
+            &ctx(PortRole::Refdata),
+        );
+        assert!(
+            !cell(&board, 0, PUB_A).books_ready,
+            "instrument 1 has no book yet"
+        );
+        mbo.on_datagram(
+            &datagram(&mbo_empty_snapshot(1, 1)),
+            &ctx(PortRole::Snapshot),
+        );
+        assert!(cell(&board, 0, PUB_A).books_ready);
+
+        // Seq 2 delists instrument 1: readiness is taken back, then judged over seq 2's list only,
+        // and instrument 0's book is still synced.
+        mbo.on_datagram(
+            &datagram(&[enc_manifest_summary(2, 1)]),
+            &ctx(PortRole::Refdata),
+        );
+        assert!(!cell(&board, 0, PUB_A).books_ready, "a new list");
+        mbo.on_datagram(
+            &datagram(&[enc_instrument_def(0, "INST-0", 2)]),
+            &ctx(PortRole::Refdata),
+        );
+        assert!(
+            cell(&board, 0, PUB_A).books_ready,
+            "completing the list re-judges the books without waiting for another snapshot"
+        );
+    }
+
+    /// A publisher may stamp market data with a different channel id from the reference data that
+    /// defined its instruments: the 2026-06-30 Phoenix top-of-book capture
+    /// (`tests/fixtures/phoenix_tob_*.bin`) has reference data on channel 2 and market data on 1.
+    /// Market data must mark the channel its instrument was defined on, the one the catalog files
+    /// it under, or quotes never keep that channel live (review on #240).
+    #[test]
+    fn market_data_marks_the_channel_its_instrument_was_defined_on() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let ctx = |role, now| board_ctx(&arbiter, &instruments, role, PUB_A, now);
+        let board = ChannelBoard::new();
+        let mut tob = TobProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        tob.on_datagram(
+            &tob_datagram_on_channel(
+                2,
+                0,
+                &[enc_manifest_summary(1, 1), enc_instrument_def(41, "X", 1)],
+            ),
+            &ctx(PortRole::Refdata, 10),
+        );
+        assert_eq!(cell(&board, 2, PUB_A).live_at_ns, 10, "the manifest");
+        tob.on_datagram(
+            &tob_datagram_on_channel(1, 1, &[enc_tob_quote(41, 1, 5)]),
+            &ctx(PortRole::Mktdata, 20),
+        );
+        assert_eq!(cell(&board, 2, PUB_A).live_at_ns, 20);
+        assert_eq!(
+            board.views().len(),
+            1,
+            "market data creates no instance of its own"
+        );
+    }
+
     #[test]
     fn no_board_no_writes() {
         let run = |board: Option<ChannelBoard>| {

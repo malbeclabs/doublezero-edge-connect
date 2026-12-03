@@ -1283,6 +1283,23 @@ async fn feed_history(
     }
 }
 
+/// Whether a status read shows this host's session up, by the rule `diagnostics::diagnose` applies:
+/// any session in the healthy state is up; otherwise, when no session reported a status at all, the
+/// document parsed but this build did not recognize the field, so the answer is unknown rather than
+/// down — one upstream rename must not read as every host's tunnel failing.
+fn session_up(sessions: &[subscriptions::Session]) -> Option<bool> {
+    if sessions
+        .iter()
+        .any(|s| s.session_status.as_deref() == Some(subscriptions::HEALTHY_SESSION_STATUS))
+    {
+        Some(true)
+    } else if sessions.iter().any(|s| s.session_status.is_some()) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Publish one tick's `doublezero status` outcome into `link`. A successful read stamps its time
 /// and whether a session is in the healthy state. A failed read keeps the last successful one's time
 /// and verdict, adding why it failed: the reader decides how long a verdict stays good, so one
@@ -1293,9 +1310,7 @@ fn record_host_link(link: &HostLink, polled: &Polled, now_ns: u64) {
         Detection::Ok => {
             view = LinkView {
                 detected_at_ns: now_ns,
-                session_up: polled.sessions.iter().any(|s| {
-                    s.session_status.as_deref() == Some(subscriptions::HEALTHY_SESSION_STATUS)
-                }),
+                session_up: session_up(&polled.sessions),
                 detail: None,
             };
         }
@@ -3466,7 +3481,7 @@ mod tests {
             link.load(),
             LinkView {
                 detected_at_ns: 100,
-                session_up: true,
+                session_up: Some(true),
                 detail: None,
             }
         );
@@ -3492,7 +3507,7 @@ mod tests {
             link.load(),
             LinkView {
                 detected_at_ns: 100,
-                session_up: true,
+                session_up: Some(true),
                 detail: Some("Please start the doublezerod service.".into()),
             }
         );
@@ -3523,7 +3538,29 @@ mod tests {
             link.load(),
             LinkView {
                 detected_at_ns: 300,
-                session_up: false,
+                session_up: Some(false),
+                detail: None,
+            }
+        );
+    }
+
+    /// A document whose sessions carry no status this build recognizes reads as unknown, never as
+    /// down: `diagnose` reports it as `tunnel_state_unknown`, and one upstream rename of the field
+    /// must not unready every host.
+    #[test]
+    fn host_link_records_an_unrecognized_status_as_unknown() {
+        let link = HostLink::new();
+        let polled = Polled {
+            detection: Detection::Ok,
+            sessions: vec![subscriptions::Session::default()],
+            ..Polled::default()
+        };
+        record_host_link(&link, &polled, 100);
+        assert_eq!(
+            link.load(),
+            LinkView {
+                detected_at_ns: 100,
+                session_up: None,
                 detail: None,
             }
         );
