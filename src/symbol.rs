@@ -16,7 +16,9 @@
 /// The verdict on one symbol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SymbolVerdict {
-    /// Not judged: an entry no processor wrote (the public inputs' own entries). Never served.
+    /// Not judged. `upsert_instrument` is the only production writer of the catalog and stamps
+    /// every entry, so this appears only on the broadcast copy of an `instrument` message. Never
+    /// served.
     #[default]
     Unchecked,
     /// May be served under its own name.

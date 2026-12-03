@@ -555,8 +555,8 @@ pub struct NormalizedInstrument {
     pub asset_class: u8,
     /// Whether `symbol` may be served under its own name to market-data clients
     /// (`symbol::verdict`), stamped by the processor on each catalog write. Never serialized, and
-    /// never a rewrite: the paid WebSocket and `/v1` carry `symbol` as received. `Unchecked` on
-    /// every other writer's entry.
+    /// never a rewrite: the paid WebSocket and `/v1` carry `symbol` as received. `Unchecked` on the
+    /// broadcast copy, which the catalog write does not touch.
     #[serde(skip)]
     pub symbol_verdict: crate::symbol::SymbolVerdict,
 }

@@ -94,6 +94,12 @@ the publisher's **base port** (the market-data port of its block, e.g. `9201`), 
 |--------|------|--------|---------|
 | `dz_feed_registry_info` | gauge | `sha256` | Always `1`, labelled with the SHA-256 of the feed-registry document this process installed (on a URL fallback, the built-in document's). Hosts with the same label run the same document. `/v1/status` reports the same value as `registry.sha256`. |
 
+## Instrument symbols (`src/symbol.rs`, `src/ingest/processor.rs`)
+
+| Metric | Type | Labels | Meaning |
+|--------|------|--------|---------|
+| `dz_symbols_unservable_total` | counter | `venue`, `reason` | Catalog writes whose symbol the market-data API will not serve under its own name: `empty`, `too_long` (over 64 bytes) or `outside_allowlist` (a character other than ASCII letters, digits and `._:/-`). Counted when a symbol is judged, which is once per catalog entry until its symbol changes, so a refdata burst re-announcing it does not count again. Also logged at `warn` once per venue, category and reason. The WebSocket and `/v1` still carry these symbols as received. |
+
 ## Source ID resolution (`src/ingest/processor.rs`, `src/ingest/sources.rs`)
 
 Recorded while a processor resolves a message's wire Source ID to a registry venue name (any
