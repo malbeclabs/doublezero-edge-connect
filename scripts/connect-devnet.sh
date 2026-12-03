@@ -654,15 +654,8 @@ PASSTHROUGH=(
   DZ_PROFILE RUST_LOG
 )
 env_args=()
-# A market-data host turns surfaces off by setting them empty (DZ_ADMIN_BIND=""), and the bridge
-# refuses to start if one arrives at its default instead, so under that profile a variable is
-# relayed whenever it is set. Otherwise an empty value is dropped, as it always was.
 for v in "${PASSTHROUGH[@]}"; do
-  if [ "${DZ_PROFILE:-}" = market-data ]; then
-    [ "${!v+set}" = set ] && env_args+=(-e "$v=${!v}")
-  else
-    [ -n "${!v:-}" ] && env_args+=(-e "$v=${!v}")
-  fi
+  [ -n "${!v:-}" ] && env_args+=(-e "$v=${!v}")
 done
 # See 4c above: force DZ_FEED_REGISTRY_URL empty on the container so the bind-mounted file wins
 # over the image's baked-in default, rather than being silently shadowed by it.
@@ -673,6 +666,15 @@ done
 for v in WS_BIND HL_WS_BIND BINANCE_WS_BIND KALSHI_WS_BIND; do
   [ "${!v+set}" = set ] && env_args+=(-e "$v=${!v}")
 done
+# A market-data host turns the admin surface and /v1 off by setting them empty, and the bridge
+# refuses to start if the admin surface arrives at its default instead, so under that profile an
+# empty value of these two is relayed too. Only these: the script itself exports other variables
+# empty (DZ_FEEDS), which the bridge would read as a value.
+if [ "${DZ_PROFILE:-}" = market-data ]; then
+  for v in DZ_ADMIN_BIND DZ_API_BIND; do
+    if [ "${!v+set}" = set ] && [ -z "${!v}" ]; then env_args+=(-e "$v="); fi
+  done
+fi
 $SUDO docker run -d --name "$DZ_NAME" \
   --restart unless-stopped \
   --stop-timeout 60 \

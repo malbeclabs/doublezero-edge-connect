@@ -279,7 +279,8 @@ venue_listening() {
 # market_data_env: the settings a market-data host runs with, surfaces off by empty values.
 market_data_env() {
   export DZ_PROFILE=market-data WS_BIND= HL_WS_BIND= BINANCE_WS_BIND= KALSHI_WS_BIND= DZ_ADMIN_BIND= \
-    DZ_SHRED_DISABLE=true METRICS_BIND=127.0.0.1:9090 DZ_FEED_REGISTRY="$REGISTRY_FILE"
+    DZ_API_BIND= DZ_SHRED_DISABLE=true METRICS_BIND=127.0.0.1:9090 DZ_FEED_REGISTRY="$REGISTRY_FILE" \
+    DZ_SHRED_SOURCES=
 }
 
 @test "a market-data configuration reaches the container, empty values included (all scripts)" {
@@ -289,9 +290,14 @@ market_data_env() {
     ( common_env; export DZ_INSTALL_CLI=0 DZ_SUBSCRIPTION_REFRESH_SECS=0; market_data_env
       bash "$SCRIPTS_DIR/$s.sh" ) >"$out" 2>&1 || { echo "# $s exited $?"; sed 's/^/#   /' "$out"; false; }
     run_line="$(grep '^docker run ' "$DOCKER_LOG")"
-    for want in DZ_PROFILE=market-data DZ_ADMIN_BIND= HL_WS_BIND= BINANCE_WS_BIND= KALSHI_WS_BIND= \
+    for want in DZ_PROFILE=market-data DZ_ADMIN_BIND= DZ_API_BIND= HL_WS_BIND= BINANCE_WS_BIND= KALSHI_WS_BIND= \
       WS_BIND= DZ_FEED_REGISTRY_URL= DZ_SHRED_DISABLE=true METRICS_BIND=127.0.0.1:9090; do
       [[ " $run_line " == *" -e $want "* ]] || { echo "# $s does not pass -e $want: $run_line"; false; }
+    done
+    # The script exports some variables empty itself; relayed, the bridge reads `DZ_FEEDS=` as
+    # `--feed ""` and exits. Only the binds above may arrive empty.
+    for unwanted in DZ_FEEDS= DZ_SHRED_SOURCES= DZ_PUBLISHER_PORTS= DZ_CHANNELS=; do
+      [[ " $run_line " != *" -e $unwanted "* ]] || { echo "# $s passes -e $unwanted: $run_line"; false; }
     done
   done
 }
