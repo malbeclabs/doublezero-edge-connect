@@ -160,9 +160,41 @@ pub enum Lookup<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VenueParts {
     pub venue: Arc<str>,
-    /// Every allowlisted, non-retired code of the venue has a registered receiver, has seen a
-    /// channel, and every channel seen has a complete list.
-    pub lists_complete: bool,
+    /// Every allowlisted, non-retired code of the venue. Its lists are complete only when every
+    /// one of these is ([`ExpectedCode`]), worked out by [`MarketDataSnapshot::from_parts`] against
+    /// the parts' channels; a venue with none is never complete.
+    pub codes: Vec<ExpectedCode>,
+}
+
+/// One allowlisted, non-retired code of a served venue, and the channels its list must cover.
+///
+/// Its list is complete when its receiver is registered, at least one of its channels has been
+/// seen, every channel seen has a complete list, and every channel in `channels` has been seen.
+/// The last rule is what keeps a row with one channel per league (the 31 of
+/// `edge-kalshi-sports-mbp`) incomplete until every league has listed: without it, one complete
+/// league would let an instrument on a channel not seen yet get a cacheable `404`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedCode {
+    pub code: Arc<str>,
+    /// Its receiver is registered.
+    pub registered: bool,
+    /// The channels it is expected to carry: a derived row's published channels that the channel
+    /// filter admits (an excluded channel is never bound, so waiting for it would never end).
+    /// Empty for a flat row, whose channels are the ones seen so far.
+    pub channels: Vec<u8>,
+}
+
+impl ExpectedCode {
+    fn lists_complete(&self, channels: &[ChannelState]) -> bool {
+        let seen = || channels.iter().filter(|c| c.code == self.code);
+        self.registered
+            && seen().next().is_some()
+            && seen().all(|c| c.list_complete)
+            && self
+                .channels
+                .iter()
+                .all(|&ch| seen().any(|c| c.channel == ch))
+    }
 }
 
 /// What a builder hands [`MarketDataSnapshot::from_parts`]: plain lists, in any order.
@@ -178,7 +210,8 @@ pub struct SnapshotParts {
     pub channels: Vec<ChannelState>,
     pub retired: Vec<Retired>,
     /// Every served venue, including one with no instruments yet, which answers `Unknown` rather
-    /// than `UnknownVenue` while its lists fill.
+    /// than `UnknownVenue` while its lists fill. A venue an entry names but this omits is served
+    /// with its lists never complete.
     pub venues: Vec<VenueParts>,
 }
 
@@ -226,7 +259,8 @@ impl MarketDataSnapshot {
             .into_iter()
             .map(|v| {
                 let index = VenueIndex {
-                    lists_complete: v.lists_complete,
+                    lists_complete: !v.codes.is_empty()
+                        && v.codes.iter().all(|c| c.lists_complete(&parts.channels)),
                     ..VenueIndex::default()
                 };
                 (v.venue, index)
@@ -301,27 +335,57 @@ impl MarketDataSnapshot {
 
     /// Resolve a caller's `(venue, symbol)`. A served entry outranks a retired entry listing the
     /// same symbol: the operator retired a feed, not the name, and another feed may carry it now.
+    /// For the same reason a retired listing is answered only once the venue's lists are complete.
     pub fn lookup(&self, venue: &str, symbol: &str) -> Lookup<'_> {
+        let listing = self
+            .retired
+            .iter()
+            .find(|r| &*r.venue == venue && r.instruments.iter().any(|s| &**s == symbol));
         let Some(v) = self.venues.get(venue) else {
-            return match self.retired.iter().find(|r| &*r.venue == venue) {
-                Some(r) => Lookup::Retired(r),
-                None => Lookup::UnknownVenue,
-            };
+            return self.unserved_venue(venue, listing);
         };
         match v.by_symbol.get(symbol).map(Vec::as_slice) {
             Some([id]) => self.found_or_cold(self.entry(*id)),
             Some(ids) if !ids.is_empty() => {
                 Lookup::Ambiguous(ids.iter().map(|&id| self.entry(id)).collect())
             }
-            _ => match self
-                .retired
-                .iter()
-                .find(|r| &*r.venue == venue && r.instruments.iter().any(|s| &**s == symbol))
-            {
-                Some(r) => Lookup::Retired(r),
-                None => Lookup::Unknown {
-                    lists_complete: v.lists_complete,
-                },
+            _ => Self::not_served(v, listing),
+        }
+    }
+
+    /// Resolve a caller's native id within `venue`, by the same rules as [`lookup`](Self::lookup):
+    /// `Found` only when a carrying channel is warm, and a retired identity
+    /// ([`retired_for`](Self::retired_for)) only once the venue's lists are complete. Use this
+    /// rather than [`by_key`](Self::by_key) to answer a request, which would serve a cold
+    /// instrument as found.
+    pub fn lookup_key(&self, venue: &str, key: &BookKey) -> Lookup<'_> {
+        if let Some(e) = self.by_key(key).filter(|e| &*e.venue == venue) {
+            return self.found_or_cold(e);
+        }
+        let retired = self.retired_for(venue, key.0.id(), &key.1, key.2);
+        match self.venues.get(venue) {
+            Some(v) => Self::not_served(v, retired),
+            None => self.unserved_venue(venue, retired),
+        }
+    }
+
+    /// A venue not served: retired for anything when every entry of it is, preferring the entry
+    /// that served what was asked for, since two retired feeds can have different dates and reasons.
+    fn unserved_venue<'a>(&'a self, venue: &str, matching: Option<&'a Retired>) -> Lookup<'a> {
+        match matching.or_else(|| self.retired.iter().find(|r| &*r.venue == venue)) {
+            Some(r) => Lookup::Retired(r),
+            None => Lookup::UnknownVenue,
+        }
+    }
+
+    /// A served venue's answer for something it serves no entry for. A retired match is answered
+    /// only once the venue's lists are complete: before then an active feed may yet list it, and a
+    /// `410` is as cacheable as a `404`.
+    fn not_served<'a>(v: &VenueIndex, retired: Option<&'a Retired>) -> Lookup<'a> {
+        match retired {
+            Some(r) if v.lists_complete => Lookup::Retired(r),
+            _ => Lookup::Unknown {
+                lists_complete: v.lists_complete,
             },
         }
     }
@@ -344,6 +408,8 @@ impl MarketDataSnapshot {
         }
     }
 
+    /// The entry with this identity, warm or not. To answer a request, use
+    /// [`lookup_key`](Self::lookup_key), which applies the warmth rule.
     pub fn by_key(&self, key: &BookKey) -> Option<&InstrumentEntry> {
         self.by_key.get(key).map(|&id| self.entry(id))
     }
@@ -472,7 +538,9 @@ mod tests {
         }
     }
 
-    /// Every venue of `entries` and `channels` is served with its lists complete.
+    /// Every venue of `entries` and `channels` is served, each channel's code registered and
+    /// expected to carry the channels seen. A venue with no channel has no code, so its lists are
+    /// never complete.
     fn parts(entries: Vec<InstrumentEntry>, channels: Vec<ChannelState>) -> SnapshotParts {
         let mut venues: Vec<VenueParts> = Vec::new();
         for v in entries
@@ -483,7 +551,20 @@ mod tests {
             if !venues.iter().any(|p| p.venue == v) {
                 venues.push(VenueParts {
                     venue: v,
-                    lists_complete: true,
+                    codes: Vec::new(),
+                });
+            }
+        }
+        for c in &channels {
+            let v = venues
+                .iter_mut()
+                .find(|p| p.venue == c.venue)
+                .expect("added");
+            if !v.codes.iter().any(|e| e.code == c.code) {
+                v.codes.push(ExpectedCode {
+                    code: c.code.clone(),
+                    registered: true,
+                    channels: Vec::new(),
                 });
             }
         }
@@ -570,7 +651,7 @@ mod tests {
             vec![entry("hyperliquid", key(1, "perps", 0, 1), "BTC", vec![0])],
             vec![chan("hyperliquid", 0, FeedKind::TopOfBook, true)],
         );
-        p.venues[0].lists_complete = false;
+        p.channels[0].list_complete = false;
         let s = MarketDataSnapshot::from_parts(p);
         assert!(matches!(
             s.lookup("hyperliquid", "DOGE"),
@@ -854,6 +935,197 @@ mod tests {
         );
         assert!(s.retired_for("example", 7, "old", 3).is_none(), "channel");
         assert!(s.retired_for("other", 7, "old", 2).is_none(), "venue");
+    }
+
+    #[test]
+    fn a_retired_listing_answers_unknown_while_the_venues_lists_fill() {
+        let mut filling = chan("hyperliquid", 0, FeedKind::TopOfBook, true);
+        filling.list_complete = false;
+        let mut p = parts(
+            vec![entry("hyperliquid", key(1, "perps", 0, 1), "BTC", vec![0])],
+            vec![filling],
+        );
+        p.retired = vec![retired("hyperliquid", &["OLD"])];
+        let s = MarketDataSnapshot::from_parts(p);
+        // A cacheable 410 now would outlive an active feed listing the symbol a moment later.
+        assert!(matches!(
+            s.lookup("hyperliquid", "OLD"),
+            Lookup::Unknown {
+                lists_complete: false
+            }
+        ));
+    }
+
+    #[test]
+    fn each_retired_entry_answers_for_its_own_symbols() {
+        let mut perps = retired("kalshi", &["KXBTC"]);
+        perps.code = Arc::from("edge-kalshi-perps-mbp");
+        perps.date = Arc::from("2026-11-30");
+        perps.reason = Arc::from("perps withdrawn");
+        let mut events = retired("kalshi", &["KXNBA"]);
+        events.code = Arc::from("edge-kalshi-sports-mbp");
+        events.date = Arc::from("2026-12-15");
+        events.reason = Arc::from("events withdrawn");
+        let mut p = parts(Vec::new(), Vec::new());
+        p.retired = vec![events, perps];
+        let s = MarketDataSnapshot::from_parts(p);
+        let answer = |sym| match s.lookup("kalshi", sym) {
+            Lookup::Retired(r) => (r.date.to_string(), r.reason.to_string()),
+            other => panic!("expected Retired, got {other:?}"),
+        };
+        assert_eq!(
+            answer("KXBTC"),
+            ("2026-11-30".into(), "perps withdrawn".into())
+        );
+        assert_eq!(
+            answer("KXNBA"),
+            ("2026-12-15".into(), "events withdrawn".into())
+        );
+        // An unlisted symbol of a wholly retired venue still gets a retired answer.
+        assert!(matches!(s.lookup("kalshi", "KXNEW"), Lookup::Retired(_)));
+    }
+
+    #[test]
+    fn lookup_key_applies_the_lookup_rules() {
+        let mut cold = chan("kalshi", 1, FeedKind::MarketByPrice, false);
+        cold.retry_after_s = 11;
+        let mut p = parts(
+            vec![
+                entry("kalshi", key(3, "events", 1, 1), "A", vec![0]),
+                entry("kalshi", key(3, "events", 2, 1), "B", vec![1]),
+            ],
+            vec![cold, chan("kalshi", 2, FeedKind::MarketByPrice, true)],
+        );
+        // Lists complete despite the cold channel, so the retired identity is answered.
+        p.channels[0].list_complete = true;
+        let mut r = retired("kalshi", &["GONE"]);
+        r.source_id = Some(3);
+        r.category = Some(Arc::from("old"));
+        r.channels = vec![4];
+        p.retired = vec![r];
+        let s = MarketDataSnapshot::from_parts(p.clone());
+        assert!(matches!(
+            s.lookup_key("kalshi", &key(3, "events", 1, 1)),
+            Lookup::NotWarm { retry_after_s: 11 }
+        ));
+        assert_eq!(
+            found(s.lookup_key("kalshi", &key(3, "events", 2, 1)))
+                .symbol
+                .as_ref(),
+            "B"
+        );
+        assert!(
+            matches!(
+                s.lookup_key("other", &key(3, "events", 2, 1)),
+                Lookup::UnknownVenue
+            ),
+            "a key is found only under its own venue"
+        );
+        assert!(matches!(
+            s.lookup_key("kalshi", &key(3, "events", 2, 9)),
+            Lookup::Unknown {
+                lists_complete: true
+            }
+        ));
+        assert!(matches!(
+            s.lookup_key("kalshi", &key(3, "old", 4, 1)),
+            Lookup::Retired(_)
+        ));
+
+        p.channels[1].list_complete = false;
+        let s = MarketDataSnapshot::from_parts(p);
+        assert!(matches!(
+            s.lookup_key("kalshi", &key(3, "old", 4, 1)),
+            Lookup::Unknown {
+                lists_complete: false
+            }
+        ));
+    }
+
+    #[test]
+    fn lookup_key_on_a_retired_venue_answers_retired() {
+        let mut p = parts(Vec::new(), Vec::new());
+        p.retired = vec![retired("example", &["ABC"])];
+        let s = MarketDataSnapshot::from_parts(p);
+        assert!(matches!(
+            s.lookup_key("example", &key(7, "perps", 0, 1)),
+            Lookup::Retired(_)
+        ));
+        assert!(matches!(
+            s.lookup_key("nowhere", &key(7, "perps", 0, 1)),
+            Lookup::UnknownVenue
+        ));
+    }
+
+    /// One code of a per-league row carrying channels 10 to 12, of which `seen` are complete.
+    fn league_venue(seen: &[u8]) -> MarketDataSnapshot {
+        let code: Arc<str> = Arc::from("edge-kalshi-sports-mbp");
+        let channels = seen
+            .iter()
+            .map(|&c| ChannelState {
+                code: code.clone(),
+                ..chan("kalshi", c, FeedKind::MarketByPrice, true)
+            })
+            .collect();
+        let mut p = parts(
+            vec![entry("kalshi", key(3, "events", 10, 1), "KXNBA", vec![0])],
+            channels,
+        );
+        p.venues = vec![VenueParts {
+            venue: Arc::from("kalshi"),
+            codes: vec![ExpectedCode {
+                code,
+                registered: true,
+                channels: vec![10, 11, 12],
+            }],
+        }];
+        MarketDataSnapshot::from_parts(p)
+    }
+
+    #[test]
+    fn one_complete_league_does_not_complete_the_venue() {
+        let s = league_venue(&[10]);
+        assert!(!s.venue_lists_complete("kalshi"));
+        assert!(matches!(
+            s.lookup("kalshi", "KXNHL"),
+            Lookup::Unknown {
+                lists_complete: false
+            }
+        ));
+        assert!(!league_venue(&[10, 11]).venue_lists_complete("kalshi"));
+        assert!(league_venue(&[10, 11, 12]).venue_lists_complete("kalshi"));
+    }
+
+    #[test]
+    fn a_flat_code_needs_a_registered_receiver_and_a_channel_seen() {
+        let flat = |registered, seen: bool| {
+            let channels = if seen {
+                vec![chan("hyperliquid", 0, FeedKind::TopOfBook, true)]
+            } else {
+                Vec::new()
+            };
+            let code = Arc::from("edge-hyperliquid-0");
+            let mut p = parts(Vec::new(), channels);
+            p.venues = vec![VenueParts {
+                venue: Arc::from("hyperliquid"),
+                codes: vec![ExpectedCode {
+                    code,
+                    registered,
+                    channels: Vec::new(),
+                }],
+            }];
+            MarketDataSnapshot::from_parts(p).venue_lists_complete("hyperliquid")
+        };
+        assert!(flat(true, true));
+        assert!(!flat(false, true), "no registered receiver");
+        assert!(!flat(true, false), "no channel seen");
+        let mut p = parts(Vec::new(), Vec::new());
+        p.venues = vec![VenueParts {
+            venue: Arc::from("empty"),
+            codes: Vec::new(),
+        }];
+        let s = MarketDataSnapshot::from_parts(p);
+        assert!(!s.venue_lists_complete("empty"), "a venue with no codes");
     }
 
     #[test]
