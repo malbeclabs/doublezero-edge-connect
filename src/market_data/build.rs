@@ -78,6 +78,11 @@ impl SnapshotCell {
 pub struct SnapshotReader(Arc<SnapshotCell>);
 
 impl SnapshotReader {
+    /// A reader over one snapshot that no builder updates.
+    pub fn fixed(snapshot: MarketDataSnapshot) -> Self {
+        Self(Arc::new(SnapshotCell::new(snapshot)))
+    }
+
     pub fn load(&self) -> Arc<MarketDataSnapshot> {
         self.0.load()
     }

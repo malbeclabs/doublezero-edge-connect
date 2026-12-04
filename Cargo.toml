@@ -63,6 +63,11 @@ nix = { version = "0.31", features = ["time", "socket", "net", "uio"] }
 # `now_mono_ns` needs the raw `QueryPerformanceCounter` value, which std's `Instant` hides.
 windows-sys = { version = "0.61", features = ["Win32_System_Performance"] }
 
+[features]
+# `market_data::testing`: start the market-data server over a fixed snapshot, for tests outside
+# this crate's own.
+testing = []
+
 [dev-dependencies]
 serial_test = "4"
 # Used only by examples/pcap2datagrams.rs (dev tooling) — not compiled into the release binary.
