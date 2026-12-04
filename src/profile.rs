@@ -64,6 +64,7 @@ pub struct Settings<'a> {
     pub api_bind: &'a str,
     pub feed_registry_url: &'a str,
     pub feed_registry: &'a str,
+    pub market_data_bind: &'a str,
 }
 
 /// One setting the market-data profile refuses: its env name, the value found, and what passes.
@@ -79,7 +80,7 @@ pub fn check_market_data(s: &Settings) -> Vec<Violation> {
     let q = |v: &str| format!("{v:?}");
     let list = |v: &[String]| format!("{:?}", v.join(","));
     // (refused, env, found, fix)
-    let rules: [(bool, &'static str, String, &'static str); 13] = [
+    let rules: [(bool, &'static str, String, &'static str); 14] = [
         (
             !s.ws_bind.is_empty(),
             "WS_BIND",
@@ -163,6 +164,13 @@ pub fn check_market_data(s: &Settings) -> Vec<Violation> {
             "DZ_FEED_REGISTRY",
             q(s.feed_registry),
             "set DZ_FEED_REGISTRY to the pinned registry file",
+        ),
+        // The proxy in front of it is the public surface; the server itself has no TLS.
+        (
+            !loopback_or_empty(s.market_data_bind),
+            "DZ_MARKET_DATA_BIND",
+            q(s.market_data_bind),
+            "set DZ_MARKET_DATA_BIND to a literal loopback address, e.g. 127.0.0.1:9100",
         ),
     ];
     rules
@@ -271,6 +279,13 @@ pub const REVIEWED_ARGS: &[(&str, Coverage)] = &[
     ("arb_book_ts_jump_secs", Coverage::Harmless),
     ("arb_quote_id_max_jump", Coverage::Harmless),
     ("arb_book_reseat_secs", Coverage::Harmless),
+    ("market_data_bind", Coverage::Checked),
+    // The market-data server's own settings; it reads the stores, never adds an input.
+    ("market_data_allowlist", Coverage::Harmless),
+    ("market_data_snapshot_ms", Coverage::Harmless),
+    ("market_data_threads", Coverage::Harmless),
+    ("market_data_max_conns", Coverage::Harmless),
+    ("market_data_warm_timeout", Coverage::Harmless),
 ];
 
 #[cfg(test)]
@@ -294,6 +309,7 @@ mod tests {
             api_bind: "127.0.0.1:9099",
             feed_registry_url: "",
             feed_registry: "/etc/doublezero-edge/registry.json",
+            market_data_bind: "127.0.0.1:9100",
         }
     }
 
@@ -440,6 +456,19 @@ mod tests {
                     ..market_data_ok()
                 }),
                 []
+            );
+        }
+    }
+
+    #[test]
+    fn the_market_data_server_binds_loopback_only() {
+        for bind in ["0.0.0.0:9100", "localhost:9100"] {
+            refused_for(
+                &Settings {
+                    market_data_bind: bind,
+                    ..market_data_ok()
+                },
+                "DZ_MARKET_DATA_BIND",
             );
         }
     }
