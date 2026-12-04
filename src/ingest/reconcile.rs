@@ -383,6 +383,12 @@ impl Reconciler {
         }
     }
 
+    /// The receiver liveness this reconciler's receivers register in, for a reader started beside
+    /// it (the market-data builder). Read-only to anyone but the receivers themselves.
+    pub fn health(&self) -> SharedFeedHealth {
+        self.health.clone()
+    }
+
     /// The poll loop. Never returns; if it ever did (it can't), the process would exit via `main`'s
     /// `select!`. Mirrors `shred::leader`'s refresher shape.
     pub async fn run(mut self) -> Result<()> {
