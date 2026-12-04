@@ -11,9 +11,11 @@
 //!   session and is recent. A failed read keeps the last good one's verdict until it is too old, so
 //!   one transient CLI failure does not take the host out of rotation; a daemon that is really down
 //!   takes the interface with it, which the address check sees at once.
-//! - **The start-up warm-up** latches once per process. It waits for the first good status read,
-//!   so an empty subscription set before the reconciler has run cannot count as done, and then
-//!   for every allowlisted code that read showed subscribed to be warm or declared down. A channel
+//! - **The start-up warm-up** latches once per process. It waits for the first good status read
+//!   that shows an allowlisted code subscribed, and then for every allowlisted code that read
+//!   showed to be warm or declared down. A read showing none is the normal state while the
+//!   container's subscriptions are still being made, so it cannot count as done; a host that
+//!   never subscribes one finishes at the warm timeout. A channel
 //!   going cold later answers `503` for its own instruments only and never unreadies the host.
 
 use std::sync::Arc;
@@ -75,7 +77,8 @@ pub struct ReadinessConfig {
 pub struct Readiness {
     cfg: ReadinessConfig,
     started_ns: u64,
-    /// The allowlisted codes the first good status read showed subscribed. `None` until it arrives.
+    /// The allowlisted codes the first good status read showing any showed subscribed. `None`
+    /// until such a read arrives.
     warm_set: Option<Vec<Arc<str>>>,
     warmed_up: bool,
     /// The last connection verdict, so only a change is logged.
@@ -134,13 +137,15 @@ impl Readiness {
 
     fn warm_up(&mut self, link: &LinkView, codes: &[CodeState], now_ns: u64) {
         if self.warm_set.is_none() && link.detected_at_ns != 0 {
-            self.warm_set = Some(
-                codes
-                    .iter()
-                    .filter(|c| link.subscribed_codes.iter().any(|s| **s == *c.code))
-                    .map(|c| c.code.clone())
-                    .collect(),
-            );
+            let set: Vec<Arc<str>> = codes
+                .iter()
+                .filter(|c| link.subscribed_codes.iter().any(|s| **s == *c.code))
+                .map(|c| c.code.clone())
+                .collect();
+            // Nothing subscribed yet holds nothing, so it must not finish the warm-up.
+            if !set.is_empty() {
+                self.warm_set = Some(set);
+            }
         }
         // A code that has left the allowlist since holds nothing.
         let cold = |set: &[Arc<str>]| -> Vec<Arc<str>> {
@@ -287,6 +292,27 @@ mod tests {
         let mut r = readiness();
         let codes = [warm("a"), code("b", TapeLiveness::Unregistered, &[])];
         assert!(ready(r.observe(&ok_at(2 * S, &["a"]), true, &codes, 2 * S)));
+    }
+
+    /// A good read showing no allowlisted code subscribed, as at container start, does not
+    /// finish the warm-up; the first read showing one sets what it waits for.
+    #[test]
+    fn a_read_with_nothing_subscribed_does_not_finish_the_warm_up() {
+        let mut r = readiness();
+        let cold = [code("a", TapeLiveness::Unregistered, &[])];
+        let h = r.observe(&ok_at(2 * S, &[]), true, &cold, 2 * S);
+        assert!(h.dz_connected);
+        assert!(!h.warmed_up);
+        assert!(
+            !r.observe(&ok_at(3 * S, &["a"]), true, &cold, 3 * S)
+                .warmed_up
+        );
+        assert!(ready(r.observe(
+            &ok_at(4 * S, &["a"]),
+            true,
+            &[warm("a")],
+            4 * S
+        )));
     }
 
     /// The warm-up set is the first good read's: a code subscribed later does not reopen it.

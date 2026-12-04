@@ -402,7 +402,8 @@ pub struct LinkView {
     /// rename or a missing field), which must not be read as the tunnel being down — the same
     /// distinction `diagnostics::diagnose` draws with `tunnel_state_unknown`.
     pub session_up: Option<bool>,
-    /// The subscribed codes that read showed, those this build has a feed row for.
+    /// The subscribed codes that read showed, those this process runs a feed row for: a code
+    /// `--feed` excludes never binds here, so neither the warm-up nor a venue's lists wait on it.
     pub subscribed_codes: Vec<String>,
     /// Why the latest read failed, when it did. For the log only: it is CLI output.
     pub detail: Option<String>,

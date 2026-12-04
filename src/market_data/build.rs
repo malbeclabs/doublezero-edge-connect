@@ -62,7 +62,13 @@ impl SnapshotCell {
     }
 
     pub fn store(&self, snapshot: MarketDataSnapshot) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(snapshot);
+        let next = Arc::new(snapshot);
+        let previous = std::mem::replace(
+            &mut *self.0.write().unwrap_or_else(|e| e.into_inner()),
+            next,
+        );
+        // Dropped after the lock: freeing a whole catalog must not hold up readers.
+        drop(previous);
     }
 }
 
@@ -267,8 +273,9 @@ fn served_code(allow: &Allowlist, code: &str) -> bool {
 #[derive(Debug)]
 pub struct BuildState {
     pub readiness: Readiness,
-    /// When each channel's current live run began, keyed `(code, kind, channel)`.
-    live_since: HashMap<(Arc<str>, FeedKind, u8), u64>,
+    /// When each channel's current live run began and the newest heartbeat it has seen, keyed
+    /// `(code, kind, channel)`.
+    live_since: HashMap<(Arc<str>, FeedKind, u8), (u64, u64)>,
     seq: u64,
     /// The `GET /` body, rendered when the allowlist loads.
     index: Arc<[u8]>,
@@ -370,8 +377,18 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
                 };
                 if state.is_live(now_ns) {
                     let run = (f.code.clone(), row.kind, ch);
-                    state.live_since_ns = st.live_since.get(&run).copied().unwrap_or(now_ns);
-                    runs.insert(run, state.live_since_ns);
+                    // A heartbeat further than the threshold past the last one this run saw is a
+                    // gap that fell between two builds: the run restarts.
+                    let threshold_ns = u64::from(f.threshold_ms) * 1_000_000;
+                    state.live_since_ns = match st.live_since.get(&run) {
+                        Some(&(since, last))
+                            if state.live_at_ns.saturating_sub(last) <= threshold_ns =>
+                        {
+                            since
+                        }
+                        _ => now_ns,
+                    };
+                    runs.insert(run, (state.live_since_ns, state.live_at_ns));
                 }
                 code.channels.push((ch, warm));
                 channels.push(state);
@@ -385,21 +402,45 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
         }
         code.expected.sort_unstable();
         code.expected.dedup();
-        venues
-            .entry(f.venue.clone())
-            .or_default()
-            .push(ExpectedCode {
+        let venue = venues.entry(f.venue.clone()).or_default();
+        // A code the host does not subscribe never registers, so a venue waiting on it would
+        // never complete its lists. Before the first good status read every code is waited on.
+        if c.link.detected_at_ns == 0 || c.link.subscribed_codes.iter().any(|s| **s == *f.code) {
+            venue.push(ExpectedCode {
                 code: f.code.clone(),
                 registered: code.receiver != TapeLiveness::Unregistered,
                 channels: code.expected.clone(),
             });
+        }
         codes.push(code);
     }
     st.live_since = runs;
     let host: HostState = st.readiness.observe(&c.link, c.iface_up, &codes, now_ns);
 
+    // The allowlisted codes of each catalog `(registry venue, category)`. An entry on a channel
+    // none of them admits is left over from before the channel filter narrowed and is not served:
+    // it would make a symbol on an admitted channel ambiguous.
+    let mut scope_codes: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+    for f in allow.feeds.iter().filter(|f| !f.status.is_retired()) {
+        for row in c.registry.iter().filter(|r| *r.code == *f.code) {
+            scope_codes
+                .entry((row.venue, row.category))
+                .or_default()
+                .push(row.code);
+        }
+    }
+    let admitted = |i: &NormalizedInstrument| {
+        scope_codes
+            .get(&(&*i.venue, &*i.category))
+            .is_some_and(|codes| codes.iter().any(|code| c.filter.admits(code, i.channel)))
+    };
+
     let mut entries = Vec::new();
-    for inst in c.instruments.iter().filter(|i| i.symbol_verdict.is_clean()) {
+    for inst in c
+        .instruments
+        .iter()
+        .filter(|i| i.symbol_verdict.is_clean() && admitted(i))
+    {
         let Some(f) = allow.feeds.iter().find(|f| {
             !f.status.is_retired()
                 && f.registry_scope
@@ -524,10 +565,13 @@ pub fn no_index(_: &Allowlist) -> Arc<[u8]> {
 }
 
 pub struct BuilderConfig {
+    /// How often to build. Zero is refused.
     pub interval: Duration,
-    /// The allowlist as validated at start-up, and the file to watch for changes to it.
+    /// The allowlist as validated at start-up, the file to watch for changes to it, and that
+    /// file's modification time read before it was loaded ([`load_allowlist`] gives all three).
     pub allowlist: Allowlist,
     pub allowlist_path: PathBuf,
+    pub allowlist_mtime: Option<SystemTime>,
     pub readiness: ReadinessConfig,
     pub render_index: RenderIndex,
 }
@@ -545,11 +589,21 @@ fn mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// Load the allowlist for [`BuilderConfig`], with the file's modification time read first: a
+/// change landing during the load then still differs from it, so the first tick reads it again.
+pub fn load_allowlist(
+    path: &std::path::Path,
+    registry: &[Feed],
+) -> Result<(Allowlist, Option<SystemTime>), allowlist::AllowlistError> {
+    let before = mtime(path);
+    Ok((allowlist::load(path, registry)?, before))
+}
+
 impl Builder {
     pub fn new(cfg: BuilderConfig, now_ns: u64) -> Self {
         let index = (cfg.render_index)(&cfg.allowlist);
         Self {
-            mtime: mtime(&cfg.allowlist_path),
+            mtime: cfg.allowlist_mtime,
             path: cfg.allowlist_path,
             render_index: cfg.render_index,
             state: BuildState::new(Readiness::new(cfg.readiness, now_ns), index),
@@ -620,8 +674,20 @@ fn unbuilt(interval: Duration) -> MarketDataSnapshot {
 
 /// Start the builder on its own OS thread (`market-data-build`), building every `cfg.interval`.
 /// The reader answers at once with an unbuilt, not-ready snapshot until the first build lands.
-pub fn spawn_builder(cfg: BuilderConfig, stores: Stores) -> (SnapshotReader, JoinHandle<()>) {
+///
+/// A zero interval is refused: the thread would spin on the ingest locks, and every snapshot
+/// would read as stale.
+pub fn spawn_builder(
+    cfg: BuilderConfig,
+    stores: Stores,
+) -> std::io::Result<(SnapshotReader, JoinHandle<()>)> {
     let interval = cfg.interval;
+    if interval.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the market-data snapshot interval must be greater than zero",
+        ));
+    }
     let cell = Arc::new(SnapshotCell::new(unbuilt(interval)));
     let reader = SnapshotReader(cell.clone());
     let handle = std::thread::Builder::new()
@@ -640,9 +706,8 @@ pub fn spawn_builder(cfg: BuilderConfig, stores: Stores) -> (SnapshotReader, Joi
                     next = now;
                 }
             }
-        })
-        .expect("spawning the market-data builder thread");
-    (reader, handle)
+        })?;
+    Ok((reader, handle))
 }
 
 #[cfg(test)]
@@ -813,7 +878,15 @@ mod tests {
             link: LinkView {
                 detected_at_ns: T0,
                 session_up: Some(true),
-                subscribed_codes: Vec::new(),
+                subscribed_codes: [
+                    "edge-hyper-hl-tob",
+                    "edge-hyper-hl-mbo",
+                    "edge-hyper-xyz-tob",
+                    "edge-kalshi-perps-mbp",
+                    "edge-kalshi-sports-mbp",
+                ]
+                .map(String::from)
+                .to_vec(),
                 detail: None,
             },
             filter: ChannelFilter::default(),
@@ -1092,6 +1165,21 @@ mod tests {
         assert_eq!(tob(&build(back, &mut st, T0 + 7 * S)), T0 + 7 * S);
     }
 
+    /// Two builds both see the channel live, but its heartbeats are further apart than the
+    /// threshold: the silence fell between them, so the run restarts.
+    #[test]
+    fn a_gap_between_builds_restarts_live_since() {
+        let mut c = hl(vec![btc()]);
+        let mut st = state();
+        let tob = |s: &MarketDataSnapshot| s.channel(0).live_since_ns;
+        assert_eq!(tob(&build(c.clone(), &mut st, T0)), T0);
+        assert_eq!(tob(&build(c.clone(), &mut st, T0 + 4_900 * MS)), T0);
+        for (_, v) in &mut c.instances {
+            v.live_at_ns = T0 + 5_100 * MS;
+        }
+        assert_eq!(tob(&build(c, &mut st, T0 + 5_200 * MS)), T0 + 5_200 * MS);
+    }
+
     #[test]
     fn an_unconfirmed_tob_quote_falls_to_the_book() {
         let mut c = hl(vec![btc()]);
@@ -1119,6 +1207,92 @@ mod tests {
         c.instances
             .push(instance("edge-hyper-hl-mbo", 0, 1, warm_at(T0)));
         assert!(build(c, &mut state(), T0).venue_lists_complete("hyperliquid"));
+    }
+
+    /// A code the host does not subscribe never registers; its venue's lists complete without it,
+    /// so an unlisted symbol answers as known-absent rather than `lists_complete: false` forever.
+    #[test]
+    fn an_unsubscribed_code_does_not_hold_its_venues_lists() {
+        let mut c = hl(vec![btc()]);
+        c.instances.retain(|(k, _)| k.kind == FeedKind::TopOfBook);
+        c.liveness.remove(&receiver("edge-hyper-hl-mbo"));
+        assert!(!build(c.clone(), &mut state(), T0).venue_lists_complete("hyperliquid"));
+        c.link
+            .subscribed_codes
+            .retain(|code| code != "edge-hyper-hl-mbo");
+        let s = build(c, &mut state(), T0);
+        assert!(s.venue_lists_complete("hyperliquid"));
+        assert!(matches!(
+            s.lookup("hyperliquid", "NOPE"),
+            Lookup::Unknown {
+                lists_complete: true
+            }
+        ));
+    }
+
+    const SPORTS: &str = r#"{ "version": 1, "feeds": [
+      { "code": "edge-kalshi-sports-mbp", "venue": "kalshi-sports", "threshold_ms": 5000,
+        "status": "active" }
+    ] }"#;
+
+    /// Every receiver of the sports row up.
+    fn sports_receivers(c: &mut Copied) {
+        let r = row("edge-kalshi-sports-mbp");
+        for p in r.publishers {
+            c.liveness.insert(
+                (r.venue, r.category, r.kind, p.base_port()),
+                TapeLiveness::Up,
+            );
+        }
+    }
+
+    /// One complete league must not complete a derived row: an instrument on a league that has
+    /// not listed yet would get a cacheable `404`.
+    #[test]
+    fn a_derived_row_completes_only_when_every_league_has_listed() {
+        let r = row("edge-kalshi-sports-mbp");
+        let leagues: BTreeSet<u8> = r
+            .publishers
+            .iter()
+            .filter_map(|p| p.channel)
+            .map(|ch| match r.mirror_offset {
+                Some(o) if ch >= o => ch - o,
+                _ => ch,
+            })
+            .collect();
+        assert!(leagues.len() > 1);
+        let mut c = copied();
+        sports_receivers(&mut c);
+        c.instances
+            .push(instance("edge-kalshi-sports-mbp", 10, 1, warm_at(T0)));
+        let a = allow(SPORTS);
+        let s = MarketDataSnapshot::from_parts(assemble(c.clone(), &a, &mut state(), T0));
+        assert!(!s.venue_lists_complete("kalshi-sports"));
+        for &ch in leagues.iter().filter(|&&ch| ch != 10) {
+            c.instances
+                .push(instance("edge-kalshi-sports-mbp", ch, 1, warm_at(T0)));
+        }
+        let s = MarketDataSnapshot::from_parts(assemble(c, &a, &mut state(), T0));
+        assert!(s.venue_lists_complete("kalshi-sports"));
+    }
+
+    /// After the channel filter narrows a derived row to one league, entries the catalog still
+    /// holds for another are not served, so they cannot make a symbol ambiguous.
+    #[test]
+    fn entries_on_a_channel_the_filter_left_are_not_served() {
+        let kept = inst("edge-kalshi-sports-mbp", 3, 10, 1, "KXGAME");
+        let left = inst("edge-kalshi-sports-mbp", 3, 11, 2, "KXGAME");
+        let mut c = copied();
+        sports_receivers(&mut c);
+        c.instruments = vec![kept.clone(), left.clone()];
+        let a = allow(SPORTS);
+        let s = MarketDataSnapshot::from_parts(assemble(c.clone(), &a, &mut state(), T0));
+        assert!(s.by_key(&key_of(&kept)).unwrap().ambiguous);
+
+        c.filter = ChannelFilter::parse("edge-kalshi-sports-mbp=10").unwrap();
+        let s = MarketDataSnapshot::from_parts(assemble(c, &a, &mut state(), T0));
+        assert!(s.by_key(&key_of(&left)).is_none());
+        assert!(!s.by_key(&key_of(&kept)).unwrap().ambiguous);
     }
 
     #[test]
@@ -1181,11 +1355,13 @@ mod tests {
     }
 
     fn builder(path: PathBuf, render_index: RenderIndex) -> Builder {
+        let (allowlist, allowlist_mtime) = load_allowlist(&path, reg()).unwrap();
         Builder::new(
             BuilderConfig {
                 interval: Duration::from_millis(250),
-                allowlist: allowlist::load(&path, reg()).unwrap(),
+                allowlist,
                 allowlist_path: path,
+                allowlist_mtime,
                 readiness: ReadinessConfig {
                     interval_ns: 250 * MS,
                     warm_timeout_ns: 300 * S,
@@ -1284,20 +1460,56 @@ mod tests {
         assert_ne!(b.allowlist().sha256, before);
     }
 
+    /// A change landing between the start-up load and the builder's first tick is read.
     #[test]
-    fn spawned_builder_publishes_and_stops_with_its_readers() {
-        let cfg = BuilderConfig {
-            interval: Duration::from_millis(5),
+    fn a_change_during_start_up_is_read() {
+        let path = temp_allowlist("startup", ALLOW);
+        let (allowlist, allowlist_mtime) = load_allowlist(&path, reg()).unwrap();
+        rewrite(&path, &without_kalshi(), 2);
+        let mut b = Builder::new(
+            BuilderConfig {
+                interval: Duration::from_millis(250),
+                allowlist,
+                allowlist_path: path,
+                allowlist_mtime,
+                readiness: ReadinessConfig {
+                    interval_ns: 250 * MS,
+                    warm_timeout_ns: 300 * S,
+                    link_max_age_ns: 90 * S,
+                },
+                render_index: no_index,
+            },
+            T0,
+        );
+        b.tick(&stores(), T0);
+        assert!(b.allowlist().by_code("edge-kalshi-perps-mbp").is_none());
+    }
+
+    fn spawn_cfg(interval: Duration) -> BuilderConfig {
+        BuilderConfig {
+            interval,
             allowlist: allow(ALLOW),
             allowlist_path: PathBuf::from("/nonexistent/allowlist.json"),
+            allowlist_mtime: None,
             readiness: ReadinessConfig {
-                interval_ns: 5 * MS,
+                interval_ns: interval.as_nanos() as u64,
                 warm_timeout_ns: 300 * S,
                 link_max_age_ns: 90 * S,
             },
             render_index: no_index,
-        };
-        let (reader, handle) = spawn_builder(cfg, stores());
+        }
+    }
+
+    #[test]
+    fn a_zero_interval_is_refused() {
+        let err = spawn_builder(spawn_cfg(Duration::ZERO), stores()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn spawned_builder_publishes_and_stops_with_its_readers() {
+        let (reader, handle) =
+            spawn_builder(spawn_cfg(Duration::from_millis(5)), stores()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while reader.load().seq == 0 {
             assert!(Instant::now() < deadline, "no snapshot was published");
