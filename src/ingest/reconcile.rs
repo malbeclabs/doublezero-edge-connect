@@ -1311,6 +1311,7 @@ fn record_host_link(link: &HostLink, polled: &Polled, now_ns: u64) {
             view = LinkView {
                 detected_at_ns: now_ns,
                 session_up: session_up(&polled.sessions),
+                subscribed_codes: polled.market_data_codes.clone(),
                 detail: None,
             };
         }
@@ -3465,6 +3466,7 @@ mod tests {
                 session_status: Some(status.to_string()),
                 ..Default::default()
             }],
+            market_data_codes: vec!["edge-hyper-hl-tob".into()],
             ..Polled::default()
         }
     }
@@ -3482,6 +3484,7 @@ mod tests {
             LinkView {
                 detected_at_ns: 100,
                 session_up: Some(true),
+                subscribed_codes: vec!["edge-hyper-hl-tob".into()],
                 detail: None,
             }
         );
@@ -3508,6 +3511,7 @@ mod tests {
             LinkView {
                 detected_at_ns: 100,
                 session_up: Some(true),
+                subscribed_codes: vec!["edge-hyper-hl-tob".into()],
                 detail: Some("Please start the doublezerod service.".into()),
             }
         );
@@ -3539,6 +3543,7 @@ mod tests {
             LinkView {
                 detected_at_ns: 300,
                 session_up: Some(false),
+                subscribed_codes: vec!["edge-hyper-hl-tob".into()],
                 detail: None,
             }
         );
@@ -3561,6 +3566,7 @@ mod tests {
             LinkView {
                 detected_at_ns: 100,
                 session_up: None,
+                subscribed_codes: vec![],
                 detail: None,
             }
         );

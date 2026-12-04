@@ -6,7 +6,9 @@
 //! arrives separately and is off by default.
 
 pub mod allowlist;
+pub mod build;
 pub mod native;
 pub mod near_match;
+pub mod ready;
 pub mod response;
 pub mod snapshot;
