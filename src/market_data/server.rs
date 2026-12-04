@@ -7,8 +7,9 @@
 //! are harmless only with one request per connection. It answers `400` and closes on: a head with
 //! no `\r\n\r\n` within [`MAX_REQUEST_BYTES`] or EOF before one, a bare LF or CR, a request line
 //! that is not `METHOD SP /target SP HTTP/1.1` (or `HTTP/1.0`), an obs-fold, a header line without
-//! a `:` or with a name that is not a token, any `Transfer-Encoding`, and any `Content-Length` other
-//! than one header with the value `0`. There is no pipelining: when bytes are already waiting behind
+//! a `:` or with a name that is not a token, any `Transfer-Encoding`, any `Content-Length` other
+//! than one header with the value `0`, more than one `Host`, and an HTTP/1.1 request with none
+//! (RFC 9112 §3.2). There is no pipelining: when bytes are already waiting behind
 //! a head as it is answered, that one request gets `Connection: close` and the bytes are never read
 //! as a next request.
 //!
@@ -188,7 +189,7 @@ fn parse_head(head: &[u8]) -> Result<Request, &'static str> {
     };
 
     let mut headers = Vec::new();
-    let mut content_lengths = 0;
+    let (mut content_lengths, mut hosts) = (0, 0);
     for l in lines {
         if l.starts_with([' ', '\t']) {
             return Err("obs_fold");
@@ -211,7 +212,14 @@ fn parse_head(head: &[u8]) -> Result<Request, &'static str> {
                 return Err("content_length");
             }
         }
+        if name.eq_ignore_ascii_case("host") {
+            hosts += 1;
+        }
         headers.push((name.to_string(), value.to_string()));
+    }
+    // RFC 9112 §3.2: a 1.1 request names exactly one host; a 1.0 one at most one.
+    if hosts > 1 || (hosts == 0 && !http10) {
+        return Err("host");
     }
 
     let (path, raw_query) = target.split_once('?').unwrap_or((target, ""));
@@ -427,6 +435,9 @@ async fn serve(mut stream: TcpStream, sh: &Shared, shed: bool) {
             cfg.idle_timeout
         };
         let outcome = read_head(&mut stream, &mut buf, first_wait, cfg.head_timeout).await;
+        // Read off the bytes rather than the parsed request, so a refused or timed-out `HEAD`
+        // still gets no body.
+        let bodyless = buf.starts_with(b"HEAD ");
         let parsed = match outcome {
             ReadHead::Closed => return,
             ReadHead::TimedOut => Err((408, "timeout")),
@@ -468,7 +479,7 @@ async fn serve(mut stream: TcpStream, sh: &Shared, shed: bool) {
             }
         };
         routes::finish(&mut resp, &req, &cfg.routes);
-        let bytes = encode(&resp, req.method == "HEAD", keep);
+        let bytes = encode(&resp, bodyless, keep);
         match timeout(IO_TIMEOUT, stream.write_all(&bytes)).await {
             Ok(Ok(())) => {}
             _ => return,
@@ -687,9 +698,10 @@ mod tests {
 
     #[test]
     fn params_are_decoded_in_wire_order_beside_the_raw_query() {
-        let r =
-            parse_head(b"GET /v1/quote?venue=%68l&%76enue=x&&symbol=A%2FB&venue= HTTP/1.1\r\n\r\n")
-                .unwrap();
+        let r = parse_head(
+            b"GET /v1/quote?venue=%68l&%76enue=x&&symbol=A%2FB&venue= HTTP/1.1\r\nHost: x\r\n\r\n",
+        )
+        .unwrap();
         assert_eq!(r.path, "/v1/quote");
         assert_eq!(r.raw_query, "venue=%68l&%76enue=x&&symbol=A%2FB&venue=");
         let p: Vec<(&str, &str)> = r
@@ -711,7 +723,7 @@ mod tests {
 
     #[test]
     fn the_path_is_kept_as_sent() {
-        let r = parse_head(b"GET /v1/%71uote HTTP/1.1\r\n\r\n").unwrap();
+        let r = parse_head(b"GET /v1/%71uote HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
         assert_eq!(r.path, "/v1/%71uote");
         assert!(r.params.is_empty() && r.raw_query.is_empty());
     }
@@ -719,18 +731,21 @@ mod tests {
     #[test]
     fn malformed_heads_are_refused_by_the_parser() {
         for head in [
-            &b"GET  / HTTP/1.1\r\n\r\n"[..],
+            &b"GET  / HTTP/1.1\r\nHost: x\r\n\r\n"[..],
             b"GET / HTTP/1.1 x\r\n\r\n",
             b"GET / HTTP/2\r\n\r\n",
             b"GET / http/1.1\r\n\r\n",
-            b"G(T / HTTP/1.1\r\n\r\n",
+            b"G(T / HTTP/1.1\r\nHost: x\r\n\r\n",
             b"GET / HTTP/1.1\r\nHost : x\r\n\r\n",
             b"GET / HTTP/1.1\r\n: x\r\n\r\n",
             b"GET / HTTP/1.1\r\nA: x\r\n b\r\n\r\n",
             b"GET / HTTP/1.1\r\nA: x\x01\r\n\r\n",
             b"GET / HTTP/1.1\r\nContent-Length: 00\r\n\r\n",
             b"GET / HTTP/1.1\r\nTransfer-Encoding: identity\r\n\r\n",
-            b"GET /\xff HTTP/1.1\r\n\r\n",
+            b"GET /\xff HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET / HTTP/1.1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n",
+            b"GET / HTTP/1.0\r\nHost: x\r\nhost: x\r\n\r\n",
         ] {
             assert!(
                 parse_head(head).is_err(),
@@ -773,7 +788,7 @@ mod tests {
     #[test]
     fn connection_close_closes() {
         let mut c = Client::new(testing::spawn(snapshot()));
-        c.send(b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n");
+        c.send(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
         assert!(c.read(false).closes());
         c.assert_closed();
     }
@@ -807,7 +822,7 @@ mod tests {
     #[test]
     fn bytes_after_a_head_get_one_answer_then_close() {
         let mut c = Client::new(testing::spawn(snapshot()));
-        c.send(b"GET /a HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\n");
+        c.send(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n");
         let r = c.read(false);
         assert_eq!(r.status, 404);
         assert!(r.closes());
@@ -870,7 +885,7 @@ mod tests {
     fn content_length_0_is_accepted() {
         let mut c = Client::new(testing::spawn(snapshot()));
         for _ in 0..2 {
-            c.send(b"GET / HTTP/1.1\r\ncontent-length:  0 \r\n\r\n");
+            c.send(b"GET / HTTP/1.1\r\ncontent-length:  0 \r\nHost: x\r\n\r\n");
             let r = c.read(false);
             assert_eq!(r.status, 404);
             assert!(!r.closes());
@@ -896,8 +911,52 @@ mod tests {
     #[test]
     fn a_target_not_starting_with_slash_is_refused() {
         let addr = testing::spawn(snapshot());
-        refused(addr, b"GET http://x/ HTTP/1.1\r\n\r\n");
-        refused(addr, b"OPTIONS * HTTP/1.1\r\n\r\n");
+        refused(addr, b"GET http://x/ HTTP/1.1\r\nHost: x\r\n\r\n");
+        refused(addr, b"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n");
+    }
+
+    #[test]
+    fn a_missing_or_repeated_host_is_refused() {
+        let addr = testing::spawn(snapshot());
+        refused(addr, b"GET / HTTP/1.1\r\n\r\n");
+        refused(addr, b"GET / HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n");
+        refused(addr, b"GET / HTTP/1.1\r\nHost: x\r\nhost: x\r\n\r\n");
+        refused(addr, b"GET / HTTP/1.0\r\nHost: x\r\nHost: x\r\n\r\n");
+    }
+
+    /// The refused or shed `HEAD`: a head and nothing after it.
+    fn bodyless(c: &mut Client, status: u16) {
+        let r = c.read(true);
+        assert_eq!(r.status, status);
+        assert!(r.closes());
+        c.assert_closed();
+    }
+
+    #[test]
+    fn a_refused_head_request_gets_no_body() {
+        let addr = spawn_with(short());
+        let mut c = Client::new(addr);
+        c.send(b"HEAD / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nx");
+        bodyless(&mut c, 400);
+        let mut c = Client::new(addr);
+        c.send(b"HEAD / HTTP/1.1\r\n\r\n");
+        bodyless(&mut c, 400);
+        let mut c = Client::new(addr);
+        c.send(b"HEAD / HT");
+        bodyless(&mut c, 408);
+    }
+
+    #[test]
+    fn a_shed_head_request_gets_no_body() {
+        let addr = spawn_with(ServerConfig {
+            max_conns: 1,
+            ..ServerConfig::new("127.0.0.1:0".parse().unwrap())
+        });
+        let mut held = Client::new(addr);
+        assert_eq!(held.get("/").status, 404);
+        let mut over = Client::new(addr);
+        over.send(b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n");
+        bodyless(&mut over, 429);
     }
 
     // --- methods, timeouts, the cap ---
@@ -906,7 +965,7 @@ mod tests {
     fn other_methods_get_405() {
         let mut c = Client::new(testing::spawn(snapshot()));
         for m in ["POST", "PUT", "DELETE", "OPTIONS", "get"] {
-            c.send(format!("{m} / HTTP/1.1\r\n\r\n").as_bytes());
+            c.send(format!("{m} / HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes());
             let r = c.read(false);
             assert_eq!(r.status, 405, "{m}");
             assert_eq!(r.header("allow"), Some("GET, HEAD"));
@@ -917,7 +976,7 @@ mod tests {
     #[test]
     fn head_has_no_body() {
         let mut c = Client::new(testing::spawn(snapshot()));
-        c.send(b"HEAD /nope HTTP/1.1\r\n\r\n");
+        c.send(b"HEAD /nope HTTP/1.1\r\nHost: x\r\n\r\n");
         let r = c.read(true);
         assert_eq!(r.status, 404);
         let len = routes::server_problem(404).body.len().to_string();
@@ -992,9 +1051,9 @@ mod tests {
         });
         let mut held = Client::new(addr);
         let mut seen = vec![held.get("/nope")];
-        held.send(b"HEAD / HTTP/1.1\r\n\r\n");
+        held.send(b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n");
         seen.push(held.read(true));
-        held.send(b"POST / HTTP/1.1\r\n\r\n");
+        held.send(b"POST / HTTP/1.1\r\nHost: x\r\n\r\n");
         seen.push(held.read(false));
         let mut over = Client::new(addr);
         seen.push(over.get("/"));
@@ -1022,7 +1081,7 @@ mod tests {
         let addr = spawn_with(short());
         let mut c = Client::new(addr);
         let mut seen = vec![c.get("/nope")];
-        c.send(b"PATCH / HTTP/1.1\r\n\r\n");
+        c.send(b"PATCH / HTTP/1.1\r\nHost: x\r\n\r\n");
         seen.push(c.read(false));
         c.send(b"GET / HT");
         seen.push(c.read(false));
