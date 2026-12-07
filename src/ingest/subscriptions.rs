@@ -475,7 +475,7 @@ fn output_tail(bytes: &[u8]) -> Option<String> {
 /// forwarder never reconcile, and `checked_at_unix` freezes — degrading the process on exactly the
 /// broken host this read exists for. Generous next to a probe that normally answers in about a
 /// second; it exists so a stall has an end, not to pace anything.
-const LATENCY_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+pub const LATENCY_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How often [`wait_bounded`] re-checks a running child. Short enough not to add meaningfully to a
 /// fast probe, long enough not to spin.

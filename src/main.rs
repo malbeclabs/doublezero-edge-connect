@@ -10,6 +10,7 @@
 use std::{
     collections::HashMap,
     convert::Infallible,
+    net::SocketAddr,
     sync::{Arc, Mutex},
 };
 
@@ -18,7 +19,9 @@ use clap::Parser;
 use tokio::{sync::broadcast, task::JoinHandle};
 use tracing::{error, info, warn};
 
-use doublezero_edge_connect::{history, ingest, metrics, model, profile, shred, sinks};
+use doublezero_edge_connect::{
+    history, ingest, market_data, metrics, model, profile, shred, sinks,
+};
 use ingest::{
     arbiter::{Arbiter, SharedArbiter, TRADE_DEDUP_WINDOW},
     feeds,
@@ -332,6 +335,67 @@ struct Args {
     #[arg(long = "quote-map", env = "DZ_QUOTE_MAP", default_value_t = false)]
     quote_map: bool,
 
+    /// Market-data HTTP server bind address: keep-alive HTTP/1.1 answering from a snapshot built
+    /// every `--market-data-snapshot-ms`, on its own threads. Empty (the default) creates nothing.
+    /// Set, it needs `--profile market-data`, `--quote-map` and `--market-data-allowlist`. Not
+    /// subscription-gated: `GET /readyz` answers before anything is subscribed. No TLS; it is meant
+    /// to sit behind a proxy on loopback.
+    #[arg(
+        long = "market-data-bind",
+        env = "DZ_MARKET_DATA_BIND",
+        default_value = ""
+    )]
+    market_data_bind: String,
+
+    /// The allowlist file naming which feeds the market-data server serves, and as which venue id.
+    /// Re-read when its modification time changes; a file that fails validation then is logged and
+    /// the running allowlist kept. Required when `--market-data-bind` is set.
+    #[arg(
+        long = "market-data-allowlist",
+        env = "DZ_MARKET_DATA_ALLOWLIST",
+        default_value = ""
+    )]
+    market_data_allowlist: String,
+
+    /// Milliseconds between market-data snapshot builds. The host reads as not ready once its
+    /// snapshot is three intervals old. At least 100: each build takes every ingest store's lock
+    /// once.
+    #[arg(
+        long = "market-data-snapshot-ms",
+        env = "DZ_MARKET_DATA_SNAPSHOT_MS",
+        default_value_t = 250,
+        value_parser = clap::value_parser!(u64).range(100..)
+    )]
+    market_data_snapshot_ms: u64,
+
+    /// Worker threads of the market-data server's own runtime, which ingest never shares.
+    #[arg(
+        long = "market-data-threads",
+        env = "DZ_MARKET_DATA_THREADS",
+        default_value_t = market_data::server::DEFAULT_THREADS as u64,
+        value_parser = clap::value_parser!(u64).range(1..=64)
+    )]
+    market_data_threads: u64,
+
+    /// Connections the market-data server serves at once. One over that gets `429` and is closed;
+    /// one over twice that is closed unread.
+    #[arg(
+        long = "market-data-max-conns",
+        env = "DZ_MARKET_DATA_MAX_CONNS",
+        default_value_t = market_data::server::DEFAULT_MAX_CONNS as u64,
+        value_parser = clap::value_parser!(u64).range(1..=65_536)
+    )]
+    market_data_max_conns: u64,
+
+    /// Seconds after start-up past which the market-data warm-up counts as done even with
+    /// allowlisted feeds still cold. Those are logged, and answer `503` for their own instruments.
+    #[arg(
+        long = "market-data-warm-timeout",
+        env = "DZ_MARKET_DATA_WARM_TIMEOUT",
+        default_value_t = 300
+    )]
+    market_data_warm_timeout: u64,
+
     /// Seconds between path re-election samples for `Sticky` venues. Longer holds a slower path
     /// longer; shorter risks flapping authority, which re-baselines every consumer's book.
     #[arg(
@@ -492,7 +556,57 @@ fn profile_settings(args: &Args) -> profile::Settings<'_> {
         api_bind: &args.api_bind,
         feed_registry_url: &args.feed_registry_url,
         feed_registry: &args.feed_registry,
+        market_data_bind: &args.market_data_bind,
     }
+}
+
+/// Refuse a market-data server that would run outside its profile or without what it serves
+/// from. Empty `--market-data-bind` passes: nothing is created. Every problem is reported at once.
+fn check_market_data_server(args: &Args, active: profile::Profile) -> Result<()> {
+    if args.market_data_bind.is_empty() {
+        return Ok(());
+    }
+    let mut refused = Vec::new();
+    if active != profile::Profile::MarketData {
+        // Without it, the other surfaces run at their defaults beside the public server.
+        refused.push("it needs --profile market-data (DZ_PROFILE=market-data)");
+    }
+    if !args.quote_map {
+        refused.push("it needs --quote-map (DZ_QUOTE_MAP=true): quotes are served from it");
+    }
+    if args.market_data_allowlist.is_empty() {
+        refused.push("it needs --market-data-allowlist (DZ_MARKET_DATA_ALLOWLIST)");
+    }
+    if args.market_data_bind.parse::<SocketAddr>().is_err() {
+        refused.push("it is not a socket address such as 127.0.0.1:9100");
+    }
+    if args.subscription_gating_disable {
+        // Readiness needs a fresh `doublezero status` read, and with gating off there is none, so
+        // the server would answer `503` for the life of the process.
+        refused.push(
+            "it cannot run with --subscription-gating-disable (DZ_SUBSCRIPTION_GATING_DISABLE): \
+             readiness needs the doublezero status reads that flag turns off",
+        );
+    }
+    if refused.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "--market-data-bind {:?} refused:\n  {}",
+        args.market_data_bind,
+        refused.join("\n  ")
+    )
+}
+
+/// How old the last good `doublezero status` read may be before the market-data server stops
+/// counting the connection as up: three reconciler ticks, plus the longest a tick can be held up by
+/// the latency probe it runs every few minutes. The read is stamped when its tick ends, so a probe
+/// that runs to its deadline pushes the next stamp that much later; without the allowance a refresh
+/// under that deadline reads as a lost connection every time the probe runs.
+fn market_data_link_max_age_ns(refresh_secs: u64) -> u64 {
+    refresh_secs
+        .saturating_mul(3_000_000_000)
+        .saturating_add(ingest::subscriptions::LATENCY_PROBE_TIMEOUT.as_nanos() as u64)
 }
 
 /// Resolve the `--feed` selection to a list of feeds: empty selection means all known feeds.
@@ -667,6 +781,7 @@ async fn main() -> Result<()> {
         }
     }
     profile::set_active(args.profile);
+    check_market_data_server(&args, profile::active())?;
     metrics::metrics()
         .profile_info
         .with_label_values(&[args.profile.as_str()])
@@ -691,6 +806,23 @@ async fn main() -> Result<()> {
     .await?;
 
     let enabled = filter_publishers(select_feeds(&args.feeds)?, &args.publisher_ports)?;
+
+    // The market-data allowlist validates against the registry just resolved, and a file that
+    // fails is fatal here: it is the operator's explicit list of what to serve.
+    let market_data_allowlist = if args.market_data_bind.is_empty() {
+        None
+    } else {
+        let path = std::path::PathBuf::from(&args.market_data_allowlist);
+        let (allow, mtime) = market_data::build::load_allowlist(&path, feeds::feeds())
+            .map_err(|e| anyhow::anyhow!("market-data allowlist {}: {e}", path.display()))?;
+        info!(
+            path = %path.display(),
+            sha256 = %allow.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            feeds = allow.feeds.len(),
+            "market-data allowlist loaded"
+        );
+        Some((allow, path, mtime))
+    };
 
     // The channel filter, parsed once here against the registry that was just resolved and fatal
     // on any error: a channel filter that silently filters nothing is worse than one that refuses
@@ -1027,36 +1159,89 @@ async fn main() -> Result<()> {
         }
     };
 
+    // The market-data server's per-channel state and host link, written by the receivers and the
+    // reconciler. Created only when the server is on: with `None` the processors write nothing.
+    let (channel_board, host_link) = match market_data_allowlist {
+        Some(_) => (
+            Some(ingest::channel_state::ChannelBoard::new()),
+            Some(ingest::channel_state::HostLink::new()),
+        ),
+        None => (None, None),
+    };
+
     // The subscription reconciler owns market-data receivers, the WebSocket sink, and the shred
     // forwarder: it polls `doublezero status` and activates/deactivates them as the host's
     // subscriptions change (default-on with fail-open; `--subscription-gating-disable` forces the
     // static always-on model). It loops forever, so its path resolves only on a task panic.
-    let reconciler = tokio::spawn(
-        ingest::reconcile::Reconciler::new(ingest::reconcile::ReconcilerConfig {
-            tx: tx.clone(),
-            arbiter,
+    let reconciler = ingest::reconcile::Reconciler::new(ingest::reconcile::ReconcilerConfig {
+        tx: tx.clone(),
+        arbiter,
+        instruments: instruments.clone(),
+        depth: depth.clone(),
+        books: books.clone(),
+        enabled,
+        filter: filter.clone(),
+        iface: args.iface.clone(),
+        recv_buf: args.recv_buf,
+        refresh: std::time::Duration::from_secs(args.subscription_refresh_secs),
+        gating_disabled: args.subscription_gating_disable,
+        ws_bind: args.ws_bind.clone(),
+        ws_cfg,
+        api_bind: args.api_bind.clone(),
+        history,
+        quote_map: quote_map.clone(),
+        shred: shred_params,
+        diagnostics,
+        channel_board: channel_board.clone(),
+        host_link: host_link.clone(),
+    });
+
+    // The market-data builder and server, started here rather than by the reconciler so `/readyz`
+    // answers before anything is subscribed. Each runs on its own OS thread, the server on its own
+    // runtime, so neither shares a worker with ingest. A taken port leaves the server off, as for
+    // every other surface, and its `/readyz` unreachable, which is what the proxy reads.
+    if let (Some((allowlist, allowlist_path, allowlist_mtime)), Some(board), Some(link)) =
+        (market_data_allowlist, channel_board, host_link)
+    {
+        let interval = std::time::Duration::from_millis(args.market_data_snapshot_ms);
+        let stores = market_data::build::Stores {
+            registry: feeds::feeds(),
             instruments,
-            depth,
-            books,
-            enabled,
-            filter,
-            iface: args.iface.clone(),
-            recv_buf: args.recv_buf,
-            refresh: std::time::Duration::from_secs(args.subscription_refresh_secs),
-            gating_disabled: args.subscription_gating_disable,
-            ws_bind: args.ws_bind.clone(),
-            ws_cfg,
-            api_bind: args.api_bind.clone(),
-            history,
             quote_map,
-            shred: shred_params,
-            diagnostics,
-            // Nothing reads per-channel state or the host link yet.
-            channel_board: None,
-            host_link: None,
-        })
-        .run(),
-    );
+            books,
+            depth,
+            health: reconciler.health(),
+            board,
+            host_link: link,
+            channel_filter: filter,
+            iface: args.iface.clone(),
+        };
+        let builder_cfg = market_data::build::BuilderConfig {
+            interval,
+            allowlist,
+            allowlist_path,
+            allowlist_mtime,
+            readiness: market_data::ready::ReadinessConfig {
+                interval_ns: interval.as_nanos() as u64,
+                warm_timeout_ns: args.market_data_warm_timeout.saturating_mul(1_000_000_000),
+                link_max_age_ns: market_data_link_max_age_ns(args.subscription_refresh_secs),
+            },
+            render_index: market_data::build::no_index,
+        };
+        let (reader, _builder) = market_data::build::spawn_builder(builder_cfg, stores)?;
+        let server_cfg = market_data::server::ServerConfig {
+            threads: args.market_data_threads as usize,
+            max_conns: args.market_data_max_conns as usize,
+            // Parsed by `check_market_data_server` already.
+            ..market_data::server::ServerConfig::new(args.market_data_bind.parse()?)
+        };
+        match market_data::server::spawn_server(server_cfg, reader) {
+            Ok((addr, _server)) => info!(%addr, "market-data server listening"),
+            Err(e) => warn!(bind = %args.market_data_bind, %e,
+                "market-data server failed to bind (port in use?); staying off"),
+        }
+    }
+    let reconciler = tokio::spawn(reconciler.run());
 
     // The reconciler, the path sampler and the (independent, config-gated) public inputs + metrics
     // endpoint all loop forever; the process exits only if one of them panics or the metrics server
@@ -1246,6 +1431,9 @@ mod tests {
             ("feed_registry", "DZ_FEED_REGISTRY", |v| {
                 v.retain(|(f, _)| *f != "--feed-registry")
             }),
+            ("market_data_bind", "DZ_MARKET_DATA_BIND", |v| {
+                set(v, "--market-data-bind", "0.0.0.0:9100")
+            }),
         ];
         let mut checked: Vec<&str> = REVIEWED_ARGS
             .iter()
@@ -1261,6 +1449,123 @@ mod tests {
             edit(&mut argv);
             assert_eq!(violations(&parse(&argv)), [*env], "{id}");
         }
+    }
+
+    /// A market-data server command line with everything it needs but the profile.
+    fn market_data_server() -> Args {
+        Args::parse_from([
+            "x",
+            "--market-data-bind",
+            "127.0.0.1:9100",
+            "--quote-map",
+            "--market-data-allowlist",
+            "/a.json",
+        ])
+    }
+
+    fn server_refusal(args: &Args, active: profile::Profile) -> String {
+        check_market_data_server(args, active)
+            .expect_err("refused")
+            .to_string()
+    }
+
+    #[test]
+    fn the_market_data_server_is_off_by_default_and_passes_any_profile() {
+        let args = Args::parse_from(["x"]);
+        assert_eq!(args.market_data_bind, "");
+        assert_eq!(args.market_data_snapshot_ms, 250);
+        assert_eq!(args.market_data_threads, 2);
+        assert_eq!(args.market_data_max_conns, 256);
+        assert_eq!(args.market_data_warm_timeout, 300);
+        assert!(check_market_data_server(&args, profile::active()).is_ok());
+        assert!(
+            check_market_data_server(&market_data_server(), profile::Profile::MarketData).is_ok()
+        );
+    }
+
+    /// Tests run with no profile set, so `profile::active()` is `standard` here, as it is on a
+    /// host started without `--profile`.
+    #[test]
+    fn bind_without_the_market_data_profile_is_refused() {
+        let why = server_refusal(&market_data_server(), profile::active());
+        assert!(why.contains("--profile market-data"), "{why}");
+    }
+
+    #[test]
+    fn bind_with_subscription_gating_disabled_is_refused() {
+        let args = Args::parse_from([
+            "x",
+            "--market-data-bind",
+            "127.0.0.1:9100",
+            "--quote-map",
+            "--market-data-allowlist",
+            "/a.json",
+            "--subscription-gating-disable",
+        ]);
+        let why = server_refusal(&args, profile::Profile::MarketData);
+        assert!(why.contains("--subscription-gating-disable"), "{why}");
+    }
+
+    /// A tick that runs the latency probe to its deadline must not age the status read past the
+    /// limit, whatever the refresh interval.
+    #[test]
+    fn the_link_age_limit_covers_a_tick_held_up_by_the_latency_probe() {
+        let probe = ingest::subscriptions::LATENCY_PROBE_TIMEOUT.as_nanos() as u64;
+        for refresh in [1, 5, 9, 10, 30, 60] {
+            let s = refresh * 1_000_000_000;
+            // Worst gap between two stamps: a tick's sleep plus a probe that hits its deadline.
+            assert!(
+                s + probe <= market_data_link_max_age_ns(refresh),
+                "refresh {refresh}s"
+            );
+            // Still three missed ticks of tolerance, as before.
+            assert!(
+                3 * s <= market_data_link_max_age_ns(refresh),
+                "refresh {refresh}s"
+            );
+        }
+    }
+
+    #[test]
+    fn bind_without_quote_map_is_refused() {
+        let args = Args::parse_from([
+            "x",
+            "--market-data-bind",
+            "127.0.0.1:9100",
+            "--market-data-allowlist",
+            "/a.json",
+        ]);
+        let why = server_refusal(&args, profile::Profile::MarketData);
+        assert!(why.contains("--quote-map"), "{why}");
+    }
+
+    #[test]
+    fn bind_without_allowlist_is_refused() {
+        let args = Args::parse_from(["x", "--market-data-bind", "127.0.0.1:9100", "--quote-map"]);
+        let why = server_refusal(&args, profile::Profile::MarketData);
+        assert!(why.contains("--market-data-allowlist"), "{why}");
+    }
+
+    #[test]
+    fn an_unparseable_bind_is_refused() {
+        let args = Args::parse_from([
+            "x",
+            "--market-data-bind",
+            "localhost:9100",
+            "--quote-map",
+            "--market-data-allowlist",
+            "/a.json",
+        ]);
+        let why = server_refusal(&args, profile::Profile::MarketData);
+        assert!(why.contains("not a socket address"), "{why}");
+    }
+
+    #[test]
+    fn snapshot_ms_below_100_is_refused() {
+        assert!(Args::try_parse_from(["x", "--market-data-snapshot-ms", "99"]).is_err());
+        assert!(Args::try_parse_from(["x", "--market-data-snapshot-ms", "100"]).is_ok());
+        assert!(Args::try_parse_from(["x", "--market-data-threads", "0"]).is_err());
+        assert!(Args::try_parse_from(["x", "--market-data-max-conns", "0"]).is_err());
     }
 
     /// `main` installs the registry before anything reads it; a unit test has no `main`, so it

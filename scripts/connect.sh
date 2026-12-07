@@ -563,6 +563,29 @@ if [ -n "${DZ_FEED_REGISTRY:-}" ]; then
   info "Bind-mounting feed registry: $DZ_FEED_REGISTRY (read-only)"
 fi
 
+# DZ_MARKET_DATA_ALLOWLIST is read inside the container too, and a missing allowlist stops the bridge
+# at start, so the same restart loop applies. Mount the file's *directory*, not the file: the bridge
+# re-reads the allowlist when it changes, and a single-file bind mount keeps showing the old file
+# once an editor or deploy replaces it by renaming a new one over it. The allowlist must be the only
+# entry in that directory: under SELinux the mount relabels the directory and everything in it, so a
+# shared one (a home directory, /var/lib) would relabel files other services read, such as
+# ~/.ssh/authorized_keys. Docker mounts the directory a symlink points to, so the check lists that
+# one (find -H), and a symlinked allowlist is refused: its target would be outside the mount.
+ALLOWLIST_MOUNT=()
+if [ -n "${DZ_MARKET_DATA_ALLOWLIST:-}" ]; then
+  case "$DZ_MARKET_DATA_ALLOWLIST" in
+    /*) : ;;
+    *) die "DZ_MARKET_DATA_ALLOWLIST must be an absolute path, e.g. /etc/doublezero-edge/market-data/allowlist.json: its directory is bind-mounted read-only at the same path in the container. Got: $DZ_MARKET_DATA_ALLOWLIST" ;;
+  esac
+  [ -f "$DZ_MARKET_DATA_ALLOWLIST" ] || die "DZ_MARKET_DATA_ALLOWLIST=$DZ_MARKET_DATA_ALLOWLIST does not exist on this host. The bridge reads it inside the container and refuses to start without it. Fix the path, or unset DZ_MARKET_DATA_ALLOWLIST and DZ_MARKET_DATA_BIND."
+  [ ! -L "$DZ_MARKET_DATA_ALLOWLIST" ] || die "DZ_MARKET_DATA_ALLOWLIST=$DZ_MARKET_DATA_ALLOWLIST is a symlink. Only its directory is mounted into the container, so the file it points to would be missing there and the bridge would refuse to start. Point DZ_MARKET_DATA_ALLOWLIST at the file itself."
+  ALLOWLIST_DIR="$(dirname "$DZ_MARKET_DATA_ALLOWLIST")"
+  ALLOWLIST_OTHER="$(find -H "$ALLOWLIST_DIR" -mindepth 1 -maxdepth 1 ! -path "$DZ_MARKET_DATA_ALLOWLIST" -print -quit)"
+  [ -z "$ALLOWLIST_OTHER" ] || die "DZ_MARKET_DATA_ALLOWLIST=$DZ_MARKET_DATA_ALLOWLIST must be the only file in its directory, which is bind-mounted into the container (and relabelled under SELinux), but $ALLOWLIST_DIR also holds $ALLOWLIST_OTHER. Move the allowlist into a directory of its own, e.g. /etc/doublezero-edge/market-data/allowlist.json."
+  ALLOWLIST_MOUNT=(-v "$ALLOWLIST_DIR":"$ALLOWLIST_DIR":"$MNT_OPT")
+  info "Bind-mounting the market-data allowlist's directory: $ALLOWLIST_DIR (read-only)"
+fi
+
 # The image bakes in a default DZ_FEED_REGISTRY_URL (the hosted document — see the Dockerfile),
 # and the bridge tries that URL before ever looking at DZ_FEED_REGISTRY (ingest/registry.rs:
 # Origin::from_flags takes the URL whenever it is non-empty). An operator who set DZ_FEED_REGISTRY
@@ -711,6 +734,8 @@ mount_args=()
 # Feed registry, if DZ_FEED_REGISTRY was set (see 4c above): bind-mounted read-only at the
 # identical container-side path the bridge was told to read.
 mount_args+=("${REGISTRY_MOUNT[@]}")
+# The market-data allowlist's directory, if DZ_MARKET_DATA_ALLOWLIST was set (see 4c above).
+mount_args+=("${ALLOWLIST_MOUNT[@]}")
 # Relay bridge env vars to the container. The bridge reads every flag from an env var, so this is
 # the only wiring needed to tune the WS sink, narrow feeds, or raise log level — no per-feature
 # logic here. Only non-empty values are forwarded, except the sink binds below.
@@ -719,6 +744,8 @@ mount_args+=("${REGISTRY_MOUNT[@]}")
 PASSTHROUGH=(
   DZ_FEEDS DZ_PUBLISHER_PORTS DZ_IFACE DZ_RECV_BUF
   DZ_SUBSCRIPTION_REFRESH_SECS DZ_SUBSCRIPTION_GATING_DISABLE DZ_QUOTE_MAP
+  DZ_MARKET_DATA_BIND DZ_MARKET_DATA_ALLOWLIST DZ_MARKET_DATA_SNAPSHOT_MS
+  DZ_MARKET_DATA_THREADS DZ_MARKET_DATA_MAX_CONNS DZ_MARKET_DATA_WARM_TIMEOUT
   WS_HEARTBEAT_SECS WS_IDLE_TIMEOUT_SECS WS_MAX_CLIENTS
   WS_MAX_SUBS WS_MAX_INBOUND_PER_MIN WS_BROADCAST_CAPACITY
   DZ_API_BIND METRICS_BIND

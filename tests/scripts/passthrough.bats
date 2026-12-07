@@ -10,10 +10,13 @@ setup() {
   DOCKER_LOG="$BATS_TEST_TMPDIR/docker.log"
   KEYFILE="$BATS_TEST_TMPDIR/id.json"
   REGISTRY_FILE="$BATS_TEST_TMPDIR/registry.json"
+  ALLOWLIST_FILE="$BATS_TEST_TMPDIR/market-data/allowlist.json"
   export DOCKER_LOG
   : >"$DOCKER_LOG"
   printf '[%s]' "$(seq -s, 64 | sed 's/[0-9]*/0/g')" >"$KEYFILE"
   printf '{}' >"$REGISTRY_FILE"
+  mkdir -p "$(dirname "$ALLOWLIST_FILE")"
+  printf '{}' >"$ALLOWLIST_FILE"
   make_stubs "$STUB_BIN"
 }
 
@@ -25,6 +28,7 @@ bridge_env_vars() {
 value_for() {
   case "$1" in
     DZ_FEED_REGISTRY) echo "$REGISTRY_FILE" ;;
+    DZ_MARKET_DATA_ALLOWLIST) echo "$ALLOWLIST_FILE" ;;
     DZ_ADMIN_BIND) echo "127.0.0.1:9099" ;;
     DZ_SUBSCRIPTION_REFRESH_SECS) echo "1" ;;
     WS_BIND) echo "127.0.0.1:8081" ;;
@@ -49,6 +53,67 @@ value_for() {
       [[ " $run_line " == *" -e $v=$(value_for "$v") "* ]] || missing+=("$v")
     done
     [ "${#missing[@]}" -eq 0 ] || { echo "# $s does not relay: ${missing[*]}"; false; }
+  done
+}
+
+@test "the market-data server settings are relayed to the container (all scripts)" {
+  local names="DZ_MARKET_DATA_BIND DZ_MARKET_DATA_ALLOWLIST DZ_MARKET_DATA_SNAPSHOT_MS
+    DZ_MARKET_DATA_THREADS DZ_MARKET_DATA_MAX_CONNS DZ_MARKET_DATA_WARM_TIMEOUT"
+  # The bridge reads each, so the generic check above covers them too; this fails by name.
+  for v in $names; do bridge_env_vars | grep -qx "$v" || { echo "# src/main.rs has no $v"; false; }; done
+  for s in "${SCRIPTS[@]}"; do
+    : >"$DOCKER_LOG"
+    local out="$BATS_TEST_TMPDIR/$s.out" run_line
+    ( common_env; export DZ_INSTALL_CLI=0 DZ_SUBSCRIPTION_REFRESH_SECS=0
+      export DZ_MARKET_DATA_BIND=127.0.0.1:9100 DZ_MARKET_DATA_ALLOWLIST="$ALLOWLIST_FILE" \
+        DZ_MARKET_DATA_SNAPSHOT_MS=500 DZ_MARKET_DATA_THREADS=4 DZ_MARKET_DATA_MAX_CONNS=128 \
+        DZ_MARKET_DATA_WARM_TIMEOUT=600
+      bash "$SCRIPTS_DIR/$s.sh" ) >"$out" 2>&1 || { echo "# $s exited $?"; sed 's/^/#   /' "$out"; false; }
+    run_line="$(grep '^docker run ' "$DOCKER_LOG")"
+    for want in DZ_MARKET_DATA_BIND=127.0.0.1:9100 DZ_MARKET_DATA_ALLOWLIST=$ALLOWLIST_FILE \
+      DZ_MARKET_DATA_SNAPSHOT_MS=500 DZ_MARKET_DATA_THREADS=4 DZ_MARKET_DATA_MAX_CONNS=128 \
+      DZ_MARKET_DATA_WARM_TIMEOUT=600; do
+      [[ " $run_line " == *" -e $want "* ]] || { echo "# $s does not pass -e $want: $run_line"; false; }
+    done
+  done
+}
+
+@test "the market-data allowlist's directory is mounted read-only at the same path (all scripts)" {
+  local dir; dir="$(dirname "$ALLOWLIST_FILE")"
+  for s in "${SCRIPTS[@]}"; do
+    : >"$DOCKER_LOG"
+    local out="$BATS_TEST_TMPDIR/$s.out" run_line
+    ( common_env; export DZ_INSTALL_CLI=0 DZ_MARKET_DATA_ALLOWLIST="$ALLOWLIST_FILE"
+      bash "$SCRIPTS_DIR/$s.sh" ) >"$out" 2>&1 || { echo "# $s exited $?"; sed 's/^/#   /' "$out"; false; }
+    run_line="$(grep '^docker run ' "$DOCKER_LOG")"
+    [[ " $run_line " == *" -v $dir:$dir:ro "* ]] || { echo "# $s does not mount $dir: $run_line"; false; }
+  done
+}
+
+@test "a missing, relative, symlinked or shared-directory market-data allowlist stops the installer before any container starts (all scripts)" {
+  # Directories the allowlist shares: under SELinux the mount would relabel what is beside it.
+  local shared="$BATS_TEST_TMPDIR/shared" hidden="$BATS_TEST_TMPDIR/hidden"
+  mkdir -p "$shared" "$hidden/.ssh"
+  printf '{}' >"$shared/allowlist.json"; : >"$shared/other"
+  printf '{}' >"$hidden/allowlist.json"
+  # A symlinked directory: Docker mounts (and relabels) its target, which holds .ssh.
+  ln -s "$hidden" "$BATS_TEST_TMPDIR/linked"
+  # A symlinked allowlist: its target is outside the mounted directory.
+  mkdir -p "$BATS_TEST_TMPDIR/symfile"
+  ln -s "$ALLOWLIST_FILE" "$BATS_TEST_TMPDIR/symfile/allowlist.json"
+  for s in "${SCRIPTS[@]}"; do
+    for bad in "$BATS_TEST_TMPDIR/market-data/missing.json" relative/allowlist.json \
+      "$shared/allowlist.json" "$hidden/allowlist.json" "$BATS_TEST_TMPDIR/linked/allowlist.json" \
+      "$BATS_TEST_TMPDIR/symfile/allowlist.json"; do
+      : >"$DOCKER_LOG"
+      local out="$BATS_TEST_TMPDIR/$s.out"
+      if ( common_env; export DZ_INSTALL_CLI=0 DZ_MARKET_DATA_ALLOWLIST="$bad"
+        bash "$SCRIPTS_DIR/$s.sh" ) >"$out" 2>&1; then
+        echo "# $s accepted DZ_MARKET_DATA_ALLOWLIST=$bad"; false
+      fi
+      grep -q DZ_MARKET_DATA_ALLOWLIST "$out" || { echo "# $s did not name the variable:"; sed 's/^/#   /' "$out"; false; }
+      ! grep -q '^docker run ' "$DOCKER_LOG" || { echo "# $s started a container for $bad"; false; }
+    done
   done
 }
 

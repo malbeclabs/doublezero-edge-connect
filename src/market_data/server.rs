@@ -24,7 +24,11 @@
 //! **No ingest lock.** A request reads only the [`SnapshotReader`]: one `Arc` clone under the
 //! cell's lock, so a slow build or a busy ingest store never holds an answer up.
 //!
-//! Nothing starts the server yet.
+//! **Metrics.** Every response counts on `dz_market_data_requests_total{status}`, a framing
+//! refusal on `dz_market_data_framing_refused_total{reason}` and a shed connection on
+//! `dz_market_data_shed_total`. `dz_market_data_ready` and `dz_market_data_snapshot_age_seconds`
+//! are set every second from the snapshot the server would answer from, so a builder that stops
+//! shows as unready there too.
 
 use std::{
     net::SocketAddr,
@@ -50,6 +54,7 @@ use crate::{
         routes::{self, RouteConfig},
         snapshot::MarketDataSnapshot,
     },
+    metrics::metrics,
     model::now_ns,
     sinks::http::{percent_decode, IO_TIMEOUT, MAX_REQUEST_BYTES},
 };
@@ -404,6 +409,24 @@ struct Slot(Arc<Shared>);
 impl Drop for Slot {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::Release);
+        metrics().market_data_connections.dec();
+    }
+}
+
+/// How often the readiness gauges are refreshed.
+const GAUGE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Keep `dz_market_data_ready` and the snapshot's age current. Read on a timer rather than by the
+/// builder, which cannot report its own hang.
+async fn update_gauges(reader: SnapshotReader) {
+    let m = metrics();
+    loop {
+        let snapshot = reader.load();
+        let now = now_ns();
+        m.market_data_ready.set(i64::from(snapshot.is_ready(now)));
+        m.market_data_snapshot_age_seconds
+            .set(now.saturating_sub(snapshot.built_at_ns) as f64 / 1e9);
+        tokio::time::sleep(GAUGE_INTERVAL).await;
     }
 }
 
@@ -420,6 +443,7 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
             }
         };
         let n = shared.active.fetch_add(1, Ordering::Relaxed) + 1;
+        metrics().market_data_connections.inc();
         let slot = Slot(shared.clone());
         if n > cap.saturating_mul(2) {
             continue; // dropped unread
@@ -479,6 +503,7 @@ async fn serve(mut stream: TcpStream, slot: Slot, mut shed: bool) {
         };
         let (req, mut resp, mut keep) = match parsed {
             _ if shed => {
+                metrics().market_data_shed.inc();
                 let req = parsed.map(|(r, _)| r).unwrap_or_default();
                 let mut resp = routes::shed_response();
                 no_store(&mut resp);
@@ -486,6 +511,10 @@ async fn serve(mut stream: TcpStream, slot: Slot, mut shed: bool) {
             }
             Err((status, why)) => {
                 debug!(reason = why, status, "market data: request refused");
+                metrics()
+                    .market_data_framing_refused
+                    .with_label_values(&[why])
+                    .inc();
                 (Request::default(), own_error(status), false)
             }
             Ok((req, trailing)) => {
@@ -510,6 +539,10 @@ async fn serve(mut stream: TcpStream, slot: Slot, mut shed: bool) {
         if !headers_ok(&mut resp, &req, &cfg.routes) {
             keep = false;
         }
+        metrics()
+            .market_data_requests
+            .with_label_values(&[status_label(resp.status)])
+            .inc();
         let bytes = encode(&resp, bodyless, keep);
         match timeout(IO_TIMEOUT, stream.write_all(&bytes)).await {
             Ok(Ok(())) => {}
@@ -556,6 +589,23 @@ fn headers_ok(resp: &mut FtResponse, req: &Request, cfg: &RouteConfig) -> bool {
     *resp = own_error(500);
     routes::finish(resp, req, cfg);
     false
+}
+
+/// The status as a label, from a fixed set so a route can never mint a series.
+fn status_label(status: u16) -> &'static str {
+    match status {
+        200 => "200",
+        400 => "400",
+        404 => "404",
+        405 => "405",
+        408 => "408",
+        409 => "409",
+        410 => "410",
+        429 => "429",
+        500 => "500",
+        503 => "503",
+        _ => "other",
+    }
 }
 
 /// Whether more bytes are already waiting behind the head just read. Polls once and never waits.
@@ -615,6 +665,7 @@ pub fn spawn_server(
         .name("market-data-server".into())
         .spawn(move || {
             runtime.block_on(async move {
+                tokio::spawn(update_gauges(shared.reader.clone()));
                 match TcpListener::from_std(listener) {
                     Ok(listener) => accept_loop(listener, shared).await,
                     Err(e) => warn!(error = %e, "market data: server listener failed"),
@@ -806,20 +857,20 @@ mod tests {
     fn malformed_heads_are_refused_by_the_parser() {
         for head in [
             &b"GET  / HTTP/1.1\r\nHost: x\r\n\r\n"[..],
-            b"GET / HTTP/1.1 x\r\n\r\n",
-            b"GET / HTTP/2\r\n\r\n",
+            b"GET /nope HTTP/1.1 x\r\n\r\n",
+            b"GET /nope HTTP/2\r\n\r\n",
             b"GET / http/1.1\r\n\r\n",
             b"G(T / HTTP/1.1\r\nHost: x\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost : x\r\n\r\n",
-            b"GET / HTTP/1.1\r\n: x\r\n\r\n",
-            b"GET / HTTP/1.1\r\nA: x\r\n b\r\n\r\n",
-            b"GET / HTTP/1.1\r\nA: x\x01\r\n\r\n",
-            b"GET / HTTP/1.1\r\nContent-Length: 00\r\n\r\n",
-            b"GET / HTTP/1.1\r\nTransfer-Encoding: identity\r\n\r\n",
+            b"GET /nope HTTP/1.1\r\nHost : x\r\n\r\n",
+            b"GET /nope HTTP/1.1\r\n: x\r\n\r\n",
+            b"GET /nope HTTP/1.1\r\nA: x\r\n b\r\n\r\n",
+            b"GET /nope HTTP/1.1\r\nA: x\x01\r\n\r\n",
+            b"GET /nope HTTP/1.1\r\nContent-Length: 00\r\n\r\n",
+            b"GET /nope HTTP/1.1\r\nTransfer-Encoding: identity\r\n\r\n",
             b"GET /\xff HTTP/1.1\r\nHost: x\r\n\r\n",
-            b"GET / HTTP/1.1\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n",
-            b"GET / HTTP/1.0\r\nHost: x\r\nhost: x\r\n\r\n",
+            b"GET /nope HTTP/1.1\r\n\r\n",
+            b"GET /nope HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n",
+            b"GET /nope HTTP/1.0\r\nHost: x\r\nhost: x\r\n\r\n",
         ] {
             assert!(
                 parse_head(head).is_err(),
@@ -908,7 +959,7 @@ mod tests {
     #[test]
     fn connection_close_closes() {
         let mut c = Client::new(testing::spawn(snapshot()));
-        c.send(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        c.send(b"GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
         assert!(c.read(false).closes());
         c.assert_closed();
     }
@@ -917,13 +968,13 @@ mod tests {
     fn http_1_0_closes_unless_keep_alive() {
         let addr = testing::spawn(snapshot());
         let mut c = Client::new(addr);
-        c.send(b"GET / HTTP/1.0\r\n\r\n");
+        c.send(b"GET /nope HTTP/1.0\r\n\r\n");
         assert!(c.read(false).closes());
         c.assert_closed();
 
         let mut c = Client::new(addr);
         for _ in 0..2 {
-            c.send(b"GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n");
+            c.send(b"GET /nope HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n");
             assert_eq!(c.read(false).header("connection"), Some("keep-alive"));
         }
     }
@@ -934,8 +985,8 @@ mod tests {
             max_requests: 2,
             ..short()
         }));
-        assert!(!c.get("/").closes());
-        assert!(c.get("/").closes());
+        assert!(!c.get("/nope").closes());
+        assert!(c.get("/nope").closes());
         c.assert_closed();
     }
 
@@ -961,7 +1012,7 @@ mod tests {
     #[test]
     fn eof_mid_head_closes() {
         let mut c = Client::new(testing::spawn(snapshot()));
-        c.send(b"GET / HTTP/1.1\r\nHost: x\r\n");
+        c.send(b"GET /nope HTTP/1.1\r\nHost: x\r\n");
         c.0.get_ref().shutdown(std::net::Shutdown::Write).unwrap();
         let r = c.read(false);
         assert_eq!(r.status, 400);
@@ -973,7 +1024,7 @@ mod tests {
     fn transfer_encoding_is_refused_and_closed() {
         refused(
             testing::spawn(snapshot()),
-            b"GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"GET /nope HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
         );
     }
 
@@ -981,7 +1032,7 @@ mod tests {
     fn content_length_5_is_refused_and_closed() {
         refused(
             testing::spawn(snapshot()),
-            b"GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello",
+            b"GET /nope HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello",
         );
     }
 
@@ -989,7 +1040,7 @@ mod tests {
     fn an_unparseable_content_length_is_refused() {
         refused(
             testing::spawn(snapshot()),
-            b"GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n",
+            b"GET /nope HTTP/1.1\r\nContent-Length: x\r\n\r\n",
         );
     }
 
@@ -997,7 +1048,7 @@ mod tests {
     fn a_repeated_content_length_is_refused() {
         refused(
             testing::spawn(snapshot()),
-            b"GET / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            b"GET /nope HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
         );
     }
 
@@ -1005,7 +1056,7 @@ mod tests {
     fn content_length_0_is_accepted() {
         let mut c = Client::new(testing::spawn(snapshot()));
         for _ in 0..2 {
-            c.send(b"GET / HTTP/1.1\r\ncontent-length:  0 \r\nHost: x\r\n\r\n");
+            c.send(b"GET /nope HTTP/1.1\r\ncontent-length:  0 \r\nHost: x\r\n\r\n");
             let r = c.read(false);
             assert_eq!(r.status, 404);
             assert!(!r.closes());
@@ -1015,16 +1066,16 @@ mod tests {
     #[test]
     fn a_bare_lf_is_refused() {
         let addr = testing::spawn(snapshot());
-        refused(addr, b"GET / HTTP/1.1\nHost: x\n\n");
-        refused(addr, b"GET / HTTP/1.1\r\nHost: x\n\r\n\r\n");
-        refused(addr, b"GET / HTTP/1.1\r\nHost: x\rY\r\n\r\n");
+        refused(addr, b"GET /nope HTTP/1.1\nHost: x\n\n");
+        refused(addr, b"GET /nope HTTP/1.1\r\nHost: x\n\r\n\r\n");
+        refused(addr, b"GET /nope HTTP/1.1\r\nHost: x\rY\r\n\r\n");
     }
 
     #[test]
     fn a_header_without_colon_is_refused() {
         refused(
             testing::spawn(snapshot()),
-            b"GET / HTTP/1.1\r\nHost x\r\n\r\n",
+            b"GET /nope HTTP/1.1\r\nHost x\r\n\r\n",
         );
     }
 
@@ -1038,10 +1089,10 @@ mod tests {
     #[test]
     fn a_missing_or_repeated_host_is_refused() {
         let addr = testing::spawn(snapshot());
-        refused(addr, b"GET / HTTP/1.1\r\n\r\n");
-        refused(addr, b"GET / HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n");
-        refused(addr, b"GET / HTTP/1.1\r\nHost: x\r\nhost: x\r\n\r\n");
-        refused(addr, b"GET / HTTP/1.0\r\nHost: x\r\nHost: x\r\n\r\n");
+        refused(addr, b"GET /nope HTTP/1.1\r\n\r\n");
+        refused(addr, b"GET /nope HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n");
+        refused(addr, b"GET /nope HTTP/1.1\r\nHost: x\r\nhost: x\r\n\r\n");
+        refused(addr, b"GET /nope HTTP/1.0\r\nHost: x\r\nHost: x\r\n\r\n");
     }
 
     /// The refused or shed `HEAD`: a head and nothing after it.
@@ -1056,13 +1107,13 @@ mod tests {
     fn a_refused_head_request_gets_no_body() {
         let addr = spawn_with(short());
         let mut c = Client::new(addr);
-        c.send(b"HEAD / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nx");
+        c.send(b"HEAD /nope HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nx");
         bodyless(&mut c, 400);
         let mut c = Client::new(addr);
-        c.send(b"HEAD / HTTP/1.1\r\n\r\n");
+        c.send(b"HEAD /nope HTTP/1.1\r\n\r\n");
         bodyless(&mut c, 400);
         let mut c = Client::new(addr);
-        c.send(b"HEAD / HT");
+        c.send(b"HEAD /nope HT");
         bodyless(&mut c, 408);
     }
 
@@ -1073,9 +1124,9 @@ mod tests {
             ..ServerConfig::new("127.0.0.1:0".parse().unwrap())
         });
         let mut held = Client::new(addr);
-        held.busy(b"GET / HT");
+        held.busy(b"GET /nope HT");
         let mut over = Client::new(addr);
-        over.send(b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n");
+        over.send(b"HEAD /nope HTTP/1.1\r\nHost: x\r\n\r\n");
         bodyless(&mut over, 429);
     }
 
@@ -1108,7 +1159,7 @@ mod tests {
     #[test]
     fn idle_connection_closes() {
         let mut c = Client::new(spawn_with(short()));
-        assert_eq!(c.get("/").status, 404);
+        assert_eq!(c.get("/nope").status, 404);
         let t = std::time::Instant::now();
         c.assert_closed();
         assert!(t.elapsed() < Duration::from_secs(3));
@@ -1117,7 +1168,7 @@ mod tests {
     #[test]
     fn a_slow_head_gets_408_and_closes() {
         let mut c = Client::new(spawn_with(short()));
-        c.send(b"GET / HT");
+        c.send(b"GET /nope HT");
         let r = c.read(false);
         assert_eq!(r.status, 408);
         assert!(r.closes());
@@ -1131,11 +1182,11 @@ mod tests {
             ..ServerConfig::new("127.0.0.1:0".parse().unwrap())
         });
         let mut held = Client::new(addr);
-        assert_eq!(held.get("/").status, 404);
-        held.busy(b"GET / HT");
+        assert_eq!(held.get("/nope").status, 404);
+        held.busy(b"GET /nope HT");
 
         let mut over = Client::new(addr);
-        let r = over.get("/");
+        let r = over.get("/nope");
         assert_eq!(r.status, 429);
         assert!(r.closes());
         assert_eq!(r.header("retry-after"), Some("1"));
@@ -1155,14 +1206,14 @@ mod tests {
             ..ServerConfig::new("127.0.0.1:0".parse().unwrap())
         });
         let mut held = Client::new(addr);
-        assert_eq!(held.get("/").status, 404);
+        assert_eq!(held.get("/nope").status, 404);
         let t = std::time::Instant::now();
         let mut over = Client::new(addr);
         held.assert_closed();
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         // The idle one made room, so the new one is served and kept alive.
         for _ in 0..2 {
-            let r = over.get("/");
+            let r = over.get("/nope");
             assert_eq!(r.status, 404);
             assert!(!r.closes());
         }
@@ -1175,7 +1226,7 @@ mod tests {
             ..ServerConfig::new("127.0.0.1:0".parse().unwrap())
         });
         let mut held = Client::new(addr);
-        held.busy(b"GET / HT");
+        held.busy(b"GET /nope HT");
         // Sends nothing, so it holds the one shedding slot while its head is awaited.
         let _shedding = Client::new(addr);
         std::thread::sleep(Duration::from_millis(100));
@@ -1194,13 +1245,13 @@ mod tests {
         });
         let mut held = Client::new(addr);
         let mut seen = vec![held.get("/nope")];
-        held.send(b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n");
+        held.send(b"HEAD /nope HTTP/1.1\r\nHost: x\r\n\r\n");
         seen.push(held.read(true));
         held.send(b"POST / HTTP/1.1\r\nHost: x\r\n\r\n");
         seen.push(held.read(false));
-        held.busy(b"GET / HTTP/1.1");
+        held.busy(b"GET /nope HTTP/1.1");
         let mut over = Client::new(addr);
-        seen.push(over.get("/"));
+        seen.push(over.get("/nope"));
         over.assert_closed();
         drop(over);
         held.send(b"\nHost: x\n\n");
@@ -1210,7 +1261,7 @@ mod tests {
         // Both slots are released once the server sees the clients go.
         std::thread::sleep(Duration::from_millis(200));
         let mut slow = Client::new(addr);
-        slow.send(b"GET / HT");
+        slow.send(b"GET /nope HT");
         seen.push(slow.read(false));
 
         let statuses: Vec<u16> = seen.iter().map(|r| r.status).collect();
@@ -1227,11 +1278,11 @@ mod tests {
         let mut seen = vec![c.get("/nope")];
         c.send(b"PATCH / HTTP/1.1\r\nHost: x\r\n\r\n");
         seen.push(c.read(false));
-        c.send(b"GET / HT");
+        c.send(b"GET /nope HT");
         seen.push(c.read(false));
         seen.push(refused(
             addr,
-            b"GET / HTTP/1.1\r\nContent-Length: 1\r\n\r\nx",
+            b"GET /nope HTTP/1.1\r\nContent-Length: 1\r\n\r\nx",
         ));
         for r in &seen {
             assert_eq!(
@@ -1262,7 +1313,7 @@ mod tests {
         );
         let mut c = Client::new(testing::spawn(snapshot()));
         for _ in 0..3 {
-            assert_eq!(c.get("/").status, 404);
+            assert_eq!(c.get("/nope").status, 404);
         }
     }
 }

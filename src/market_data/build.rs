@@ -11,7 +11,9 @@
 //! `symbol_verdict` is `Clean`, before anything groups by symbol, so an entry the market-data
 //! surface will not name cannot make a clean one ambiguous either.
 //!
-//! Nothing starts the builder yet.
+//! `main` starts it when `--market-data-bind` is set. Each build records its duration, its
+//! longest hold per store, its entry count, each channel's warmth, each venue's ambiguous symbols
+//! and any `EndOfSession` seen since the last build.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -41,6 +43,7 @@ use crate::{
             Retired, SnapshotParts, VenueParts,
         },
     },
+    metrics::metrics,
     model::{
         lock, now_ns, BookKey, BookSnapshot, DepthSnapshot, InstrumentSnapshot,
         NormalizedInstrument, QuoteMap, SourceKey,
@@ -281,6 +284,8 @@ pub struct BuildState {
     /// When each channel's current live run began and the newest heartbeat it has seen, keyed
     /// `(code, kind, channel)`.
     live_since: HashMap<(Arc<str>, FeedKind, u8), (u64, u64)>,
+    /// The newest `EndOfSession` each channel had shown, same key, so each new one counts once.
+    ended_at: HashMap<(Arc<str>, FeedKind, u8), u64>,
     seq: u64,
     /// The `GET /` body, rendered when the allowlist loads.
     index: Arc<[u8]>,
@@ -291,6 +296,7 @@ impl BuildState {
         Self {
             readiness,
             live_since: HashMap::new(),
+            ended_at: HashMap::new(),
             seq: 0,
             index,
         }
@@ -394,6 +400,18 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
                         _ => now_ns,
                     };
                     runs.insert(run, (state.live_since_ns, state.live_at_ns));
+                }
+                let ended = cells.iter().map(|v| v.ended_at_ns).max().unwrap_or(0);
+                let last = st
+                    .ended_at
+                    .entry((f.code.clone(), row.kind, ch))
+                    .or_default();
+                if ended > *last {
+                    *last = ended;
+                    metrics()
+                        .market_data_end_of_session
+                        .with_label_values(&[&*f.code, &ch.to_string()])
+                        .inc();
                 }
                 code.channels.push((ch, warm));
                 channels.push(state);
@@ -636,6 +654,7 @@ impl Builder {
                 self.allow = allow;
             }
             Err(e) => {
+                metrics().market_data_allowlist_reload_errors.inc();
                 warn!(error = %e, "market data: allowlist reload refused; keeping the previous one")
             }
         }
@@ -647,11 +666,69 @@ impl Builder {
         let started = Instant::now();
         let copied = copy_stores(stores, &self.allow);
         let longest = copied.holds.iter().max_by_key(|(_, d)| *d).copied();
-        let snapshot =
-            MarketDataSnapshot::from_parts(assemble(copied, &self.allow, &mut self.state, now_ns));
-        debug!(seq = snapshot.seq, build_us = started.elapsed().as_micros() as u64,
+        let holds = copied.holds.clone();
+        let parts = assemble(copied, &self.allow, &mut self.state, now_ns);
+        let warm: Vec<(Arc<str>, u8, bool)> = parts
+            .channels
+            .iter()
+            .map(|c| (c.code.clone(), c.channel, c.warm))
+            .collect();
+        let snapshot = MarketDataSnapshot::from_parts(parts);
+        let took = started.elapsed();
+        record(&snapshot, &holds, &warm, took);
+        debug!(seq = snapshot.seq, build_us = took.as_micros() as u64,
                longest_hold = ?longest, "market data: snapshot built");
         snapshot
+    }
+}
+
+/// One build's metrics. The per-channel and per-venue series are reset first, so a channel or
+/// venue taken off the allowlist stops being reported.
+fn record(
+    snapshot: &MarketDataSnapshot,
+    holds: &[(&'static str, Duration)],
+    warm: &[(Arc<str>, u8, bool)],
+    took: Duration,
+) {
+    let m = metrics();
+    m.market_data_build_seconds.set(took.as_secs_f64());
+    let mut longest: HashMap<&str, Duration> = HashMap::new();
+    for &(store, d) in holds {
+        let l = longest.entry(store).or_default();
+        *l = (*l).max(d);
+    }
+    for (store, d) in longest {
+        m.market_data_lock_hold_seconds
+            .with_label_values(&[store])
+            .set(d.as_secs_f64());
+    }
+    m.market_data_entries.set(
+        snapshot
+            .venues()
+            .map(|v| snapshot.venue_entries(v).len() as i64)
+            .sum(),
+    );
+    m.market_data_channel_warm.reset();
+    for (code, ch, w) in warm {
+        let child = m
+            .market_data_channel_warm
+            .with_label_values(&[&**code, &ch.to_string()]);
+        // A channel in two rows of one code is warm if either is, as a lookup counts it.
+        child.set(child.get().max(i64::from(*w)));
+    }
+    m.market_data_ambiguous_symbols.reset();
+    for venue in snapshot.venues() {
+        let mut ambiguous: Vec<&str> = snapshot
+            .symbols(venue)
+            .iter()
+            .map(|&id| snapshot.entry(id))
+            .filter(|e| e.ambiguous)
+            .map(|e| &*e.symbol)
+            .collect();
+        ambiguous.dedup();
+        m.market_data_ambiguous_symbols
+            .with_label_values(&[venue])
+            .set(ambiguous.len() as i64);
     }
 }
 

@@ -18,7 +18,8 @@
 use std::sync::OnceLock;
 
 use prometheus::{
-    HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
+    Gauge, GaugeVec, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
+    Opts, Registry,
 };
 
 /// Buckets (nanoseconds) for the de-dup *lead-time* histograms: how far ahead the winning publisher
@@ -513,6 +514,36 @@ pub struct Metrics {
     pub symbols_unservable: IntCounterVec,
     /// Always `1`, labelled with the deployment profile this process runs (`--profile`).
     pub profile_info: IntGaugeVec,
+
+    // --- The market-data server (`--market-data-bind`). Nothing records these while it is off. ---
+    /// `1` while the market-data host is ready to serve, read from the latest snapshot at the time
+    /// of the update, so a builder that stops turns it to `0`.
+    pub market_data_ready: IntGauge,
+    /// How old the snapshot the server answers from is.
+    pub market_data_snapshot_age_seconds: Gauge,
+    /// How long the last snapshot build took, copies and indexing included.
+    pub market_data_build_seconds: Gauge,
+    /// The longest hold of each ingest store's lock in the last build (`store`: `instruments`,
+    /// `quote_map`, `books`, `depth`, ...).
+    pub market_data_lock_hold_seconds: GaugeVec,
+    /// Instruments in the latest snapshot.
+    pub market_data_entries: IntGauge,
+    /// `1` while an allowlisted channel is warm, per `code` and `channel`.
+    pub market_data_channel_warm: IntGaugeVec,
+    /// Responses by status.
+    pub market_data_requests: IntCounterVec,
+    /// Connections open on the market-data listener.
+    pub market_data_connections: IntGauge,
+    /// Connections over the cap, answered `429` and closed.
+    pub market_data_shed: IntCounter,
+    /// Allowlist reloads refused, the previous allowlist kept.
+    pub market_data_allowlist_reload_errors: IntCounter,
+    /// Symbols more than one served instrument shares, per venue id.
+    pub market_data_ambiguous_symbols: IntGaugeVec,
+    /// `EndOfSession`s seen on an allowlisted channel, per `code` and `channel`. Not a halt.
+    pub market_data_end_of_session: IntCounterVec,
+    /// Request heads refused for their framing, by `reason`.
+    pub market_data_framing_refused: IntCounterVec,
 }
 
 /// Build an [`IntCounterVec`] and register it, panicking on a registration error (a duplicate name
@@ -540,6 +571,19 @@ fn gauge_vec(reg: &Registry, name: &str, help: &str, labels: &[&str]) -> IntGaug
 fn gauge(reg: &Registry, name: &str, help: &str) -> IntGauge {
     let g = IntGauge::with_opts(Opts::new(name, help)).expect("valid gauge");
     reg.register(Box::new(g.clone())).expect("register gauge");
+    g
+}
+
+fn float_gauge(reg: &Registry, name: &str, help: &str) -> Gauge {
+    let g = Gauge::with_opts(Opts::new(name, help)).expect("valid gauge");
+    reg.register(Box::new(g.clone())).expect("register gauge");
+    g
+}
+
+fn float_gauge_vec(reg: &Registry, name: &str, help: &str, labels: &[&str]) -> GaugeVec {
+    let g = GaugeVec::new(Opts::new(name, help), labels).expect("valid gauge vec");
+    reg.register(Box::new(g.clone()))
+        .expect("register gauge vec");
     g
 }
 
@@ -1400,6 +1444,78 @@ impl Metrics {
                 "Always 1, labelled with the deployment profile this process runs",
                 &["profile"],
             ),
+            market_data_ready: gauge(
+                &registry,
+                "dz_market_data_ready",
+                "1 while the market-data host is ready to serve (snapshot current, DoubleZero \
+                 connection up, warm-up done)",
+            ),
+            market_data_snapshot_age_seconds: float_gauge(
+                &registry,
+                "dz_market_data_snapshot_age_seconds",
+                "Age of the snapshot the market-data server answers from",
+            ),
+            market_data_build_seconds: float_gauge(
+                &registry,
+                "dz_market_data_build_seconds",
+                "Duration of the last market-data snapshot build",
+            ),
+            market_data_lock_hold_seconds: float_gauge_vec(
+                &registry,
+                "dz_market_data_lock_hold_seconds",
+                "Longest hold of each ingest store's lock in the last market-data snapshot build",
+                &["store"],
+            ),
+            market_data_entries: gauge(
+                &registry,
+                "dz_market_data_entries",
+                "Instruments in the latest market-data snapshot",
+            ),
+            market_data_channel_warm: gauge_vec(
+                &registry,
+                "dz_market_data_channel_warm",
+                "1 while an allowlisted market-data channel is warm",
+                &["code", "channel"],
+            ),
+            market_data_requests: counter_vec(
+                &registry,
+                "dz_market_data_requests_total",
+                "Market-data server responses by status",
+                &["status"],
+            ),
+            market_data_connections: gauge(
+                &registry,
+                "dz_market_data_connections",
+                "Connections open on the market-data listener",
+            ),
+            market_data_shed: counter(
+                &registry,
+                "dz_market_data_shed_total",
+                "Market-data connections over the cap, answered 429 and closed",
+            ),
+            market_data_allowlist_reload_errors: counter(
+                &registry,
+                "dz_market_data_allowlist_reload_errors_total",
+                "Market-data allowlist reloads refused; the previous allowlist is kept",
+            ),
+            market_data_ambiguous_symbols: gauge_vec(
+                &registry,
+                "dz_market_data_ambiguous_symbols",
+                "Symbols more than one served market-data instrument shares, per venue id",
+                &["venue"],
+            ),
+            market_data_end_of_session: counter_vec(
+                &registry,
+                "dz_market_data_end_of_session_total",
+                "EndOfSession messages seen on an allowlisted market-data channel (not a halt)",
+                &["code", "channel"],
+            ),
+            market_data_framing_refused: counter_vec(
+                &registry,
+                "dz_market_data_framing_refused_total",
+                "Market-data request heads refused for their framing, by reason",
+                &["reason"],
+            ),
             registry,
         }
     }
@@ -1593,6 +1709,22 @@ mod tests {
             .with_label_values(&["Hyperliquid", "empty"])
             .inc();
         m.profile_info.with_label_values(&["standard"]).set(1);
+        m.market_data_lock_hold_seconds
+            .with_label_values(&["books"])
+            .set(0.001);
+        m.market_data_channel_warm
+            .with_label_values(&["edge-hyper-hl-tob", "0"])
+            .set(1);
+        m.market_data_requests.with_label_values(&["200"]).inc();
+        m.market_data_ambiguous_symbols
+            .with_label_values(&["hyperliquid"])
+            .set(0);
+        m.market_data_end_of_session
+            .with_label_values(&["edge-hyper-hl-tob", "0"])
+            .inc();
+        m.market_data_framing_refused
+            .with_label_values(&["bare_lf"])
+            .inc();
 
         let mut buf = Vec::new();
         let encoder = TextEncoder::new();
@@ -1605,6 +1737,19 @@ mod tests {
             "dz_feed_registry_info",
             "dz_symbols_unservable_total",
             "dz_profile_info",
+            "dz_market_data_ready",
+            "dz_market_data_snapshot_age_seconds",
+            "dz_market_data_build_seconds",
+            "dz_market_data_lock_hold_seconds",
+            "dz_market_data_entries",
+            "dz_market_data_channel_warm",
+            "dz_market_data_requests_total",
+            "dz_market_data_connections",
+            "dz_market_data_shed_total",
+            "dz_market_data_allowlist_reload_errors_total",
+            "dz_market_data_ambiguous_symbols",
+            "dz_market_data_end_of_session_total",
+            "dz_market_data_framing_refused_total",
             "dz_datagrams_received_total",
             "dz_emit_total",
             "dz_ws_clients",
