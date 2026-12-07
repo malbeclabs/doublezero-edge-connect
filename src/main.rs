@@ -580,6 +580,14 @@ fn check_market_data_server(args: &Args, active: profile::Profile) -> Result<()>
     if args.market_data_bind.parse::<SocketAddr>().is_err() {
         refused.push("it is not a socket address such as 127.0.0.1:9100");
     }
+    if args.subscription_gating_disable {
+        // Readiness needs a fresh `doublezero status` read, and with gating off there is none, so
+        // the server would answer `503` for the life of the process.
+        refused.push(
+            "it cannot run with --subscription-gating-disable (DZ_SUBSCRIPTION_GATING_DISABLE): \
+             readiness needs the doublezero status reads that flag turns off",
+        );
+    }
     if refused.is_empty() {
         return Ok(());
     }
@@ -588,6 +596,17 @@ fn check_market_data_server(args: &Args, active: profile::Profile) -> Result<()>
         args.market_data_bind,
         refused.join("\n  ")
     )
+}
+
+/// How old the last good `doublezero status` read may be before the market-data server stops
+/// counting the connection as up: three reconciler ticks, plus the longest a tick can be held up by
+/// the latency probe it runs every few minutes. The read is stamped when its tick ends, so a probe
+/// that runs to its deadline pushes the next stamp that much later; without the allowance a refresh
+/// under that deadline reads as a lost connection every time the probe runs.
+fn market_data_link_max_age_ns(refresh_secs: u64) -> u64 {
+    refresh_secs
+        .saturating_mul(3_000_000_000)
+        .saturating_add(ingest::subscriptions::LATENCY_PROBE_TIMEOUT.as_nanos() as u64)
 }
 
 /// Resolve the `--feed` selection to a list of feeds: empty selection means all known feeds.
@@ -1205,8 +1224,7 @@ async fn main() -> Result<()> {
             readiness: market_data::ready::ReadinessConfig {
                 interval_ns: interval.as_nanos() as u64,
                 warm_timeout_ns: args.market_data_warm_timeout.saturating_mul(1_000_000_000),
-                // Three reconciler ticks.
-                link_max_age_ns: args.subscription_refresh_secs.saturating_mul(3_000_000_000),
+                link_max_age_ns: market_data_link_max_age_ns(args.subscription_refresh_secs),
             },
             render_index: market_data::build::no_index,
         };
@@ -1471,6 +1489,41 @@ mod tests {
     fn bind_without_the_market_data_profile_is_refused() {
         let why = server_refusal(&market_data_server(), profile::active());
         assert!(why.contains("--profile market-data"), "{why}");
+    }
+
+    #[test]
+    fn bind_with_subscription_gating_disabled_is_refused() {
+        let args = Args::parse_from([
+            "x",
+            "--market-data-bind",
+            "127.0.0.1:9100",
+            "--quote-map",
+            "--market-data-allowlist",
+            "/a.json",
+            "--subscription-gating-disable",
+        ]);
+        let why = server_refusal(&args, profile::Profile::MarketData);
+        assert!(why.contains("--subscription-gating-disable"), "{why}");
+    }
+
+    /// A tick that runs the latency probe to its deadline must not age the status read past the
+    /// limit, whatever the refresh interval.
+    #[test]
+    fn the_link_age_limit_covers_a_tick_held_up_by_the_latency_probe() {
+        let probe = ingest::subscriptions::LATENCY_PROBE_TIMEOUT.as_nanos() as u64;
+        for refresh in [1, 5, 9, 10, 30, 60] {
+            let s = refresh * 1_000_000_000;
+            // Worst gap between two stamps: a tick's sleep plus a probe that hits its deadline.
+            assert!(
+                s + probe <= market_data_link_max_age_ns(refresh),
+                "refresh {refresh}s"
+            );
+            // Still three missed ticks of tolerance, as before.
+            assert!(
+                3 * s <= market_data_link_max_age_ns(refresh),
+                "refresh {refresh}s"
+            );
+        }
     }
 
     #[test]

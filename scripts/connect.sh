@@ -563,6 +563,23 @@ if [ -n "${DZ_FEED_REGISTRY:-}" ]; then
   info "Bind-mounting feed registry: $DZ_FEED_REGISTRY (read-only)"
 fi
 
+# DZ_MARKET_DATA_ALLOWLIST is read inside the container too, and a missing allowlist stops the bridge
+# at start, so the same restart loop applies. Mount the file's *directory*, not the file: the bridge
+# re-reads the allowlist when it changes, and a single-file bind mount keeps showing the old file
+# once an editor or deploy replaces it by renaming a new one over it. The directory must be at least
+# two levels deep, so the mount (and, under SELinux, its relabel) never covers /etc or /home whole.
+ALLOWLIST_MOUNT=()
+if [ -n "${DZ_MARKET_DATA_ALLOWLIST:-}" ]; then
+  case "$DZ_MARKET_DATA_ALLOWLIST" in
+    /*/*/*) : ;;
+    *) die "DZ_MARKET_DATA_ALLOWLIST must be an absolute path in a directory of its own, e.g. /etc/doublezero-edge/allowlist.json: that directory is bind-mounted read-only at the same path in the container. Got: $DZ_MARKET_DATA_ALLOWLIST" ;;
+  esac
+  [ -f "$DZ_MARKET_DATA_ALLOWLIST" ] || die "DZ_MARKET_DATA_ALLOWLIST=$DZ_MARKET_DATA_ALLOWLIST does not exist on this host. The bridge reads it inside the container and refuses to start without it. Fix the path, or unset DZ_MARKET_DATA_ALLOWLIST and DZ_MARKET_DATA_BIND."
+  ALLOWLIST_DIR="$(dirname "$DZ_MARKET_DATA_ALLOWLIST")"
+  ALLOWLIST_MOUNT=(-v "$ALLOWLIST_DIR":"$ALLOWLIST_DIR":"$MNT_OPT")
+  info "Bind-mounting the market-data allowlist's directory: $ALLOWLIST_DIR (read-only)"
+fi
+
 # The image bakes in a default DZ_FEED_REGISTRY_URL (the hosted document — see the Dockerfile),
 # and the bridge tries that URL before ever looking at DZ_FEED_REGISTRY (ingest/registry.rs:
 # Origin::from_flags takes the URL whenever it is non-empty). An operator who set DZ_FEED_REGISTRY
@@ -711,6 +728,8 @@ mount_args=()
 # Feed registry, if DZ_FEED_REGISTRY was set (see 4c above): bind-mounted read-only at the
 # identical container-side path the bridge was told to read.
 mount_args+=("${REGISTRY_MOUNT[@]}")
+# The market-data allowlist's directory, if DZ_MARKET_DATA_ALLOWLIST was set (see 4c above).
+mount_args+=("${ALLOWLIST_MOUNT[@]}")
 # Relay bridge env vars to the container. The bridge reads every flag from an env var, so this is
 # the only wiring needed to tune the WS sink, narrow feeds, or raise log level — no per-feature
 # logic here. Only non-empty values are forwarded, except the sink binds below.
