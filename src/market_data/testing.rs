@@ -1,10 +1,11 @@
-//! Test support for the market-data routes: a server over a fixed snapshot, and a snapshot holding
-//! one instrument in each state a route has to answer for.
+//! Test support for the market-data routes: a server over a fixed snapshot, a snapshot holding
+//! one instrument in each state a route has to answer for, and a way to mark the host connected.
 
 use std::{net::SocketAddr, sync::Arc};
 
 use crate::{
     ingest::{
+        channel_state::{HostLink, LinkView},
         feeds::FeedKind,
         quote_map::{Bbo, QuoteSource},
     },
@@ -26,6 +27,19 @@ pub fn spawn(snapshot: MarketDataSnapshot) -> SocketAddr {
     spawn_server(cfg, SnapshotReader::fixed(snapshot))
         .expect("start the market-data test server")
         .0
+}
+
+/// Record a `doublezero status` read just now that shows the session up and `codes` subscribed, as
+/// the reconciler does on each tick. For tests that run ingest and the builder in-process, where
+/// there is no CLI to read and nothing else writes the link. Its age still counts against
+/// `ReadinessConfig::link_max_age_ns`.
+pub fn connect(link: &HostLink, codes: &[&str]) {
+    link.store(LinkView {
+        detected_at_ns: now_ns(),
+        session_up: Some(true),
+        subscribed_codes: codes.iter().map(|c| c.to_string()).collect(),
+        detail: None,
+    });
 }
 
 /// The served venue whose lists are complete, holding every instrument below.

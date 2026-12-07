@@ -68,6 +68,11 @@ windows-sys = { version = "0.61", features = ["Win32_System_Performance"] }
 # this crate's own.
 testing = []
 
+# Run by hand: `cargo test --release --features testing --test market_data_load -- --ignored`.
+[[test]]
+name = "market_data_load"
+required-features = ["testing"]
+
 [dev-dependencies]
 serial_test = "4"
 # Used only by examples/pcap2datagrams.rs (dev tooling) — not compiled into the release binary.
