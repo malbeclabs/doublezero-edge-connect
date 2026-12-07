@@ -2,8 +2,9 @@
 //! clients flood the market-data server?
 //!
 //! Runs the receivers, the arbiter, the builder and the server in this process against a synthetic
-//! publisher on loopback multicast: 10,000 instruments, each carried by a top-of-book row and a
-//! market-by-price row of one venue, with one quote or one level update per market-data datagram.
+//! publisher on loopback multicast: 10,000 instruments over four channels, each carried by a
+//! top-of-book row and a market-by-price row of one venue, with one quote or one level update per
+//! market-data datagram.
 //! At each rate (5,000, then 20,000 datagrams/s) three phases run:
 //!
 //! - **A0**: ingest alone.
@@ -17,9 +18,10 @@
 //! Each phase records datagrams sent and received, the kernel's receive drops on our sockets
 //! (`/proc/net/udp`; not read elsewhere), the arbiter's send delay (a broadcast message's arrival
 //! at a subscriber minus its `recv_ts_ns`, stamped by the receiver), the builder's longest lock
-//! hold per build, and the server's request rate. It passes when every phase receives every
-//! datagram sent with no kernel drops, A's delay p99 is within 10% of A0's, and B's within 10% of
-//! A's.
+//! hold per build, and the server's request rate. It passes when every phase sustains its rate,
+//! receives every datagram sent with no kernel drops, broadcasts every quote and book update with
+//! no delay sample lost, B's requests are answered `200`, A's delay p99 is within 10% of A0's, and
+//! B's within 10% of A's.
 //!
 //! ```text
 //! cargo test --release --features testing --test market_data_load -- --ignored --nocapture
@@ -73,18 +75,26 @@ const TOB_CODE: &str = "load-tob";
 const MBP_CODE: &str = "load-mbp";
 const TOB_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 1);
 const MBP_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 2);
-const TOB_MKTDATA: u16 = 47101;
-const TOB_REFDATA: u16 = 47102;
-const MBP_MKTDATA: u16 = 47201;
-const MBP_REFDATA: u16 = 47202;
-const MBP_SNAPSHOT: u16 = 47203;
-const PORTS: [u16; 5] = [
+/// Both rows derive a port per channel, `base + channel`, as the sharded production rows do. The
+/// instruments are split across them because one market-by-price receiver keeps at most 4,096
+/// books: on one channel, 10,000 instruments would evict most books before their first update.
+const CHANNELS: [u8; 4] = [1, 2, 3, 4];
+const PER_CHANNEL: u32 = INSTRUMENTS / CHANNELS.len() as u32;
+const TOB_MKTDATA: u16 = 47100;
+const TOB_REFDATA: u16 = 47110;
+const MBP_MKTDATA: u16 = 47200;
+const MBP_REFDATA: u16 = 47210;
+const MBP_SNAPSHOT: u16 = 47220;
+const BASES: [u16; 5] = [
     TOB_MKTDATA,
     TOB_REFDATA,
     MBP_MKTDATA,
     MBP_REFDATA,
     MBP_SNAPSHOT,
 ];
+/// The least share of the target rate a phase must sustain, and of its B phase's answers that
+/// must be `200`.
+const MIN_SHARE: f64 = 0.99;
 /// The builder's interval, as `--market-data-snapshot-ms` defaults it.
 const INTERVAL: Duration = Duration::from_millis(250);
 /// How long after the sender stops a phase waits for the last datagrams to be processed.
@@ -102,6 +112,19 @@ fn env_or(name: &str, default: u64) -> u64 {
 
 fn symbol(id: u32) -> String {
     format!("S{id:05}")
+}
+
+/// The channel carrying instrument `id` (ids run from 1).
+fn channel_of(id: u32) -> u8 {
+    CHANNELS[((id - 1) / PER_CHANNEL) as usize]
+}
+
+/// Every port a receiver binds.
+fn ports() -> Vec<u16> {
+    BASES
+        .iter()
+        .flat_map(|b| CHANNELS.iter().map(move |c| b + u16::from(*c)))
+        .collect()
 }
 
 // ---- The wire: schema version 3 throughout. ----
@@ -123,12 +146,12 @@ fn msg(ty: u8, body: &[u8]) -> Vec<u8> {
     m
 }
 
-fn datagram(magic: u16, sequence: u64, messages: &[Vec<u8>]) -> Vec<u8> {
+fn datagram(magic: u16, channel: u8, sequence: u64, messages: &[Vec<u8>]) -> Vec<u8> {
     let body: Vec<u8> = messages.concat();
     let mut d = vec![0u8; 24];
     d[0..2].copy_from_slice(&magic.to_le_bytes());
     d[2] = 3; // schema version
-    d[3] = 0; // channel
+    d[3] = channel;
     d[4..12].copy_from_slice(&sequence.to_le_bytes());
     d[12..20].copy_from_slice(&now_ns().to_le_bytes());
     d[20] = messages.len() as u8;
@@ -138,8 +161,8 @@ fn datagram(magic: u16, sequence: u64, messages: &[Vec<u8>]) -> Vec<u8> {
     d
 }
 
-fn manifest(count: u32) -> Vec<u8> {
-    let mut b = vec![0u8, 1, 0, 0]; // channel, valid, pad
+fn manifest(channel: u8, count: u32) -> Vec<u8> {
+    let mut b = vec![channel, 1, 0, 0]; // channel, valid, pad
     b.extend_from_slice(&1u16.to_le_bytes()); // manifest seq
     b.extend_from_slice(&[0, 0]);
     b.extend_from_slice(&count.to_le_bytes());
@@ -262,10 +285,12 @@ impl Publisher {
         }
     }
 
-    fn send(&mut self, group: Ipv4Addr, port: u16, magic: u16, messages: &[Vec<u8>]) {
+    /// Send `messages` on `channel`'s port of the block starting at `base`.
+    fn send(&mut self, group: Ipv4Addr, base: u16, channel: u8, magic: u16, messages: &[Vec<u8>]) {
+        let port = base + u16::from(channel);
         let seq = self.seqs.entry(port).or_insert(0);
         *seq += 1;
-        let d = datagram(magic, *seq, messages);
+        let d = datagram(magic, channel, *seq, messages);
         let dst: socket2::SockAddr = SocketAddrV4::new(group, port).into();
         // A full send buffer is the sender's problem, not the receiver's: retry until it fits.
         while let Err(e) = self.sock.send_to(&d, &dst) {
@@ -276,24 +301,33 @@ impl Publisher {
 
     /// Reference data for both rows, then a snapshot of every book.
     fn prime(&mut self) {
-        self.send(MBP_GROUP, MBP_MKTDATA, MBP_MAGIC, &[heartbeat()]);
-        let ids: Vec<u32> = (1..=INSTRUMENTS).collect();
-        for (group, port, magic) in [
-            (TOB_GROUP, TOB_REFDATA, TOB_MAGIC),
-            (MBP_GROUP, MBP_REFDATA, MBP_MAGIC),
-        ] {
-            self.send(group, port, magic, &[manifest(INSTRUMENTS)]);
-            for chunk in ids.chunks(8) {
-                let defs: Vec<Vec<u8>> = chunk.iter().map(|&id| definition(id)).collect();
-                self.send(group, port, magic, &defs);
-                thread::sleep(Duration::from_micros(50));
+        for ch in CHANNELS {
+            let ids: Vec<u32> = (1..=INSTRUMENTS)
+                .filter(|&id| channel_of(id) == ch)
+                .collect();
+            self.send(MBP_GROUP, MBP_MKTDATA, ch, MBP_MAGIC, &[heartbeat()]);
+            for (group, base, magic) in [
+                (TOB_GROUP, TOB_REFDATA, TOB_MAGIC),
+                (MBP_GROUP, MBP_REFDATA, MBP_MAGIC),
+            ] {
+                self.send(group, base, ch, magic, &[manifest(ch, ids.len() as u32)]);
+                for chunk in ids.chunks(8) {
+                    let defs: Vec<Vec<u8>> = chunk.iter().map(|&id| definition(id)).collect();
+                    self.send(group, base, ch, magic, &defs);
+                    thread::sleep(Duration::from_micros(50));
+                }
             }
         }
         thread::sleep(Duration::from_millis(500));
-        for chunk in ids.chunks(8) {
-            let msgs: Vec<Vec<u8>> = chunk.iter().flat_map(|&id| snapshot(id)).collect();
-            self.send(MBP_GROUP, MBP_SNAPSHOT, MBP_MAGIC, &msgs);
-            thread::sleep(Duration::from_micros(50));
+        for ch in CHANNELS {
+            let ids: Vec<u32> = (1..=INSTRUMENTS)
+                .filter(|&id| channel_of(id) == ch)
+                .collect();
+            for chunk in ids.chunks(8) {
+                let msgs: Vec<Vec<u8>> = chunk.iter().flat_map(|&id| snapshot(id)).collect();
+                self.send(MBP_GROUP, MBP_SNAPSHOT, ch, MBP_MAGIC, &msgs);
+                thread::sleep(Duration::from_micros(50));
+            }
         }
     }
 
@@ -312,8 +346,9 @@ impl Publisher {
             while sent < due {
                 let n = self.sent;
                 let id = 1 + ((n / 2) % INSTRUMENTS as u64) as u32;
+                let ch = channel_of(id);
                 if n.is_multiple_of(2) {
-                    self.send(TOB_GROUP, TOB_MKTDATA, TOB_MAGIC, &[quote(id, n)]);
+                    self.send(TOB_GROUP, TOB_MKTDATA, ch, TOB_MAGIC, &[quote(id, n)]);
                 } else {
                     let s = &mut self.level_seqs[id as usize];
                     *s += 1;
@@ -321,6 +356,7 @@ impl Publisher {
                     self.send(
                         MBP_GROUP,
                         MBP_MKTDATA,
+                        ch,
                         MBP_MAGIC,
                         &[level_update(id, seq, n)],
                     );
@@ -354,7 +390,7 @@ fn kernel_drops() -> Option<u64> {
         else {
             continue;
         };
-        if PORTS.contains(&port) {
+        if ports().contains(&port) {
             drops += fields
                 .last()
                 .and_then(|d| d.parse::<u64>().ok())
@@ -369,7 +405,9 @@ fn ports_bound() -> bool {
     let Ok(table) = std::fs::read_to_string("/proc/net/udp") else {
         return true;
     };
-    PORTS.iter().all(|p| table.contains(&format!(":{p:04X} ")))
+    ports()
+        .iter()
+        .all(|p| table.contains(&format!(":{p:04X} ")))
 }
 
 /// Market-data datagrams received across our receivers, from `dz_datagrams_received_total`.
@@ -504,9 +542,13 @@ struct Phase {
     name: &'static str,
     rate: u64,
     sent: u64,
+    /// Datagrams/s the publisher actually sustained.
+    achieved: f64,
     received: u64,
     drops: Option<u64>,
     delays: usize,
+    quotes: u64,
+    books: u64,
     lagged: u64,
     p50_us: f64,
     p99_us: f64,
@@ -523,6 +565,8 @@ struct Phase {
 #[derive(Default)]
 struct Collected {
     delays: Mutex<Vec<u64>>,
+    quotes: AtomicU64,
+    books: AtomicU64,
     lagged: AtomicU64,
     builds: Mutex<Vec<(f64, f64)>>,
 }
@@ -579,8 +623,14 @@ fn ingest_keeps_up_under_an_http_flood() {
                 Ok(m) => {
                     let at = now_ns();
                     let recv = match m.as_ref() {
-                        FeedMessage::Quote(q) => q.recv_ts_ns,
-                        FeedMessage::Book(b) => b.recv_ts_ns,
+                        FeedMessage::Quote(q) => {
+                            collected.quotes.fetch_add(1, Ordering::Relaxed);
+                            q.recv_ts_ns
+                        }
+                        FeedMessage::Book(b) => {
+                            collected.books.fetch_add(1, Ordering::Relaxed);
+                            b.recv_ts_ns
+                        }
                         _ => continue,
                     };
                     if recv != 0 {
@@ -664,6 +714,8 @@ fn ingest_keeps_up_under_an_http_flood() {
         collected.delays.lock().unwrap().clear();
         collected.builds.lock().unwrap().clear();
         collected.lagged.store(0, Ordering::Relaxed);
+        collected.quotes.store(0, Ordering::Relaxed);
+        collected.books.store(0, Ordering::Relaxed);
         let drops_before = kernel_drops();
         let received_before = received_mktdata();
         let started = Instant::now();
@@ -695,9 +747,12 @@ fn ingest_keeps_up_under_an_http_flood() {
             name,
             rate,
             sent,
+            achieved: sent as f64 / took.as_secs_f64(),
             received,
             drops,
             delays: delays.len(),
+            quotes: collected.quotes.load(Ordering::Relaxed),
+            books: collected.books.load(Ordering::Relaxed),
             lagged: collected.lagged.load(Ordering::Relaxed),
             p50_us: percentile(&delays, 0.50) as f64 / 1e3,
             p99_us: percentile(&delays, 0.99) as f64 / 1e3,
@@ -710,12 +765,15 @@ fn ingest_keeps_up_under_an_http_flood() {
             statuses,
         };
         println!(
-            "{} @ {}/s: sent {} received {} drops {:?} delay p50 {:.1} us p99 {:.1} us, {} builds, {:.0} req/s {:?}",
+            "{} @ {}/s: sent {} ({:.0}/s) received {} drops {:?}, {} quotes {} books, delay p50 {:.1} us p99 {:.1} us, {} builds, {:.0} req/s {:?}",
             phase.name,
             phase.rate,
             phase.sent,
+            phase.achieved,
             phase.received,
             phase.drops,
+            phase.quotes,
+            phase.books,
             phase.p50_us,
             phase.p99_us,
             phase.builds,
@@ -782,20 +840,22 @@ fn ingest_keeps_up_under_an_http_flood() {
     }
 
     println!();
-    println!("| Phase | Rate (dgram/s) | Sent | Received | Kernel drops | Arbiter delay p50 / p99 (µs) | Delay samples (lagged) | Builds | Longest lock hold p50 / max (ms) | Build max (ms) | Requests/s | Statuses |");
-    println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
+    println!("| Phase | Rate (dgram/s) | Achieved (dgram/s) | Sent | Received | Kernel drops | Quotes / books broadcast (lagged) | Arbiter delay p50 / p99 (µs) | Builds | Longest lock hold p50 / max (ms) | Build max (ms) | Requests/s | Statuses |");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
     for p in &phases {
         println!(
-            "| {} | {} | {} | {} | {} | {:.1} / {:.1} | {} ({}) | {} | {} | {} | {} | {} |",
+            "| {} | {} | {:.0} | {} | {} | {} | {} / {} ({}) | {:.1} / {:.1} | {} | {} | {} | {} | {} |",
             p.name,
             p.rate,
+            p.achieved,
             p.sent,
             p.received,
             p.drops.map_or("n/a".into(), |d| d.to_string()),
+            p.quotes,
+            p.books,
+            p.lagged,
             p.p50_us,
             p.p99_us,
-            p.delays,
-            p.lagged,
             p.builds,
             if p.builds == 0 {
                 "—".into()
@@ -841,6 +901,43 @@ fn ingest_keeps_up_under_an_http_flood() {
                 p.drops.unwrap()
             ));
         }
+        // A slow sender would lower the load while every datagram still arrived.
+        if p.achieved < p.rate as f64 * MIN_SHARE {
+            failures.push(format!(
+                "{} @ {}: the publisher sustained only {:.0} datagrams/s",
+                p.name, p.rate, p.achieved
+            ));
+        }
+        // Every quote and level update must reach the broadcast, or the delays describe a
+        // workload that skipped the arbiter (a book never synced, a quote gated out). Half the
+        // datagrams are each.
+        let half = p.sent / 2;
+        for (what, n) in [("quotes", p.quotes), ("book batches", p.books)] {
+            if (n as f64) < half as f64 * MIN_SHARE {
+                failures.push(format!(
+                    "{} @ {}: {n} {what} broadcast for {half} sent",
+                    p.name, p.rate
+                ));
+            }
+        }
+        // A subscriber that fell behind measured a partial sample.
+        if p.lagged > 0 || p.delays == 0 {
+            failures.push(format!(
+                "{} @ {}: {} delay samples, {} lost to lag",
+                p.name, p.rate, p.delays, p.lagged
+            ));
+        }
+        // B measures a flood of successful lookups, not of errors or of nothing.
+        if p.name == "B" {
+            let ok = p.statuses.get(&200).copied().unwrap_or(0);
+            let all: u64 = p.statuses.values().sum();
+            if ok == 0 || (ok as f64) < all as f64 * MIN_SHARE {
+                failures.push(format!(
+                    "B @ {}: {ok} of {all} requests answered 200 ({:?})",
+                    p.rate, p.statuses
+                ));
+            }
+        }
     }
     let p99 = |name: &str, rate: u64| {
         phases
@@ -880,6 +977,7 @@ fn watch_builds(reader: SnapshotReader, collected: Arc<Collected>) {
 }
 
 fn registry_document() -> String {
+    let (first, last) = (CHANNELS[0], CHANNELS[CHANNELS.len() - 1]);
     format!(
         r#"{{
   "version": 1,
@@ -888,14 +986,18 @@ fn registry_document() -> String {
     {{
       "venue": "{VENUE}", "category": "perps", "code": "{TOB_CODE}", "kind": "TopOfBook",
       "group": "{TOB_GROUP}", "emit_trades": true, "arbitration": "Sticky",
-      "publishers": {{ "explicit": [{{ "mktdata": {TOB_MKTDATA}, "refdata": {TOB_REFDATA} }}] }}
+      "publishers": {{ "derived": {{
+        "channels": [{{ "range": [{first}, {last}] }}],
+        "ports": {{ "mktdata": {TOB_MKTDATA}, "refdata": {TOB_REFDATA} }}
+      }} }}
     }},
     {{
       "venue": "{VENUE}", "category": "perps", "code": "{MBP_CODE}", "kind": "MarketByPrice",
       "group": "{MBP_GROUP}", "emit_trades": true, "arbitration": "Sticky",
-      "publishers": {{ "explicit": [{{
-        "mktdata": {MBP_MKTDATA}, "refdata": {MBP_REFDATA}, "snapshot": {MBP_SNAPSHOT}
-      }}] }}
+      "publishers": {{ "derived": {{
+        "channels": [{{ "range": [{first}, {last}] }}],
+        "ports": {{ "mktdata": {MBP_MKTDATA}, "refdata": {MBP_REFDATA}, "snapshot": {MBP_SNAPSHOT} }}
+      }} }}
     }}
   ]
 }}"#
