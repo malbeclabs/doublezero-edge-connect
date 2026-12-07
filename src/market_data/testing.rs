@@ -113,6 +113,7 @@ fn quote(as_of_ns: u64) -> Option<Bbo> {
         ask: Some((100.5, 2.0)),
         source: QuoteSource::Tob,
         as_of_ns,
+        wire: None,
     })
 }
 
