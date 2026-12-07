@@ -304,10 +304,8 @@ pub fn quote_body(
     freshness: &FreshnessReport,
     links: &Links,
 ) -> Value {
-    // `(price, qty)` is one side's wire integers. A side with size carries a non-zero wire size
-    // from every input that has the integers, so a zero one means the input had none and the
-    // scaled values are all there is. Not `== QuoteWire::default()`: the public inputs set
-    // `channel`.
+    // A side with size has a non-zero wire size from every input that carries the integers, so a
+    // zero one means there are none. Not `== QuoteWire::default()`: the public inputs set `channel`.
     let level =
         |side: Option<(f64, f64)>, wire: Option<&QuoteWire>, raw: fn(&QuoteWire) -> (i64, u64)| {
             side.map(|(price, size)| {

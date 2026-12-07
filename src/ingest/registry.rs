@@ -1151,9 +1151,7 @@ fn feed_from(
             });
         }
     }
-    // The category is a part of the market-data instrument id, whose parser refuses any other
-    // spelling, so a row the id cannot carry would publish links that do not resolve; a `:` would
-    // also make the id ambiguous.
+    // Otherwise the row would publish instrument ids that `NativeId::parse` refuses.
     if !crate::market_data::native::is_category(&row.category) {
         return Err(RegistryError::BadCategory {
             venue: row.venue.clone(),
