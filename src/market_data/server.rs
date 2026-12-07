@@ -15,7 +15,10 @@
 //!
 //! **Bounds.** At most `max_conns` connections are served. One over that has its head read, gets
 //! [`routes::shed_response`] with `Connection: close` and is closed; one over twice that is closed
-//! without reading, to bound file descriptors. A connection waits at most `idle_timeout` for a
+//! without reading, to bound file descriptors. A connection over the cap also closes every
+//! connection waiting idle for its next request, so idle keep-alive sockets (a client's pool, a
+//! CDN's) cannot hold the server full; the new connection is served if that made room by the time
+//! its head is read. A connection waits at most `idle_timeout` for a
 //! request to start, `head_timeout` for it to finish (`408`), and closes after `max_requests`.
 //!
 //! **No ingest lock.** A request reads only the [`SnapshotReader`]: one `Arc` clone under the
@@ -36,7 +39,8 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    time::{timeout, timeout_at, Instant},
+    sync::Notify,
+    time::{sleep_until, timeout, timeout_at, Instant},
 };
 use tracing::{debug, warn};
 
@@ -365,7 +369,11 @@ fn encode(resp: &FtResponse, head_only: bool, keep: bool) -> Vec<u8> {
         resp.content_type
     );
     for (name, value) in &resp.headers {
-        debug_assert!(!value.contains(['\r', '\n']), "{name}: a line break");
+        // `headers_ok` has replaced any response with such a value; this keeps a mistake there
+        // from splitting the response.
+        if !header_value_ok(value) {
+            continue;
+        }
         let _ = write!(head, "{name}: {value}\r\n");
     }
     let _ = write!(
@@ -386,6 +394,8 @@ struct Shared {
     reader: SnapshotReader,
     cfg: ServerConfig,
     active: AtomicUsize,
+    /// Woken when a connection arrives over the cap: idle connections close to make room.
+    reclaim: Notify,
 }
 
 /// One accepted connection's place in the count, released when its task ends.
@@ -414,6 +424,9 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         if n > cap.saturating_mul(2) {
             continue; // dropped unread
         }
+        if n > cap {
+            shared.reclaim.notify_waiters();
+        }
         tokio::spawn(async move {
             serve(stream, &slot.0, n > cap).await;
             drop(slot);
@@ -422,7 +435,7 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
 }
 
 /// Serve one connection until it closes. A shed connection gets the shed answer to its first head.
-async fn serve(mut stream: TcpStream, sh: &Shared, shed: bool) {
+async fn serve(mut stream: TcpStream, sh: &Shared, mut shed: bool) {
     let _ = stream.set_nodelay(true);
     let cfg = &sh.cfg;
     let mut buf = Vec::with_capacity(1024);
@@ -432,9 +445,16 @@ async fn serve(mut stream: TcpStream, sh: &Shared, shed: bool) {
         let first_wait = if shed {
             cfg.head_timeout
         } else {
-            cfg.idle_timeout
+            match idle(&stream, &sh.reclaim, cfg.idle_timeout).await {
+                Some(left) => left,
+                None => return,
+            }
         };
         let outcome = read_head(&mut stream, &mut buf, first_wait, cfg.head_timeout).await;
+        // Idle connections closed when this one arrived: if that made room, serve it.
+        if shed && sh.active.load(Ordering::Relaxed) <= cfg.max_conns {
+            shed = false;
+        }
         // Read off the bytes rather than the parsed request, so a refused or timed-out `HEAD`
         // still gets no body.
         let bodyless = buf.starts_with(b"HEAD ");
@@ -449,7 +469,7 @@ async fn serve(mut stream: TcpStream, sh: &Shared, shed: bool) {
                     .map_err(|why| (400, why))
             }
         };
-        let (req, mut resp, keep) = match parsed {
+        let (req, mut resp, mut keep) = match parsed {
             _ if shed => {
                 let req = parsed.map(|(r, _)| r).unwrap_or_default();
                 let mut resp = routes::shed_response();
@@ -479,6 +499,9 @@ async fn serve(mut stream: TcpStream, sh: &Shared, shed: bool) {
             }
         };
         routes::finish(&mut resp, &req, &cfg.routes);
+        if !headers_ok(&mut resp, &req, &cfg.routes) {
+            keep = false;
+        }
         let bytes = encode(&resp, bodyless, keep);
         match timeout(IO_TIMEOUT, stream.write_all(&bytes)).await {
             Ok(Ok(())) => {}
@@ -489,6 +512,42 @@ async fn serve(mut stream: TcpStream, sh: &Shared, shed: bool) {
             return;
         }
     }
+}
+
+/// Wait for the next request to start. `None` when `wait` runs out, or when a connection over the
+/// cap wants this one's slot; otherwise what is left of `wait`.
+async fn idle(stream: &TcpStream, reclaim: &Notify, wait: Duration) -> Option<Duration> {
+    let deadline = Instant::now() + wait;
+    tokio::select! {
+        ready = stream.readable() => {
+            ready.ok().map(|()| deadline.saturating_duration_since(Instant::now()))
+        }
+        () = reclaim.notified() => None,
+        () = sleep_until(deadline) => None,
+    }
+}
+
+/// Whether a header value can go on the wire: no CR, LF or NUL, which would end the line or the
+/// head early and let the value write headers or a response of its own.
+fn header_value_ok(value: &str) -> bool {
+    !value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+}
+
+/// Check a finished response's header values. One that cannot go on the wire replaces the whole
+/// response with a `500` (passed through [`routes::finish`] in turn): dropping only that header
+/// could drop one such as `Cache-Control`. Returns `false` when it replaced the response.
+fn headers_ok(resp: &mut FtResponse, req: &Request, cfg: &RouteConfig) -> bool {
+    let Some((name, _)) = resp.headers.iter().find(|(_, v)| !header_value_ok(v)) else {
+        return true;
+    };
+    warn!(
+        header = name,
+        status = resp.status,
+        "market data: a header value holds a line break; answering 500"
+    );
+    *resp = own_error(500);
+    routes::finish(resp, req, cfg);
+    false
 }
 
 /// Whether more bytes are already waiting behind the head just read. Polls once and never waits.
@@ -542,6 +601,7 @@ pub fn spawn_server(
         reader,
         cfg,
         active: AtomicUsize::new(0),
+        reclaim: Notify::new(),
     });
     let handle = std::thread::Builder::new()
         .name("market-data-server".into())
@@ -639,6 +699,12 @@ mod tests {
         }
         fn send(&mut self, bytes: &[u8]) {
             self.0.get_mut().write_all(bytes).unwrap();
+        }
+        /// Start a head and leave it unfinished, so the server is mid-read and the connection
+        /// is not idle; waits for the server to have read it.
+        fn busy(&mut self, partial: &[u8]) {
+            self.send(partial);
+            std::thread::sleep(Duration::from_millis(100));
         }
         fn get(&mut self, path: &str) -> Resp {
             self.send(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes());
@@ -753,6 +819,52 @@ mod tests {
                 String::from_utf8_lossy(head)
             );
         }
+    }
+
+    #[test]
+    fn a_header_value_with_a_line_break_becomes_a_500() {
+        let cfg = RouteConfig::default();
+        for bad in ["a\r\nSet-Cookie: x", "a\nb", "a\rb", "a\0b"] {
+            let mut resp = routes::server_problem(404);
+            resp.headers
+                .push(("Cache-Control", "max-age=1".to_string()));
+            resp.headers.push(("X-Bad", bad.to_string()));
+            assert!(!headers_ok(&mut resp, &Request::default(), &cfg), "{bad:?}");
+            assert_eq!(resp.status, 500);
+            assert_eq!(resp.body, routes::server_problem(500).body);
+            assert_eq!(
+                resp.headers.iter().filter(|(n, _)| *n == "X-Bad").count(),
+                0
+            );
+            let cc: Vec<_> = resp
+                .headers
+                .iter()
+                .filter(|(n, _)| *n == "Cache-Control")
+                .collect();
+            assert_eq!(cc, [&("Cache-Control", "no-store".to_string())]);
+            assert_eq!(
+                resp.headers
+                    .iter()
+                    .filter(|(n, _)| *n == "X-Test-Finished")
+                    .count(),
+                1
+            );
+        }
+        let mut ok = routes::server_problem(404);
+        ok.headers.push(("X-Fine", "a, b\tc".to_string()));
+        assert!(headers_ok(&mut ok, &Request::default(), &cfg));
+        assert_eq!(ok.status, 404);
+    }
+
+    #[test]
+    fn encode_never_writes_a_line_break_from_a_header_value() {
+        let mut resp = routes::server_problem(404);
+        resp.headers
+            .push(("X-Bad", "a\r\nSet-Cookie: x".to_string()));
+        let bytes = encode(&resp, false, true);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("Set-Cookie"), "{text}");
+        assert!(!text.contains("X-Bad"), "{text}");
     }
 
     #[test]
@@ -953,7 +1065,7 @@ mod tests {
             ..ServerConfig::new("127.0.0.1:0".parse().unwrap())
         });
         let mut held = Client::new(addr);
-        assert_eq!(held.get("/").status, 404);
+        held.busy(b"GET / HT");
         let mut over = Client::new(addr);
         over.send(b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n");
         bodyless(&mut over, 429);
@@ -1012,6 +1124,7 @@ mod tests {
         });
         let mut held = Client::new(addr);
         assert_eq!(held.get("/").status, 404);
+        held.busy(b"GET / HT");
 
         let mut over = Client::new(addr);
         let r = over.get("/");
@@ -1023,7 +1136,28 @@ mod tests {
         over.assert_closed();
 
         // The held connection is still served.
+        held.send(b"TP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(held.read(false).status, 404);
+    }
+
+    #[test]
+    fn an_idle_connection_is_closed_for_one_over_the_cap() {
+        let addr = spawn_with(ServerConfig {
+            max_conns: 1,
+            ..ServerConfig::new("127.0.0.1:0".parse().unwrap())
+        });
+        let mut held = Client::new(addr);
         assert_eq!(held.get("/").status, 404);
+        let t = std::time::Instant::now();
+        let mut over = Client::new(addr);
+        held.assert_closed();
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        // The idle one made room, so the new one is served and kept alive.
+        for _ in 0..2 {
+            let r = over.get("/");
+            assert_eq!(r.status, 404);
+            assert!(!r.closes());
+        }
     }
 
     #[test]
@@ -1033,7 +1167,7 @@ mod tests {
             ..ServerConfig::new("127.0.0.1:0".parse().unwrap())
         });
         let mut held = Client::new(addr);
-        assert_eq!(held.get("/").status, 404);
+        held.busy(b"GET / HT");
         // Sends nothing, so it holds the one shedding slot while its head is awaited.
         let _shedding = Client::new(addr);
         std::thread::sleep(Duration::from_millis(100));
@@ -1047,6 +1181,7 @@ mod tests {
     fn every_response_passes_through_finish() {
         let addr = spawn_with(ServerConfig {
             max_conns: 1,
+            head_timeout: Duration::from_secs(1),
             ..short()
         });
         let mut held = Client::new(addr);
@@ -1055,11 +1190,12 @@ mod tests {
         seen.push(held.read(true));
         held.send(b"POST / HTTP/1.1\r\nHost: x\r\n\r\n");
         seen.push(held.read(false));
+        held.busy(b"GET / HTTP/1.1");
         let mut over = Client::new(addr);
         seen.push(over.get("/"));
         over.assert_closed();
         drop(over);
-        held.send(b"GET / HTTP/1.1\nHost: x\n\n");
+        held.send(b"\nHost: x\n\n");
         seen.push(held.read(false));
         held.assert_closed();
         drop(held);

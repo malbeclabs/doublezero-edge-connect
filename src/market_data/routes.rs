@@ -43,7 +43,8 @@ pub fn route(req: &Request, ctx: &RequestCtx) -> FtResponse {
 }
 
 /// Set what every response carries. Called once per response, after the route or the server
-/// built it. Leaves a `Cache-Control` the server set alone. For a head the server refused or timed
+/// built it. A header value holding CR, LF or NUL is refused after this runs: the response is
+/// replaced by `server_problem(500)`, which is passed through here in turn. Leaves a `Cache-Control` the server set alone. For a head the server refused or timed
 /// out on, `req` is `Request::default()`: there is no request to read.
 pub fn finish(resp: &mut FtResponse, req: &Request, cfg: &RouteConfig) {
     let _ = (req, cfg);
@@ -64,14 +65,15 @@ pub fn shed_response() -> FtResponse {
     }
 }
 
-/// The body of an error the server raises itself: `400` (framing), `404` (no route), `405` and
-/// `408`. The server adds `Cache-Control: no-store`.
+/// The body of an error the server raises itself: `400` (framing), `404` (no route), `405`, `408`
+/// and `500` (a header value that cannot go on the wire). The server adds `Cache-Control: no-store`.
 pub fn server_problem(status: u16) -> FtResponse {
     let body: &[u8] = match status {
         400 => b"bad request\n",
         404 => b"not found\n",
         405 => b"method not allowed\n",
         408 => b"request timeout\n",
+        500 => b"internal server error\n",
         _ => b"error\n",
     };
     FtResponse {
