@@ -201,6 +201,8 @@ BinanceDataClientConfig { product_type: BinanceProductType::Spot, spot_market_da
 
 Give each client its engine's base path, nothing more: the Rust futures client reads bare events and silently drops wrapped ones from `/usdsm/stream`, and the Python client appends `/stream` itself.
 
+**Tested with NautilusTrader v1.231.0.** CI runs a Python `TradingNode` configured as above against `/usdsm` and `/spot`, and checks that quote and trade ticks arrive from the matching engine ([`integrations/nautilus`](../integrations/nautilus/README.md)). The Rust clients are checked only against the frame shapes they parse. What a stock client does not get is depth: DoubleZero carries only Binance's top of book, so order-book subscriptions stay empty or frozen, as above.
+
 **Pointing CCXT at it.** CCXT takes its WebSocket URLs from `urls`. Override them on an instance kept for market data: the same URL also carries the account's user-data stream, which this sink cannot serve, and its listen key would cross the network in clear text. Markets still load from Binance's REST API.
 
 ```python
