@@ -567,7 +567,8 @@ fi
 # once an editor or deploy replaces it by renaming a new one over it. The allowlist must be the only
 # entry in that directory: under SELinux the mount relabels the directory and everything in it, so a
 # shared one (a home directory, /var/lib) would relabel files other services read, such as
-# ~/.ssh/authorized_keys.
+# ~/.ssh/authorized_keys. Docker mounts the directory a symlink points to, so the check lists that
+# one (find -H), and a symlinked allowlist is refused: its target would be outside the mount.
 ALLOWLIST_MOUNT=()
 if [ -n "${DZ_MARKET_DATA_ALLOWLIST:-}" ]; then
   case "$DZ_MARKET_DATA_ALLOWLIST" in
@@ -575,8 +576,9 @@ if [ -n "${DZ_MARKET_DATA_ALLOWLIST:-}" ]; then
     *) die "DZ_MARKET_DATA_ALLOWLIST must be an absolute path, e.g. /etc/doublezero-edge/market-data/allowlist.json: its directory is bind-mounted read-only at the same path in the container. Got: $DZ_MARKET_DATA_ALLOWLIST" ;;
   esac
   [ -f "$DZ_MARKET_DATA_ALLOWLIST" ] || die "DZ_MARKET_DATA_ALLOWLIST=$DZ_MARKET_DATA_ALLOWLIST does not exist on this host. The bridge reads it inside the container and refuses to start without it. Fix the path, or unset DZ_MARKET_DATA_ALLOWLIST and DZ_MARKET_DATA_BIND."
+  [ ! -L "$DZ_MARKET_DATA_ALLOWLIST" ] || die "DZ_MARKET_DATA_ALLOWLIST=$DZ_MARKET_DATA_ALLOWLIST is a symlink. Only its directory is mounted into the container, so the file it points to would be missing there and the bridge would refuse to start. Point DZ_MARKET_DATA_ALLOWLIST at the file itself."
   ALLOWLIST_DIR="$(dirname "$DZ_MARKET_DATA_ALLOWLIST")"
-  ALLOWLIST_OTHER="$(find "$ALLOWLIST_DIR" -mindepth 1 -maxdepth 1 ! -path "$DZ_MARKET_DATA_ALLOWLIST" -print -quit)"
+  ALLOWLIST_OTHER="$(find -H "$ALLOWLIST_DIR" -mindepth 1 -maxdepth 1 ! -path "$DZ_MARKET_DATA_ALLOWLIST" -print -quit)"
   [ -z "$ALLOWLIST_OTHER" ] || die "DZ_MARKET_DATA_ALLOWLIST=$DZ_MARKET_DATA_ALLOWLIST must be the only file in its directory, which is bind-mounted into the container (and relabelled under SELinux), but $ALLOWLIST_DIR also holds $ALLOWLIST_OTHER. Move the allowlist into a directory of its own, e.g. /etc/doublezero-edge/market-data/allowlist.json."
   ALLOWLIST_MOUNT=(-v "$ALLOWLIST_DIR":"$ALLOWLIST_DIR":"$MNT_OPT")
   info "Bind-mounting the market-data allowlist's directory: $ALLOWLIST_DIR (read-only)"
