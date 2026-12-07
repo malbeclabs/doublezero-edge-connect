@@ -216,15 +216,14 @@ fn freshness(
         Some(QuoteSource::Mbo) => FeedKind::MarketByOrder,
     };
     let channels = || e.channels.iter().map(|&c| snap.channel(c));
-    let Some(ch) = channels()
-        .find(|c| c.kind == kind)
-        .or_else(|| channels().next())
-    else {
+    let own = channels().find(|c| c.kind == kind);
+    let Some(ch) = own.or_else(|| channels().next()) else {
         // A found entry has a warm channel, so this is never reached; nothing would confirm it.
         return FreshnessReport::of(false, false, false, 0, 0, now_ns);
     };
+    // Only the quote's own feed can vouch for it: another kind's heartbeats say nothing of it.
     let confirmed = match quote {
-        Some(q) => ch.confirms(q.as_of_ns, now_ns),
+        Some(q) => own.is_some_and(|c| c.confirms(q.as_of_ns, now_ns)),
         None => ch.is_live(now_ns),
     };
     FreshnessReport::of(
@@ -815,6 +814,34 @@ mod tests {
         );
         assert_eq!(b["freshness"]["status"], "live");
         assert_eq!(b["quote"]["empty_reason"], "no_quote_yet");
+    }
+
+    #[test]
+    fn a_quote_is_never_confirmed_by_another_kinds_channel() {
+        let s = fixture();
+        let now = s.built_at_ns;
+        let Lookup::Found(e) = s.lookup(testing::VENUE, testing::FRESH) else {
+            panic!("the fresh instrument resolves");
+        };
+        let tob = e.quote.expect("the fixture quotes it");
+        // Its only channel is top-of-book, which is live and confirms the top-of-book quote.
+        let ch = s.channel(e.channels[0]);
+        let report = |confirmed| {
+            FreshnessReport::of(
+                ch.halted,
+                ch.receiver_up,
+                confirmed,
+                ch.live_at_ns,
+                ch.threshold_ms,
+                now,
+            )
+        };
+        assert_eq!(freshness(&s, e, Some(&tob), now), report(true));
+        let book = Bbo {
+            source: QuoteSource::Mbp,
+            ..tob
+        };
+        assert_eq!(freshness(&s, e, Some(&book), now), report(false));
     }
 
     fn markets_page(c: &RequestCtx, target: &str) -> Value {

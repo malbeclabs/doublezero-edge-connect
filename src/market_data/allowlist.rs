@@ -34,7 +34,8 @@
 //!   has): Kalshi's categories, all ID 3, may; Hyperliquid's native perps and builder DEX may not.
 //! - **The registry `(venue, category)` is the unit that is served**, not the code: the catalog is
 //!   keyed by it, so listing any served row of a scope serves the scope's instruments, whichever
-//!   row carries them. A scope's entries must therefore have the same status, date and reason.
+//!   row carries them. A scope's entries must therefore have the same status, date and reason,
+//!   and a served scope's the same `quote_currency`.
 //! - `quote_currency` and `asset_class` are optional and come only from here; the wire does not
 //!   state them reliably. `threshold_ms` is the freshness threshold and is required on a served
 //!   entry. `retry_after_s` (default 5) is what a cold channel's instruments send in
@@ -193,6 +194,10 @@ pub enum AllowlistError {
     MixedScopeStatus {
         codes: (String, String),
     },
+    /// A served scope's entries name different quote currencies.
+    MixedScopeCurrency {
+        codes: (String, String),
+    },
     /// A retired entry with no registry row writes a `(source_id, category)` a registry row still
     /// carries, so its native ids would also name that row's live instruments.
     RetiredScopeInUse {
@@ -252,6 +257,12 @@ impl fmt::Display for AllowlistError {
                 f,
                 "allowlist venue id {id:?} names {:?} and {:?}, which are different engines; \
                  give each engine its own id",
+                codes.0, codes.1
+            ),
+            Self::MixedScopeCurrency { codes } => write!(
+                f,
+                "allowlist entries {:?} and {:?} carry one registry venue and category but \
+                 different quote currencies; give them the same quote_currency",
                 codes.0, codes.1
             ),
             Self::MixedScopeStatus { codes } => write!(
@@ -352,8 +363,9 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
     let doc: FileDoc = serde_json::from_slice(bytes).map_err(AllowlistError::Parse)?;
 
     let mut feeds = Vec::with_capacity(doc.feeds.len());
-    // Registry scope -> the venue id, status and code of the first entry on it.
-    let mut scopes: HashMap<Scope, (Arc<str>, FeedStatus, String)> = HashMap::new();
+    // Registry scope -> the venue id, status, quote currency and code of the first entry on it.
+    type First = (Arc<str>, FeedStatus, Option<Arc<str>>, String);
+    let mut scopes: HashMap<Scope, First> = HashMap::new();
     // Venue id -> per scope named by it, its resolved Source ID and the first entry's code.
     let mut engines: HashMap<Arc<str>, Vec<(Option<u16>, String)>> = HashMap::new();
 
@@ -383,21 +395,38 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
             let scope = (row.venue, row.category);
             let state = scope_state(&allowed.status);
             match scopes.get(&scope) {
-                Some((first_id, _, _)) if **first_id != *venue => {
+                Some((first_id, ..)) if **first_id != *venue => {
                     return Err(AllowlistError::SplitVenue {
                         registry_venue: row.venue.to_owned(),
                         category: row.category.to_owned(),
                         ids: (first_id.to_string(), id),
                     });
                 }
-                Some((_, first_state, first)) if *first_state != state => {
+                Some((_, first_state, _, first)) if *first_state != state => {
                     return Err(AllowlistError::MixedScopeStatus {
+                        codes: (first.clone(), code),
+                    });
+                }
+                // The scope is served as a whole, so which entry supplies the currency must not
+                // depend on file order.
+                Some((_, _, currency, first))
+                    if !state.is_retired() && *currency != allowed.quote_currency =>
+                {
+                    return Err(AllowlistError::MixedScopeCurrency {
                         codes: (first.clone(), code),
                     });
                 }
                 Some(_) => {}
                 None => {
-                    scopes.insert(scope, (venue.clone(), state, code.clone()));
+                    scopes.insert(
+                        scope,
+                        (
+                            venue.clone(),
+                            state,
+                            allowed.quote_currency.clone(),
+                            code.clone(),
+                        ),
+                    );
                     let engine = engine_id(row);
                     let named = engines.entry(venue.clone()).or_default();
                     // Checked against every scope already under the id, so order cannot matter.
@@ -1154,6 +1183,32 @@ mod tests {
             AllowlistError::MixedScopeStatus { .. }
         ));
         ok(&doc("2026-12-15"));
+    }
+
+    #[test]
+    fn a_served_scopes_entries_must_share_one_quote_currency() {
+        let doc = |tob: &str, mbo: &str| {
+            format!(
+                r#"{{ "version": 1, "feeds": [
+                    {{ "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "threshold_ms": 5000,
+                       "status": "active"{tob} }},
+                    {{ "code": "edge-hyper-hl-mbo", "venue": "hyperliquid", "threshold_ms": 5000,
+                       "status": "active"{mbo} }} ] }}"#
+            )
+        };
+        let usdc = r#", "quote_currency": "USDC""#;
+        let usdt = r#", "quote_currency": "USDT""#;
+        for (tob, mbo) in [("", usdc), (usdc, ""), (usdc, usdt)] {
+            assert!(
+                matches!(
+                    err(&doc(tob, mbo)),
+                    AllowlistError::MixedScopeCurrency { .. }
+                ),
+                "tob {tob:?} mbo {mbo:?}"
+            );
+        }
+        ok(&doc(usdc, usdc));
+        ok(&doc("", ""));
     }
 
     #[test]

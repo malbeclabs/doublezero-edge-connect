@@ -269,7 +269,11 @@ pub fn check_url(url: &str) -> Result<(), &'static str> {
     if host.is_empty() || host.starts_with(':') || !url.bytes().all(uri_char) {
         return Err(WHY);
     }
-    Ok(())
+    // The character set cannot judge a port or a bracketed host.
+    match reqwest::Url::parse(url) {
+        Ok(u) if u.host().is_some() => Ok(()),
+        _ => Err(WHY),
+    }
 }
 
 /// Every byte outside RFC 3986's unreserved set as `%XX`, so a symbol's `/`, `:`, `&`, `+` or
@@ -932,6 +936,7 @@ mod tests {
             "https://md.example:8443/api",
             "https://doublezero.xyz",
             "https://docs.example/market-data-api/",
+            "https://[::1]:8443",
         ] {
             assert_eq!(check_url(good), Ok(()), "{good}");
         }
@@ -952,6 +957,9 @@ mod tests {
             "https://md.example/\"",
             "https://md.example/<x>",
             "https://md.exämple",
+            "https://md.example:abc",
+            "https://md.example:99999",
+            "https://[broken",
         ] {
             assert!(check_url(bad).is_err(), "{bad:?}");
         }
