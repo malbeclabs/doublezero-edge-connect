@@ -295,11 +295,11 @@ pub fn check_url(url: &str) -> Result<(), &'static str> {
     }
 }
 
-/// Every byte outside RFC 3986's unreserved set as `%XX`, so a symbol's `/`, `:`, `&`, `+` or
-/// space survives the round trip whatever the server's query decoder does with `+`.
+/// Every byte outside RFC 3986's unreserved set, `:` and `/` as `%XX`. `:` and `/` stay raw because
+/// the routes refuse an encoded id, cursor or symbol, and both are legal in a query.
 fn percent_encode(s: &str, out: &mut String) {
     for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'/') {
             out.push(b as char);
         } else {
             let _ = write!(out, "%{b:02X}");
@@ -828,7 +828,7 @@ mod tests {
                     "url": "https://doublezero.xyz",
                 },
                 "links": {
-                    "self": "https://md.example/v1/quote?venue=hyperliquid&id=1%3Ahl-perps%3A0%3A3",
+                    "self": "https://md.example/v1/quote?venue=hyperliquid&id=1:hl-perps:0:3",
                     "markets": "https://md.example/v1/markets?venue=hyperliquid",
                     "docs": "https://docs.example/md/",
                 },
@@ -1035,7 +1035,7 @@ mod tests {
         );
         assert_eq!(
             body["markets"][1]["links"]["quote"],
-            "https://md.example/v1/quote?venue=hyperliquid&id=1%3Ahl-perps%3A0%3A4"
+            "https://md.example/v1/quote?venue=hyperliquid&id=1:hl-perps:0:4"
         );
         assert!(body["markets"][1].get("retiring_on").is_none());
     }
@@ -1054,11 +1054,11 @@ mod tests {
         );
         assert_eq!(
             body["links"]["self"],
-            "https://md.example/v1/markets?venue=hyperliquid&cursor=1%3Ahl-perps%3A0%3A3"
+            "https://md.example/v1/markets?venue=hyperliquid&cursor=1:hl-perps:0:3"
         );
         assert_eq!(
             body["links"]["next"],
-            "https://md.example/v1/markets?venue=hyperliquid&cursor=1%3Ahl-perps%3A0%3A900"
+            "https://md.example/v1/markets?venue=hyperliquid&cursor=1:hl-perps:0:900"
         );
         let last = markets_body("hyperliquid", &[], Some(&next), None, 1201, true, &links());
         assert!(!last["links"].as_object().unwrap().contains_key("next"));
@@ -1085,14 +1085,17 @@ mod tests {
     fn links_are_absolute_and_encoded() {
         let mut l = links();
         l.base = "https://md.example/".into();
+        assert_eq!(
+            l.quote_by_symbol("hyperliquid", "xyz:TSLA/USD.1"),
+            "https://md.example/v1/quote?venue=hyperliquid&symbol=xyz:TSLA/USD.1"
+        );
         for symbol in ["xyz:TSLA/USD.1", "A&B=C+D E", "é%#?"] {
             let url = l.quote_by_symbol("hyperliquid", symbol);
             let query = url
                 .strip_prefix("https://md.example/v1/quote?venue=hyperliquid&symbol=")
                 .unwrap_or_else(|| panic!("{url}"));
-            assert!(query.bytes().all(
-                |b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'%')
-            ));
+            assert!(query.bytes().all(|b| b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'/' | b'%')));
             assert_eq!(decode(query), symbol);
         }
     }

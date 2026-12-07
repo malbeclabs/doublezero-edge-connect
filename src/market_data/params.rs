@@ -3,7 +3,8 @@
 //! A response may depend only on its cache key, so every rule here is a refusal, never a guess:
 //! keys outside the route's list, a key percent-encoded on the wire, a repeated key, an empty or
 //! over-long value and a non-canonical id are each refused, in that order, before the snapshot is
-//! read. `client` is dropped first, whatever its form or count: the cache key leaves it out, so a
+//! read. An `id`, `cursor` or `symbol` percent-encoded on the wire is refused too: every encoding
+//! would be its own cache key and origin build. `client` is dropped first, whatever its form or count: the cache key leaves it out, so a
 //! refusal it caused would be served to every caller of the clean URL.
 
 use std::sync::Arc;
@@ -64,7 +65,7 @@ pub struct MarketsParams {
 pub fn parse_quote(req: &Request) -> Result<QuoteParams, ParamError> {
     let p = checked(req, &["venue", "symbol", "id"])?;
     let venue = p.required("venue")?;
-    let target = match (p.get("symbol"), p.get("id")) {
+    let target = match (p.plain("symbol")?, p.plain("id")?) {
         (Some(symbol), None) => Target::Symbol(symbol.into()),
         (None, Some(id)) => Target::Id(canonical(id, "id")?),
         _ => return Err(ParamError::new(ProblemKind::InstrumentRequired, None)),
@@ -76,7 +77,7 @@ pub fn parse_markets(req: &Request) -> Result<MarketsParams, ParamError> {
     let p = checked(req, &["venue", "cursor"])?;
     let venue = p.required("venue")?;
     let cursor = p
-        .get("cursor")
+        .plain("cursor")?
         .map(|c| canonical(c, "cursor"))
         .transpose()?;
     Ok(MarketsParams { venue, cursor })
@@ -107,12 +108,23 @@ fn canonical(value: &str, key: &str) -> Result<NativeId, ParamError> {
     NativeId::parse(value).ok_or_else(|| ParamError::new(ProblemKind::InvalidParameter, Some(key)))
 }
 
-/// The pairs that passed the per-key rules: each allowed key at most once, with a value.
-struct Checked<'a>(Vec<(&'a str, &'a str)>);
+/// The pairs that passed the per-key rules: each allowed key at most once, with its decoded and
+/// raw value.
+struct Checked<'a>(Vec<(&'a str, &'a str, &'a str)>);
 
 impl<'a> Checked<'a> {
     fn get(&self, key: &str) -> Option<&'a str> {
-        self.0.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+        self.0.iter().find(|(k, ..)| *k == key).map(|(_, v, _)| *v)
+    }
+
+    /// The value, refused if it was percent-encoded on the wire.
+    fn plain(&self, key: &str) -> Result<Option<&'a str>, ParamError> {
+        match self.0.iter().find(|(k, ..)| *k == key) {
+            Some((_, _, raw)) if raw.contains('%') => {
+                Err(ParamError::new(ProblemKind::InvalidParameter, Some(key)))
+            }
+            found => Ok(found.map(|(_, v, _)| *v)),
+        }
     }
 
     fn required(&self, key: &str) -> Result<String, ParamError> {
@@ -125,23 +137,23 @@ impl<'a> Checked<'a> {
 /// Rules 2 to 5, each over every pair before the next, so the first rule broken is the one
 /// reported whatever the order of the pairs.
 fn checked<'a>(req: &'a Request, allowed: &[&str]) -> Result<Checked<'a>, ParamError> {
-    let raw_keys = req
+    let raw_pairs = req
         .raw_query
         .split('&')
         .filter(|p| !p.is_empty())
-        .map(|p| p.split_once('=').map_or(p, |(k, _)| k));
-    let pairs: Vec<(&str, &str, &str, bool)> = req
+        .map(|p| p.split_once('=').unwrap_or((p, "")));
+    let pairs: Vec<(&str, &str, &str, bool, &str)> = req
         .params
         .iter()
-        .zip(raw_keys)
+        .zip(raw_pairs)
         .zip(&req.key_encoded)
-        .map(|(((k, v), raw), &encoded)| (k.as_str(), v.as_str(), raw, encoded))
+        .map(|(((k, v), (raw, raw_v)), &encoded)| (k.as_str(), v.as_str(), raw, encoded, raw_v))
         .filter(|(k, ..)| *k != "client")
         .collect();
     // A key that only matches once decoded would get past a filter matching it by name.
-    if let Some((_, _, raw, _)) = pairs
+    if let Some((_, _, raw, ..)) = pairs
         .iter()
-        .find(|(k, _, _, encoded)| *encoded || !allowed.contains(k))
+        .find(|(k, _, _, encoded, _)| *encoded || !allowed.contains(k))
     {
         return Err(ParamError::new(ProblemKind::UnknownParameter, Some(raw)));
     }
@@ -157,7 +169,10 @@ fn checked<'a>(req: &'a Request, allowed: &[&str]) -> Result<Checked<'a>, ParamE
         return Err(ParamError::new(ProblemKind::InvalidParameter, Some(k)));
     }
     Ok(Checked(
-        pairs.into_iter().map(|(k, v, ..)| (k, v)).collect(),
+        pairs
+            .into_iter()
+            .map(|(k, v, .., raw_v)| (k, v, raw_v))
+            .collect(),
     ))
 }
 
@@ -244,7 +259,7 @@ mod tests {
             named(InvalidParameter, "symbol")
         );
         // Measured after decoding: `%41` is one byte.
-        let encoded = format!("venue=hyperliquid&symbol={}", "%41".repeat(MAX_VALUE_BYTES));
+        let encoded = format!("venue={}&symbol=BTC", "%61".repeat(MAX_VALUE_BYTES));
         assert!(parse_quote(&req(&encoded)).is_ok());
     }
 
@@ -284,7 +299,7 @@ mod tests {
                 "{bad}"
             );
         }
-        let p = parse_quote(&req("venue=hyperliquid&id=1%3Ahl-perps%3A0%3A3")).unwrap();
+        let p = parse_quote(&req("venue=hyperliquid&id=1:hl-perps:0:3")).unwrap();
         assert_eq!(
             p.target,
             Target::Id(NativeId::parse("1:hl-perps:0:3").unwrap())
@@ -360,10 +375,37 @@ mod tests {
     }
 
     #[test]
-    fn a_percent_encoded_value_is_decoded() {
-        let p = parse_quote(&req("venue=%68yperliquid&symbol=A%2FB")).unwrap();
+    fn a_percent_encoded_venue_is_decoded() {
+        let p = parse_quote(&req("venue=%68yperliquid&symbol=A/B")).unwrap();
         assert_eq!(p.venue, "hyperliquid");
         assert_eq!(p.target, Target::Symbol("A/B".into()));
+    }
+
+    #[test]
+    fn a_percent_encoded_id_cursor_or_symbol_is_refused() {
+        for (query, key) in [
+            ("venue=hyperliquid&id=1%3Ahl-perps%3A0%3A42", "id"),
+            ("venue=hyperliquid&id=1%3ahl-perps%3a0%3a42", "id"),
+            ("venue=hyperliquid&id=%31:hl-perps:0:42", "id"),
+            ("venue=hyperliquid&symbol=xyz%3ATSLA", "symbol"),
+            ("venue=hyperliquid&symbol=%42TC", "symbol"),
+        ] {
+            assert_eq!(quote_err(query), named(InvalidParameter, key), "{query}");
+        }
+        for query in [
+            "venue=hyperliquid&cursor=1%3Ahl-perps%3A0%3A42",
+            "venue=hyperliquid&cursor=1:hl-perps:0:4%32",
+        ] {
+            assert_eq!(
+                markets_err(query),
+                named(InvalidParameter, "cursor"),
+                "{query}"
+            );
+        }
+        let p = parse_quote(&req("venue=hyperliquid&id=1:hl-perps:0:42")).unwrap();
+        assert!(matches!(p.target, Target::Id(_)));
+        parse_quote(&req("venue=hyperliquid&symbol=xyz:TSLA/USD")).unwrap();
+        parse_markets(&req("venue=hyperliquid&cursor=1:hl-perps:0:42")).unwrap();
     }
 
     #[test]

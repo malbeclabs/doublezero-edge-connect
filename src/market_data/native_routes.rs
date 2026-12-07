@@ -556,7 +556,7 @@ mod tests {
         assert_eq!(b["freshness"]["status"], "live");
         assert_eq!(
             b["links"]["self"],
-            "https://md.example/v1/quote?venue=hyperliquid&id=1%3Ahl-perps%3A0%3A1"
+            "https://md.example/v1/quote?venue=hyperliquid&id=1:hl-perps:0:1"
         );
         assert_eq!(
             b["links"]["markets"],
