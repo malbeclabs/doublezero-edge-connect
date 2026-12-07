@@ -407,8 +407,7 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
                         codes: (first.clone(), code),
                     });
                 }
-                // The scope is served as a whole, so which entry supplies the currency must not
-                // depend on file order.
+                // Otherwise file order would decide the currency the scope is served with.
                 Some((_, _, currency, first))
                     if !state.is_retired() && *currency != allowed.quote_currency =>
                 {
