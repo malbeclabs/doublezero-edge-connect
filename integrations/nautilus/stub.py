@@ -7,7 +7,6 @@ providers. Standard library only.
 
 import argparse
 import http.server
-import json
 import os
 import socket
 import struct
