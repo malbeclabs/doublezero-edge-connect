@@ -403,7 +403,7 @@ struct Slot(Arc<Shared>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::Relaxed);
+        self.0.active.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -428,14 +428,18 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
             shared.reclaim.notify_waiters();
         }
         tokio::spawn(async move {
-            serve(stream, &slot.0, n > cap).await;
-            drop(slot);
+            serve(stream, slot, n > cap).await;
         });
     }
 }
 
 /// Serve one connection until it closes. A shed connection gets the shed answer to its first head.
-async fn serve(mut stream: TcpStream, sh: &Shared, mut shed: bool) {
+///
+/// Holds the connection's [`Slot`]. A connection closed to make room releases it before its socket
+/// closes, so a client that sees the close and retries finds the room already counted.
+async fn serve(mut stream: TcpStream, slot: Slot, mut shed: bool) {
+    let shared = slot.0.clone();
+    let sh = &*shared;
     let _ = stream.set_nodelay(true);
     let cfg = &sh.cfg;
     let mut buf = Vec::with_capacity(1024);
@@ -447,12 +451,16 @@ async fn serve(mut stream: TcpStream, sh: &Shared, mut shed: bool) {
         } else {
             match idle(&stream, &sh.reclaim, cfg.idle_timeout).await {
                 Some(left) => left,
-                None => return,
+                None => {
+                    drop(slot);
+                    drop(stream);
+                    return;
+                }
             }
         };
         let outcome = read_head(&mut stream, &mut buf, first_wait, cfg.head_timeout).await;
         // Idle connections closed when this one arrived: if that made room, serve it.
-        if shed && sh.active.load(Ordering::Relaxed) <= cfg.max_conns {
+        if shed && sh.active.load(Ordering::Acquire) <= cfg.max_conns {
             shed = false;
         }
         // Read off the bytes rather than the parsed request, so a refused or timed-out `HEAD`
