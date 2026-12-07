@@ -840,6 +840,7 @@ mod tests {
                 source_ts_ns: 42,
                 venue_update_id: 0,
                 as_of_ns,
+                wire: Default::default(),
             }),
             trade: Some(TradeEntry {
                 price: bid,
@@ -848,6 +849,7 @@ mod tests {
                 trade_id: 9,
                 source_ts_ns: 43,
                 as_of_ns,
+                wire: Default::default(),
             }),
         }
     }
@@ -858,6 +860,7 @@ mod tests {
             ask: Some((bid + 1.0, 1.0)),
             source,
             as_of_ns: T0,
+            wire: None,
         }
     }
 

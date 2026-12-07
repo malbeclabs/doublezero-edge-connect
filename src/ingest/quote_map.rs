@@ -20,8 +20,8 @@
 use std::collections::HashMap;
 
 use crate::model::{
-    BookAccumulator, BookKey, NormalizedDepth, NormalizedQuote, NormalizedTrade, QuoteMap, Side,
-    SourceKey,
+    BookAccumulator, BookKey, NormalizedDepth, NormalizedQuote, NormalizedTrade, QuoteMap,
+    QuoteWire, Side, SourceKey, TradeWire,
 };
 
 /// The latest admitted top-of-book quote for one instrument.
@@ -39,6 +39,8 @@ pub struct QuoteEntry {
     pub venue_update_id: u32,
     /// Our receive time of this quote.
     pub as_of_ns: u64,
+    /// The raw wire integers the scaled values came from, so a price renders exactly.
+    pub wire: QuoteWire,
 }
 
 impl QuoteEntry {
@@ -53,6 +55,7 @@ impl QuoteEntry {
             source_ts_ns: q.source_ts_ns,
             venue_update_id: q.venue_update_id,
             as_of_ns: q.recv_ts_ns,
+            wire: q.wire,
         }
     }
 }
@@ -68,6 +71,8 @@ pub struct TradeEntry {
     pub source_ts_ns: u64,
     /// Our receive time of this trade.
     pub as_of_ns: u64,
+    /// The raw wire integers, all zero from an input that has none (the public WebSocket inputs).
+    pub wire: TradeWire,
 }
 
 impl TradeEntry {
@@ -79,6 +84,7 @@ impl TradeEntry {
             trade_id: t.trade_id,
             source_ts_ns: t.source_ts_ns,
             as_of_ns: t.recv_ts_ns,
+            wire: t.wire,
         }
     }
 
@@ -162,6 +168,9 @@ pub struct Bbo {
     pub ask: Option<(f64, f64)>,
     pub source: QuoteSource,
     pub as_of_ns: u64,
+    /// The top-of-book quote's raw wire integers. `None` from a book, which keeps only `f64`s, so a
+    /// book-sourced price past about 15 significant digits still renders inexactly.
+    pub wire: Option<QuoteWire>,
 }
 
 /// The top-of-book candidate: the quote half of an entry, if it holds one. A side with no size is
@@ -177,6 +186,7 @@ pub fn tob_candidate(v: &LatestValues) -> Option<Bbo> {
         ask,
         source: QuoteSource::Tob,
         as_of_ns: q.as_of_ns,
+        wire: Some(q.wire),
     })
 }
 
@@ -194,6 +204,7 @@ pub fn mbp_candidate(acc: &BookAccumulator) -> Option<Bbo> {
         ask,
         source: QuoteSource::Mbp,
         as_of_ns: acc.wire_ts_ns(),
+        wire: None,
     })
 }
 
@@ -211,6 +222,7 @@ pub fn mbo_candidate(d: &NormalizedDepth, ambiguous: bool) -> Option<Bbo> {
         ask,
         source: QuoteSource::Mbo,
         as_of_ns: d.recv_ts_ns,
+        wire: None,
     })
 }
 
@@ -260,6 +272,7 @@ mod tests {
             source_ts_ns: 0,
             venue_update_id: 0,
             as_of_ns: 10,
+            wire: QuoteWire::default(),
         }
     }
 
@@ -271,6 +284,7 @@ mod tests {
             trade_id: 1,
             source_ts_ns: 0,
             as_of_ns: 11,
+            wire: TradeWire::default(),
         }
     }
 
