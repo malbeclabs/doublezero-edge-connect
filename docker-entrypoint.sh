@@ -14,6 +14,9 @@ set -euo pipefail
 
 BASE_ENTRYPOINT="${BASE_ENTRYPOINT:-/usr/local/bin/docker-entrypoint.sh}"
 DZ_SOCK="${DZ_SOCK:-/run/doublezerod/doublezerod.sock}"
+DZ_RECONNECT_MARKER="${DZ_RECONNECT_MARKER:-/var/lib/doublezero-edge-connect/reconnect}"
+DZ_RECONNECT_DELAY="${DZ_RECONNECT_DELAY:-30}"
+DZ_RECONNECT_POLL_SECS="${DZ_RECONNECT_POLL_SECS:-60}"
 
 # The previous run's socket fails doublezerod's bind but passes both waits; no daemon is up yet.
 if [ -e "$DZ_SOCK" ] || [ -L "$DZ_SOCK" ]; then
@@ -27,6 +30,7 @@ fi
 BASE_PID=$!
 
 BRIDGE_PID=""
+RECONNECT_PID=""
 # Set only on the signal path (see on_signal). `disconnect` keys off this so a
 # bare child exit — a bridge crash/panic/OOM that pops `wait -n` below — never
 # releases the access pass: that would defeat `--restart unless-stopped` (the
@@ -59,7 +63,12 @@ dz_connected() {
 # no disconnect).
 shutdown() {
     trap '' TERM INT   # a second signal during cleanup is ignored
+    # Stops the job, not a `connect` it has in flight; the next start covers that one.
+    [ -n "$RECONNECT_PID" ] && kill -TERM "$RECONNECT_PID" 2>/dev/null || true
     if [ "$SIGNALED" = 1 ] && [ -S "$DZ_SOCK" ] && dz_connected; then
+        # Before the disconnect, so a stop that times out mid-disconnect still reconnects.
+        mkdir -p "$(dirname "$DZ_RECONNECT_MARKER")" && : >"$DZ_RECONNECT_MARKER" \
+            || echo "[bridge-entrypoint] could not write $DZ_RECONNECT_MARKER; the next start will not reconnect" >&2
         echo "[bridge-entrypoint] disconnecting from DoubleZero" >&2
         timeout 30 doublezero disconnect \
             || echo "[bridge-entrypoint] disconnect failed or timed out (continuing teardown)" >&2
@@ -95,11 +104,40 @@ if [ ! -S "$DZ_SOCK" ]; then
     exit 1
 fi
 
+# A cold daemon can lose its first connect; retrying is safe.
+# A marker left by failed attempts is kept on purpose: the next start retries, even
+# after a manual connect.
+reconnect_after_stop() {
+    local attempt n
+    sleep "$DZ_RECONNECT_DELAY"
+    for attempt in 1 2 3 4; do
+        dz_connected && break
+        echo "[bridge-entrypoint] reconnecting after the last stop: doublezero connect multicast (attempt $attempt/4)" >&2
+        timeout 120 doublezero connect multicast >&2 \
+            || echo "[bridge-entrypoint] connect attempt $attempt failed" >&2
+        for n in $(seq 1 "$DZ_RECONNECT_POLL_SECS"); do
+            dz_connected && break 2
+            sleep 1
+        done
+    done
+    if dz_connected; then
+        rm -f "$DZ_RECONNECT_MARKER"
+        echo "[bridge-entrypoint] reconnected to DoubleZero" >&2
+    else
+        echo "[bridge-entrypoint] could not reconnect; retry with: doublezero connect multicast" >&2
+    fi
+}
+if [ -e "$DZ_RECONNECT_MARKER" ]; then
+    reconnect_after_stop &
+    RECONNECT_PID=$!
+fi
+
 echo "[bridge-entrypoint] doublezerod ready, starting bridge" >&2
 # Background (not exec) so this shell stays PID 1 and the shutdown trap survives.
 # `wait -n` returns when the bridge OR the daemon exits; `|| true` keeps set -e
-# from bypassing the shutdown handler when the bridge exits non-zero.
+# from bypassing the shutdown handler when the bridge exits non-zero. The PIDs are
+# named so the reconnect job finishing does not end the container.
 doublezero-edge-connect "$@" &
 BRIDGE_PID=$!
-wait -n || true
+wait -n "$BASE_PID" "$BRIDGE_PID" || true
 shutdown
