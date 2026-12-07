@@ -717,9 +717,18 @@ where
         Vec::new()
     };
     let rebaselines: Vec<FeedMessage> = {
-        let guard = crate::model::lock(books);
+        // Locked per market, not across the scan: a serializer loss sends every book client here
+        // at once, and the arbiter folds each published batch under this mutex.
+        let keys: Vec<BookKey> = crate::model::lock(books)
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect();
         let mut out = Vec::new();
-        for (key, acc) in guard.iter() {
+        for key in &keys {
+            let guard = crate::model::lock(books);
+            let Some(acc) = guard.get(key) else {
+                continue;
+            };
             // The key's second element is the producer-side arbitration scope (`Feed::category`,
             // which keeps two universes' colliding instrument ids apart in the map); it is not a
             // filter dimension and never reaches the wire.
@@ -890,7 +899,7 @@ async fn serve_client(
             // deployment carrying no book-bearing feed). Counting frames instead would leave this
             // silent on exactly the deployments where a lag is worth reading about, and would make
             // its ratio against `dz_ws_client_lagged_total` unreadable: a gap would no longer mean
-            // "coalesced by the pace".
+            // "coalesced by the pace" (while no serializer loss adds passes of its own).
             metrics().ws_lag_repairs.inc();
             covered = *loss.borrow_and_update();
             replay_scoped(
@@ -4318,9 +4327,9 @@ mod tests {
         srv.abort();
     }
 
-    /// A batch prepared before a loss, still queued when the client is repaired for it, must not
-    /// follow the repair. A tie with the repair's watermark passes that gate, so only the generation
-    /// keeps it from reverting the level the lost batch moved.
+    /// A batch prepared before a loss and dequeued after the client's repair for it must not be
+    /// applied. A tie with the repair's watermark passes that gate, so only the generation keeps it
+    /// from reverting the level the lost batch moved.
     #[tokio::test]
     #[serial]
     async fn a_pre_loss_batch_tied_with_the_repair_never_follows_it() {
@@ -4339,12 +4348,8 @@ mod tests {
                 .expect("bootstrap"),
         );
 
-        // No await from here to the read: the client cannot run until the loss is already visible.
         let pre = loss_batch(vec![level_update(BookSide::Bid, 0.50, 2.0)], 50);
         fold(&books, &loss_market(), &pre);
-        assert!(prepared_tx
-            .send(prepare(&FeedMessage::Book(pre), 0).expect("serializes"))
-            .is_ok());
         fold(
             &books,
             &loss_market(),
@@ -4360,6 +4365,10 @@ mod tests {
             BookAction::Clear
         );
         assert!(matches_canonical(&books, &client), "got {repair}");
+        // Stamped before the loss, reaching the client only now: still queued behind the repair.
+        assert!(prepared_tx
+            .send(prepare(&FeedMessage::Book(pre), 0).expect("serializes"))
+            .is_ok());
         assert_eq!(
             next_frame(&mut ws, Duration::from_millis(200)).await,
             None,

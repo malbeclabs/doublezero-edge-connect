@@ -368,7 +368,9 @@ pub struct Metrics {
     ///
     /// Paced per client (`sinks::ws::LAG_REPAIR_MIN_INTERVAL`), so this is **below**
     /// [`Self::ws_client_lagged`] whenever a client is lagging faster than it can be repaired; the
-    /// difference is the lag events that were coalesced into a later repair, not lost ones. A ratio
+    /// difference is the lag events that were coalesced into a later repair, not lost ones. Only
+    /// while [`Self::ws_serializer_lagged`] is flat: each serializer loss adds a pass per book
+    /// client and no client lag. A ratio
     /// near 1 with a high lag count means many separate slow moments; a ratio far below 1 means one
     /// client is continuously behind, which is a consumer or link problem — the repair itself is
     /// bounded either way.

@@ -219,7 +219,7 @@ async fn converges_after_a_serializer_loss(kind: Kind) {
     let m = metrics();
     let (serializer, client_lags) = (m.ws_serializer_lagged.get(), m.ws_client_lagged.get());
     bridge.burst();
-    // Nothing else for this market after the loss: the client is woken by the loss alone.
+    // No delta for this market follows the burst.
     let (after, _) = drain(&mut ws, &mut client).await;
     assert!(
         m.ws_serializer_lagged.get() > serializer,
