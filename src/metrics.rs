@@ -544,6 +544,9 @@ pub struct Metrics {
     pub market_data_end_of_session: IntCounterVec,
     /// Request heads refused for their framing, by `reason`.
     pub market_data_framing_refused: IntCounterVec,
+    /// Allowlisted instruments left out of the latest snapshot because their feed has no quote
+    /// currency in the allowlist.
+    pub market_data_no_quote_currency: IntGauge,
 }
 
 /// Build an [`IntCounterVec`] and register it, panicking on a registration error (a duplicate name
@@ -1515,6 +1518,12 @@ impl Metrics {
                 "dz_market_data_framing_refused_total",
                 "Market-data request heads refused for their framing, by reason",
                 &["reason"],
+            ),
+            market_data_no_quote_currency: gauge(
+                &registry,
+                "dz_market_data_no_quote_currency",
+                "Allowlisted market-data instruments not served because their feed names no quote \
+                 currency in the allowlist",
             ),
             registry,
         }

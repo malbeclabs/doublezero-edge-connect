@@ -58,8 +58,9 @@ pub struct InstrumentEntry {
     /// More than one entry shares `(venue, symbol)`; a caller must name it by key. Set by
     /// [`MarketDataSnapshot::from_parts`], whatever the parts said.
     pub ambiguous: bool,
-    /// From the allowlist entry, if set; the wire does not state it reliably.
-    pub quote_currency: Option<Arc<str>>,
+    /// From the allowlist entry; the wire does not state it reliably. An instrument whose feed
+    /// names none is left out of the snapshot.
+    pub quote_currency: Arc<str>,
     pub price_exponent: i8,
     pub qty_exponent: i8,
     /// `0` when the definition does not state one.
@@ -442,6 +443,14 @@ impl MarketDataSnapshot {
         self.venues.get(venue).is_some_and(|v| v.lists_complete)
     }
 
+    /// The retired entry answering for a venue no active feed serves, if one names it.
+    pub fn retired_venue(&self, venue: &str) -> Option<&Retired> {
+        if self.venues.contains_key(venue) {
+            return None;
+        }
+        self.retired.iter().find(|r| &*r.venue == venue)
+    }
+
     /// The distinct sources the venue's served entries come from, sorted.
     pub fn venue_sources(&self, venue: &str) -> &[SourceKey] {
         self.venues.get(venue).map_or(&[], |v| &v.sources)
@@ -504,7 +513,7 @@ mod tests {
             venue: Arc::from(venue),
             symbol: Arc::from(symbol),
             ambiguous: false,
-            quote_currency: None,
+            quote_currency: Arc::from("USDC"),
             price_exponent: -2,
             qty_exponent: -3,
             tick_size: 0,

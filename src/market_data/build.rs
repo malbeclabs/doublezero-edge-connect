@@ -459,6 +459,7 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
     };
 
     let mut entries = Vec::new();
+    let mut no_quote_currency = 0;
     for inst in c
         .instruments
         .iter()
@@ -469,6 +470,11 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
                 && f.registry_scope
                     .is_some_and(|(v, cat)| v == &*inst.venue && cat == &*inst.category)
         }) else {
+            continue;
+        };
+        // Served only with the operator's quote currency: the wire's legs are not one.
+        let Some(quote_currency) = f.quote_currency.clone() else {
+            no_quote_currency += 1;
             continue;
         };
         let key = key_of(inst);
@@ -512,7 +518,7 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
             venue: f.venue.clone(),
             symbol: inst.symbol.clone(),
             ambiguous: false,
-            quote_currency: f.quote_currency.clone(),
+            quote_currency,
             price_exponent: inst.price_exponent,
             qty_exponent: inst.qty_exponent,
             tick_size: inst.tick_size,
@@ -528,6 +534,9 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
         });
     }
 
+    metrics()
+        .market_data_no_quote_currency
+        .set(no_quote_currency);
     let retired = allow
         .feeds
         .iter()
@@ -823,10 +832,10 @@ mod tests {
         "threshold_ms": 5000, "status": "active", "retry_after_s": 7 },
       { "code": "edge-hyper-hl-mbo", "venue": "hyperliquid", "quote_currency": "USDC",
         "threshold_ms": 5000, "status": "active" },
-      { "code": "edge-hyper-xyz-tob", "venue": "hyperliquid-xyz", "threshold_ms": 5000,
-        "status": "retiring", "date": "2026-12-15", "asset_class": "perp" },
-      { "code": "edge-kalshi-perps-mbp", "venue": "kalshi", "threshold_ms": 5000,
-        "status": "halted" },
+      { "code": "edge-hyper-xyz-tob", "venue": "hyperliquid-xyz", "quote_currency": "USDT",
+        "threshold_ms": 5000, "status": "retiring", "date": "2026-12-15", "asset_class": "perp" },
+      { "code": "edge-kalshi-perps-mbp", "venue": "kalshi", "quote_currency": "USD",
+        "threshold_ms": 5000, "status": "halted" },
       { "code": "edge-phoenix-tob", "venue": "phoenix", "status": "retired",
         "reason": "rights withdrawn", "date": "2026-11-30", "instruments": ["SOL"] }
     ] }"#;
@@ -1068,7 +1077,7 @@ mod tests {
             .by_key(&key_of(&btc()))
             .expect("the allowlisted instrument is in");
         assert_eq!(&*e.venue, "hyperliquid");
-        assert_eq!(e.quote_currency.as_deref(), Some("USDC"));
+        assert_eq!(&*e.quote_currency, "USDC");
     }
 
     #[test]
@@ -1081,7 +1090,26 @@ mod tests {
         let e = found(&s, "hyperliquid-xyz", "xyz:TSLA");
         assert_eq!(e.retiring.as_deref(), Some("2026-12-15"));
         assert_eq!(e.asset_class.as_deref(), Some("perp"));
-        assert_eq!(e.quote_currency, None);
+        // Passed through as written: USDT stays USDT.
+        assert_eq!(&*e.quote_currency, "USDT");
+    }
+
+    #[test]
+    fn instrument_without_quote_currency_is_not_served() {
+        let doc = ALLOW.replace(r#""quote_currency": "USDT","#, "");
+        let a = allow(&doc);
+        let xyz = inst("edge-hyper-xyz-tob", 7, 0, 3, "xyz:TSLA");
+        let mut c = hl(vec![xyz.clone()]);
+        c.instances
+            .push(instance("edge-hyper-xyz-tob", 0, 1, warm_at(T0)));
+        let s = MarketDataSnapshot::from_parts(assemble(c, &a, &mut state(), T0));
+        // Neither listed nor quotable, while its venue is still served.
+        assert!(s.by_key(&key_of(&xyz)).is_none());
+        assert!(s.venue_entries("hyperliquid-xyz").is_empty());
+        assert!(matches!(
+            s.lookup("hyperliquid-xyz", "xyz:TSLA"),
+            Lookup::Unknown { .. }
+        ));
     }
 
     #[test]
@@ -1313,8 +1341,8 @@ mod tests {
     }
 
     const SPORTS: &str = r#"{ "version": 1, "feeds": [
-      { "code": "edge-kalshi-sports-mbp", "venue": "kalshi-sports", "threshold_ms": 5000,
-        "status": "active" }
+      { "code": "edge-kalshi-sports-mbp", "venue": "kalshi-sports", "quote_currency": "USD",
+        "threshold_ms": 5000, "status": "active" }
     ] }"#;
 
     /// Every receiver of the sports row up.
@@ -1458,8 +1486,8 @@ mod tests {
     /// `ALLOW` without the Kalshi entry.
     fn without_kalshi() -> String {
         let doc = ALLOW.replace(
-            r#"{ "code": "edge-kalshi-perps-mbp", "venue": "kalshi", "threshold_ms": 5000,
-        "status": "halted" },"#,
+            r#"{ "code": "edge-kalshi-perps-mbp", "venue": "kalshi", "quote_currency": "USD",
+        "threshold_ms": 5000, "status": "halted" },"#,
             "",
         );
         assert_ne!(doc, ALLOW);

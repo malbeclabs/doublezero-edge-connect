@@ -58,7 +58,8 @@ value_for() {
 
 @test "the market-data server settings are relayed to the container (all scripts)" {
   local names="DZ_MARKET_DATA_BIND DZ_MARKET_DATA_ALLOWLIST DZ_MARKET_DATA_SNAPSHOT_MS
-    DZ_MARKET_DATA_THREADS DZ_MARKET_DATA_MAX_CONNS DZ_MARKET_DATA_WARM_TIMEOUT"
+    DZ_MARKET_DATA_THREADS DZ_MARKET_DATA_MAX_CONNS DZ_MARKET_DATA_WARM_TIMEOUT
+    DZ_MARKET_DATA_BASE_URL DZ_MARKET_DATA_DOCS_URL DZ_MARKET_DATA_ATTRIBUTION_URL"
   # The bridge reads each, so the generic check above covers them too; this fails by name.
   for v in $names; do bridge_env_vars | grep -qx "$v" || { echo "# src/main.rs has no $v"; false; }; done
   for s in "${SCRIPTS[@]}"; do
@@ -67,12 +68,14 @@ value_for() {
     ( common_env; export DZ_INSTALL_CLI=0 DZ_SUBSCRIPTION_REFRESH_SECS=0
       export DZ_MARKET_DATA_BIND=127.0.0.1:9100 DZ_MARKET_DATA_ALLOWLIST="$ALLOWLIST_FILE" \
         DZ_MARKET_DATA_SNAPSHOT_MS=500 DZ_MARKET_DATA_THREADS=4 DZ_MARKET_DATA_MAX_CONNS=128 \
-        DZ_MARKET_DATA_WARM_TIMEOUT=600
+        DZ_MARKET_DATA_WARM_TIMEOUT=600 DZ_MARKET_DATA_BASE_URL=https://md.example \
+        DZ_MARKET_DATA_DOCS_URL=https://docs.example/md DZ_MARKET_DATA_ATTRIBUTION_URL=https://a.example
       bash "$SCRIPTS_DIR/$s.sh" ) >"$out" 2>&1 || { echo "# $s exited $?"; sed 's/^/#   /' "$out"; false; }
     run_line="$(grep '^docker run ' "$DOCKER_LOG")"
     for want in DZ_MARKET_DATA_BIND=127.0.0.1:9100 DZ_MARKET_DATA_ALLOWLIST=$ALLOWLIST_FILE \
       DZ_MARKET_DATA_SNAPSHOT_MS=500 DZ_MARKET_DATA_THREADS=4 DZ_MARKET_DATA_MAX_CONNS=128 \
-      DZ_MARKET_DATA_WARM_TIMEOUT=600; do
+      DZ_MARKET_DATA_WARM_TIMEOUT=600 DZ_MARKET_DATA_BASE_URL=https://md.example \
+      DZ_MARKET_DATA_DOCS_URL=https://docs.example/md DZ_MARKET_DATA_ATTRIBUTION_URL=https://a.example; do
       [[ " $run_line " == *" -e $want "* ]] || { echo "# $s does not pass -e $want: $run_line"; false; }
     done
   done

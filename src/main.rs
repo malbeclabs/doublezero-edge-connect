@@ -396,6 +396,33 @@ struct Args {
     )]
     market_data_warm_timeout: u64,
 
+    /// The public base URL the market-data responses link from, such as `https://host`. Required
+    /// with `--market-data-bind`; an absolute `https` URL with no query. Links are built from it,
+    /// never from a request's `Host`.
+    #[arg(
+        long = "market-data-base-url",
+        env = "DZ_MARKET_DATA_BASE_URL",
+        default_value = ""
+    )]
+    market_data_base_url: String,
+
+    /// The market-data docs page, linked from every response and named in each problem's `type`.
+    /// Empty leaves the links out and makes each problem `type` `about:blank`.
+    #[arg(
+        long = "market-data-docs-url",
+        env = "DZ_MARKET_DATA_DOCS_URL",
+        default_value = ""
+    )]
+    market_data_docs_url: String,
+
+    /// The URL in each market-data response's `attribution`.
+    #[arg(
+        long = "market-data-attribution-url",
+        env = "DZ_MARKET_DATA_ATTRIBUTION_URL",
+        default_value = "https://doublezero.xyz"
+    )]
+    market_data_attribution_url: String,
+
     /// Seconds between path re-election samples for `Sticky` venues. Longer holds a slower path
     /// longer; shorter risks flapping authority, which re-baselines every consumer's book.
     #[arg(
@@ -557,6 +584,7 @@ fn profile_settings(args: &Args) -> profile::Settings<'_> {
         feed_registry_url: &args.feed_registry_url,
         feed_registry: &args.feed_registry,
         market_data_bind: &args.market_data_bind,
+        market_data_base_url: &args.market_data_base_url,
     }
 }
 
@@ -566,27 +594,44 @@ fn check_market_data_server(args: &Args, active: profile::Profile) -> Result<()>
     if args.market_data_bind.is_empty() {
         return Ok(());
     }
-    let mut refused = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
     if active != profile::Profile::MarketData {
         // Without it, the other surfaces run at their defaults beside the public server.
-        refused.push("it needs --profile market-data (DZ_PROFILE=market-data)");
+        refused.push("it needs --profile market-data (DZ_PROFILE=market-data)".into());
     }
     if !args.quote_map {
-        refused.push("it needs --quote-map (DZ_QUOTE_MAP=true): quotes are served from it");
+        refused.push("it needs --quote-map (DZ_QUOTE_MAP=true): quotes are served from it".into());
     }
     if args.market_data_allowlist.is_empty() {
-        refused.push("it needs --market-data-allowlist (DZ_MARKET_DATA_ALLOWLIST)");
+        refused.push("it needs --market-data-allowlist (DZ_MARKET_DATA_ALLOWLIST)".into());
     }
     if args.market_data_bind.parse::<SocketAddr>().is_err() {
-        refused.push("it is not a socket address such as 127.0.0.1:9100");
+        refused.push("it is not a socket address such as 127.0.0.1:9100".into());
     }
     if args.subscription_gating_disable {
         // Readiness needs a fresh `doublezero status` read, and with gating off there is none, so
         // the server would answer `503` for the life of the process.
         refused.push(
             "it cannot run with --subscription-gating-disable (DZ_SUBSCRIPTION_GATING_DISABLE): \
-             readiness needs the doublezero status reads that flag turns off",
+             readiness needs the doublezero status reads that flag turns off"
+                .into(),
         );
+    }
+    for (flag, url) in [
+        ("--market-data-base-url", &args.market_data_base_url),
+        ("--market-data-docs-url", &args.market_data_docs_url),
+        (
+            "--market-data-attribution-url",
+            &args.market_data_attribution_url,
+        ),
+    ] {
+        // Only the docs URL may be empty, meaning none is published yet.
+        if url.is_empty() && flag == "--market-data-docs-url" {
+            continue;
+        }
+        if let Err(why) = market_data::native::check_url(url) {
+            refused.push(format!("{flag} {url:?}: {why}"));
+        }
     }
     if refused.is_empty() {
         return Ok(());
@@ -596,6 +641,20 @@ fn check_market_data_server(args: &Args, active: profile::Profile) -> Result<()>
         args.market_data_bind,
         refused.join("\n  ")
     )
+}
+
+/// The links every market-data response is built with, from the URLs `check_market_data_server`
+/// has already checked.
+fn market_data_routes(args: &Args) -> market_data::routes::RouteConfig {
+    let docs = &args.market_data_docs_url;
+    market_data::routes::RouteConfig {
+        links: market_data::native::Links {
+            base: args.market_data_base_url.as_str().into(),
+            docs: (!docs.is_empty()).then(|| docs.as_str().into()),
+            attribution: args.market_data_attribution_url.as_str().into(),
+        },
+        ..Default::default()
+    }
 }
 
 /// How old the last good `doublezero status` read may be before the market-data server stops
@@ -1232,6 +1291,7 @@ async fn main() -> Result<()> {
         let server_cfg = market_data::server::ServerConfig {
             threads: args.market_data_threads as usize,
             max_conns: args.market_data_max_conns as usize,
+            routes: std::sync::Arc::new(market_data_routes(&args)),
             // Parsed by `check_market_data_server` already.
             ..market_data::server::ServerConfig::new(args.market_data_bind.parse()?)
         };
@@ -1294,6 +1354,7 @@ mod tests {
             ("--admin-bind", Some("")),
             ("--metrics-bind", Some("127.0.0.1:9090")),
             ("--feed-registry", Some("/r.json")),
+            ("--market-data-base-url", Some("https://md.example")),
         ]
     }
 
@@ -1434,6 +1495,10 @@ mod tests {
             ("market_data_bind", "DZ_MARKET_DATA_BIND", |v| {
                 set(v, "--market-data-bind", "0.0.0.0:9100")
             }),
+            ("market_data_base_url", "DZ_MARKET_DATA_BASE_URL", |v| {
+                set(v, "--market-data-bind", "127.0.0.1:9100");
+                v.retain(|(f, _)| *f != "--market-data-base-url");
+            }),
         ];
         let mut checked: Vec<&str> = REVIEWED_ARGS
             .iter()
@@ -1460,6 +1525,8 @@ mod tests {
             "--quote-map",
             "--market-data-allowlist",
             "/a.json",
+            "--market-data-base-url",
+            "https://md.example",
         ])
     }
 
@@ -1524,6 +1591,41 @@ mod tests {
                 "refresh {refresh}s"
             );
         }
+    }
+
+    #[test]
+    fn a_market_data_url_that_is_not_absolute_https_is_refused() {
+        for (flag, bad) in [
+            ("--market-data-base-url", "http://md.example"),
+            ("--market-data-docs-url", "https://docs.example/?x=1"),
+            ("--market-data-attribution-url", "doublezero.xyz"),
+            ("--market-data-attribution-url", ""),
+        ] {
+            let mut args = market_data_server();
+            match flag {
+                "--market-data-base-url" => args.market_data_base_url = bad.into(),
+                "--market-data-docs-url" => args.market_data_docs_url = bad.into(),
+                _ => args.market_data_attribution_url = bad.into(),
+            }
+            let why = server_refusal(&args, profile::Profile::MarketData);
+            assert!(why.contains(flag), "{why}");
+        }
+    }
+
+    #[test]
+    fn the_route_config_comes_from_the_url_flags() {
+        let args = Args::parse_from([
+            "x",
+            "--market-data-base-url",
+            "https://md.example",
+            "--market-data-docs-url",
+            "",
+        ]);
+        let links = market_data_routes(&args).links;
+        assert_eq!(&*links.base, "https://md.example");
+        // An empty docs URL is no docs URL, the one representation the bodies read.
+        assert_eq!(links.docs, None);
+        assert_eq!(&*links.attribution, "https://doublezero.xyz");
     }
 
     #[test]
