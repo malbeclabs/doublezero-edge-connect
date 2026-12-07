@@ -82,6 +82,11 @@ pub enum RegistryError {
         field: &'static str,
     },
     UnknownVenue(String),
+    /// A `category` outside `[a-z0-9-]+`, which a market-data instrument id cannot carry.
+    BadCategory {
+        venue: String,
+        category: String,
+    },
     /// A row declares a `source_id` the resolving `sources` table does not assign to its `venue` —
     /// unassigned, or assigned to another name.
     SourceIdMismatch {
@@ -226,6 +231,11 @@ impl std::fmt::Display for RegistryError {
             RegistryError::DuplicateSource { id, name } => {
                 write!(f, "source id {id} (`{name}`) is assigned twice")
             }
+            RegistryError::BadCategory { venue, category } => write!(
+                f,
+                "{venue}: category `{category}` is not `[a-z0-9-]+`; the market-data instrument \
+                 id `<source_id>:<category>:<channel>:<instrument_id>` could not carry it"
+            ),
             RegistryError::UnknownVenue(v) => write!(
                 f,
                 "venue `{v}` resolves to no Source ID; its messages would be dropped and its \
@@ -1140,6 +1150,15 @@ fn feed_from(
                 field,
             });
         }
+    }
+    // The category is a part of the market-data instrument id, whose parser refuses any other
+    // spelling, so a row the id cannot carry would publish links that do not resolve; a `:` would
+    // also make the id ambiguous.
+    if !crate::market_data::native::is_category(&row.category) {
+        return Err(RegistryError::BadCategory {
+            venue: row.venue.clone(),
+            category: row.category.clone(),
+        });
     }
     if !row.group.is_multicast() {
         return Err(RegistryError::NotMulticast {
@@ -2633,6 +2652,62 @@ mod tests {
             .await
             .expect("must degrade, not die");
         assert_fell_back(&loaded);
+    }
+
+    const BAD_CATEGORIES: [&str; 4] = ["HL-perps", "hl_perps", "hl:perps", "hl perps"];
+
+    fn with_category(category: &str) -> String {
+        doc_with(&SPORTS_ROW.replace(
+            r#""category":"sports""#,
+            &format!(r#""category":"{category}""#),
+        ))
+    }
+
+    /// The built-in document takes this path, so a bad category there is a build defect.
+    #[test]
+    fn a_category_an_id_cannot_carry_is_fatal() {
+        for bad in BAD_CATEGORIES {
+            let err = build(&with_category(bad), "test").err().expect(bad);
+            assert!(
+                matches!(&err, RegistryError::BadCategory { category, .. } if category == bad),
+                "{bad}: refused for the wrong reason: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_category_an_id_cannot_carry_in_a_file_is_fatal() {
+        let path =
+            std::env::temp_dir().join(format!("dz-registry-category-{}.json", std::process::id()));
+        for bad in BAD_CATEGORIES {
+            std::fs::write(&path, with_category(bad)).unwrap();
+            let err = load(Origin::File(path.clone())).await;
+            assert!(
+                matches!(err, Err(RegistryError::BadCategory { .. })),
+                "{bad}"
+            );
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn a_category_an_id_cannot_carry_from_a_url_falls_back() {
+        for bad in BAD_CATEGORIES {
+            let body: &'static str = Box::leak(with_category(bad).into_boxed_str());
+            let loaded = load(Origin::Url(serve(body).await))
+                .await
+                .expect("must degrade, not die");
+            assert_fell_back(&loaded);
+        }
+    }
+
+    #[test]
+    fn the_built_in_document_has_id_safe_categories() {
+        let loaded = load_built_in().expect("built-in loads");
+        assert!(loaded
+            .rows
+            .iter()
+            .all(|f| crate::market_data::native::is_category(f.category)));
     }
 
     #[test]
