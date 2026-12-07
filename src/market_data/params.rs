@@ -3,8 +3,8 @@
 //! A response may depend only on its cache key, so every rule here is a refusal, never a guess:
 //! keys outside the route's list, a key percent-encoded on the wire, a repeated key, an empty or
 //! over-long value and a non-canonical id are each refused, in that order, before the snapshot is
-//! read. An `id`, `cursor` or `symbol` percent-encoded on the wire is refused too: every encoding
-//! would be its own cache key and origin build. `client` is dropped first, whatever its form or count: the cache key leaves it out, so a
+//! read. A value percent-encoded on the wire is refused too: every encoding would be its own cache
+//! key and origin build. `client` is dropped first, whatever its form or count: the cache key leaves it out, so a
 //! refusal it caused would be served to every caller of the clean URL.
 
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use super::{native::NativeId, response::ProblemKind, snapshot::MarketDataSnapshot};
 use crate::market_data::server::Request;
 
-/// The longest value accepted, after percent-decoding: a 64-byte symbol with room for an id.
+/// The longest value accepted: a 64-byte symbol with room for an id.
 pub const MAX_VALUE_BYTES: usize = 128;
 /// How much of a refused key a problem echoes.
 const MAX_ECHOED_KEY_BYTES: usize = 64;
@@ -113,10 +113,6 @@ fn canonical(value: &str, key: &str) -> Result<NativeId, ParamError> {
 struct Checked<'a>(Vec<(&'a str, &'a str, &'a str)>);
 
 impl<'a> Checked<'a> {
-    fn get(&self, key: &str) -> Option<&'a str> {
-        self.0.iter().find(|(k, ..)| *k == key).map(|(_, v, _)| *v)
-    }
-
     /// The value, refused if it was percent-encoded on the wire.
     fn plain(&self, key: &str) -> Result<Option<&'a str>, ParamError> {
         match self.0.iter().find(|(k, ..)| *k == key) {
@@ -128,7 +124,7 @@ impl<'a> Checked<'a> {
     }
 
     fn required(&self, key: &str) -> Result<String, ParamError> {
-        self.get(key)
+        self.plain(key)?
             .map(str::to_owned)
             .ok_or_else(|| ParamError::new(ProblemKind::InvalidParameter, Some(key)))
     }
@@ -258,9 +254,6 @@ mod tests {
             quote_err(&at(MAX_VALUE_BYTES + 1)),
             named(InvalidParameter, "symbol")
         );
-        // Measured after decoding: `%41` is one byte.
-        let encoded = format!("venue={}&symbol=BTC", "%61".repeat(MAX_VALUE_BYTES));
-        assert!(parse_quote(&req(&encoded)).is_ok());
     }
 
     #[test]
@@ -375,15 +368,10 @@ mod tests {
     }
 
     #[test]
-    fn a_percent_encoded_venue_is_decoded() {
-        let p = parse_quote(&req("venue=%68yperliquid&symbol=A/B")).unwrap();
-        assert_eq!(p.venue, "hyperliquid");
-        assert_eq!(p.target, Target::Symbol("A/B".into()));
-    }
-
-    #[test]
-    fn a_percent_encoded_id_cursor_or_symbol_is_refused() {
+    fn a_percent_encoded_value_is_refused() {
         for (query, key) in [
+            ("venue=%68yperliquid&symbol=BTC", "venue"),
+            ("venue=hyperliquid%2D&symbol=BTC", "venue"),
             ("venue=hyperliquid&id=1%3Ahl-perps%3A0%3A42", "id"),
             ("venue=hyperliquid&id=1%3ahl-perps%3a0%3a42", "id"),
             ("venue=hyperliquid&id=%31:hl-perps:0:42", "id"),
@@ -392,15 +380,12 @@ mod tests {
         ] {
             assert_eq!(quote_err(query), named(InvalidParameter, key), "{query}");
         }
-        for query in [
-            "venue=hyperliquid&cursor=1%3Ahl-perps%3A0%3A42",
-            "venue=hyperliquid&cursor=1:hl-perps:0:4%32",
+        for (query, key) in [
+            ("venue=%68yperliquid", "venue"),
+            ("venue=hyperliquid&cursor=1%3Ahl-perps%3A0%3A42", "cursor"),
+            ("venue=hyperliquid&cursor=1:hl-perps:0:4%32", "cursor"),
         ] {
-            assert_eq!(
-                markets_err(query),
-                named(InvalidParameter, "cursor"),
-                "{query}"
-            );
+            assert_eq!(markets_err(query), named(InvalidParameter, key), "{query}");
         }
         let p = parse_quote(&req("venue=hyperliquid&id=1:hl-perps:0:42")).unwrap();
         assert!(matches!(p.target, Target::Id(_)));
