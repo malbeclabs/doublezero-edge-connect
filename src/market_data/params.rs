@@ -125,7 +125,6 @@ impl<'a> Checked<'a> {
 /// Rules 2 to 5, each over every pair before the next, so the first rule broken is the one
 /// reported whatever the order of the pairs.
 fn checked<'a>(req: &'a Request, allowed: &[&str]) -> Result<Checked<'a>, ParamError> {
-    // Each param is a non-empty `&`-separated segment of the raw query, in the same order.
     let raw_keys = req
         .raw_query
         .split('&')

@@ -173,7 +173,6 @@ pub fn check_market_data(s: &Settings) -> Vec<Violation> {
             q(s.market_data_bind),
             "set DZ_MARKET_DATA_BIND to a literal loopback address, e.g. 127.0.0.1:9100",
         ),
-        // Every link a response carries is built from it, never from the request.
         (
             !s.market_data_bind.is_empty() && s.market_data_base_url.is_empty(),
             "DZ_MARKET_DATA_BASE_URL",

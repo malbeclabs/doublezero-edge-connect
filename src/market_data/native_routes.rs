@@ -6,8 +6,7 @@
 //! is not ready never answers `unknown-venue` or `404`. Each handler maps its case to an
 //! [`Outcome`] and [`render`] alone picks the status, body and headers.
 //!
-//! The handlers read only the [`RequestCtx`]: the snapshot, the request time and the configured
-//! links. Nothing here takes an ingest lock or builds a [`SourceKey`] from request input.
+//! Nothing here takes an ingest lock or builds a [`SourceKey`] from request input.
 
 use std::sync::Arc;
 
@@ -105,7 +104,6 @@ pub fn quote<'a>(req: &Request, ctx: &'a RequestCtx) -> Outcome<'a> {
         Lookup::Retired(r) => Outcome::Retired(r),
         Lookup::Unknown { lists_complete } => Outcome::Unknown { lists_complete },
         // Unreachable: `check_venue` has passed, so the snapshot serves or retires the venue.
-        // Still answered truthfully rather than as a list that is filling.
         Lookup::UnknownVenue => {
             debug_assert!(false, "check_venue passed an unknown venue");
             Outcome::Refused(ParamError {
@@ -783,7 +781,6 @@ mod tests {
         let b = problem(&r, 503, "not-warm");
         assert_eq!(header(&r, "retry-after"), Some("7"));
         assert_eq!(b["retry_after_s"], 7);
-        // The same rule by id.
         problem(
             &by_id(&c, testing::VENUE, "1:hl-perps:2:5"),
             503,
@@ -875,7 +872,6 @@ mod tests {
         assert_eq!(ids.len(), 100);
         assert_eq!(ids[0], "1:hl-perps:0:1500");
         assert_eq!(page2["total"], 601);
-        // A cursor naming nothing listed pages from where it would sort.
         let gone = markets_page(
             &second,
             &format!("{MARKETS}?venue={BULK}&cursor=1:hl-perps:0:1499"),
