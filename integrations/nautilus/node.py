@@ -22,18 +22,19 @@ from nautilus_trader.model.data import TradeTick
 from nautilus_trader.model.enums import AggressorSide
 from nautilus_trader.model.identifiers import InstrumentId
 
-# Instrument, account type, and how stub.py prices that engine's BTCUSDT: a band, and its precision.
+# Instrument, account type, and how stub.py prices that engine's BTCUSDT: a band, then price and size precision.
 ENGINES = {
-    "usdsm": ("BTCUSDT-PERP.BINANCE", BinanceAccountType.USDT_FUTURES, (60_000, 70_000), 2),
-    "spot": ("BTCUSDT.BINANCE", BinanceAccountType.SPOT, (80_000, 90_000), 8),
+    "usdsm": ("BTCUSDT-PERP.BINANCE", BinanceAccountType.USDT_FUTURES, (60_000, 70_000), 2, 3),
+    "spot": ("BTCUSDT.BINANCE", BinanceAccountType.SPOT, (80_000, 90_000), 8, 8),
 }
 WANT = 20
 
 
 class Probe(Actor):
-    def __init__(self, instrument_id, band, precision, done):
+    def __init__(self, instrument_id, band, price_precision, size_precision, done):
         super().__init__()
-        self.instrument_id, self.band, self.precision, self.done = instrument_id, band, precision, done
+        self.instrument_id, self.band, self.done = instrument_id, band, done
+        self.price_precision, self.size_precision = price_precision, size_precision
         self.quotes, self.trades, self.problems = 0, [], []
 
     def on_start(self):
@@ -44,25 +45,27 @@ class Probe(Actor):
 
     def on_quote_tick(self, tick: QuoteTick):
         self.quotes += 1
-        self.check(tick, tick.bid_price)
+        self.check(tick, tick.bid_price, tick.bid_size)
+        self.check(tick, tick.ask_price, tick.ask_size)
         if not tick.bid_price < tick.ask_price:
             self.problems.append(f"crossed quote {tick}")
         self.finish_if_done()
 
     def on_trade_tick(self, tick: TradeTick):
         self.trades.append(tick)
-        self.check(tick, tick.price)
+        self.check(tick, tick.price, tick.size)
         side = AggressorSide.SELLER if int(tick.trade_id.value) % 4 == 0 else AggressorSide.BUYER
         if tick.aggressor_side != side:
             self.problems.append(f"{tick} has the wrong aggressor side")
         self.finish_if_done()
 
-    def check(self, tick, price):
+    def check(self, tick, price, size):
         low, high = self.band
         if not low < float(price) < high:
             self.problems.append(f"{tick} is outside {self.band}, so not this engine's")
-        if price.precision != self.precision:
-            self.problems.append(f"{tick} has precision {price.precision}, the feed declares {self.precision}")
+        for value, want in ((price, self.price_precision), (size, self.size_precision)):
+            if value.precision != want:
+                self.problems.append(f"{tick} has {value} at precision {value.precision}, the feed declares {want}")
 
     def finish_if_done(self):
         if self.problems or (self.quotes >= WANT and len(self.trades) >= WANT):
@@ -84,7 +87,7 @@ def main():
     parser.add_argument("--rest", required=True, help="stub.py's exchangeInfo, http://host:port")
     parser.add_argument("--timeout", type=float, default=60)
     args = parser.parse_args()
-    instrument, account_type, band, precision = ENGINES[args.engine]
+    instrument, account_type, band, price_precision, size_precision = ENGINES[args.engine]
     instrument_id = InstrumentId.from_str(instrument)
 
     client = BinanceDataClientConfig(
@@ -107,7 +110,7 @@ def main():
             stopping.append(True)
             node.stop()
 
-    probe = Probe(instrument_id, band, precision, stop)
+    probe = Probe(instrument_id, band, price_precision, size_precision, stop)
     node.trader.add_actor(probe)
     node.kernel.loop.call_later(args.timeout, stop)
     try:
