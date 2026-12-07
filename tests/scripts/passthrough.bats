@@ -90,9 +90,15 @@ value_for() {
   done
 }
 
-@test "a missing or shallow market-data allowlist stops the installer before any container starts (all scripts)" {
+@test "a missing, relative or shared-directory market-data allowlist stops the installer before any container starts (all scripts)" {
+  # Directories the allowlist shares: under SELinux the mount would relabel what is beside it.
+  local shared="$BATS_TEST_TMPDIR/shared" hidden="$BATS_TEST_TMPDIR/hidden"
+  mkdir -p "$shared" "$hidden/.ssh"
+  printf '{}' >"$shared/allowlist.json"; : >"$shared/other"
+  printf '{}' >"$hidden/allowlist.json"
   for s in "${SCRIPTS[@]}"; do
-    for bad in "$BATS_TEST_TMPDIR/market-data/missing.json" /allowlist.json relative/allowlist.json; do
+    for bad in "$BATS_TEST_TMPDIR/market-data/missing.json" relative/allowlist.json \
+      "$shared/allowlist.json" "$hidden/allowlist.json"; do
       : >"$DOCKER_LOG"
       local out="$BATS_TEST_TMPDIR/$s.out"
       if ( common_env; export DZ_INSTALL_CLI=0 DZ_MARKET_DATA_ALLOWLIST="$bad"
