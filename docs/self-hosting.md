@@ -44,7 +44,9 @@ can be passed with `-e`. The WebSocket listens on the host's loopback, `127.0.0.
 For a long-lived, detached deployment, cap the container log on disk so it can't fill the host, and
 raise the stop timeout so `docker stop` doesn't `SIGKILL` the entrypoint mid-`doublezero disconnect`
 (docker's default is 10s; releasing the tunnel and its onchain session can take longer). The
-installer's `docker run` does both for you, but a by-hand run should add them too:
+installer's `docker run` does both for you, but a by-hand run should add them too. A stop that
+disconnected a live session is reconnected when the same container starts again, a host reboot
+included; a removed container is not:
 
 ```bash
 docker run -d --restart unless-stopped --network host --cap-add NET_ADMIN --device /dev/net/tun \

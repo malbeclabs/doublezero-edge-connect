@@ -181,6 +181,9 @@ sudo docker exec -it doublezero-edge-connect doublezero latency  # device latenc
 sudo docker stop doublezero-edge-connect && sudo docker rm doublezero-edge-connect  # disconnect & remove
 ```
 
+A `docker stop` disconnects from DoubleZero, and starting the same container again, a host reboot
+included, reconnects it.
+
 Ran the one-liner and see no data? Start with `doublezero-edge diagnose` — it answers even when the
 tunnel is down, needs neither root nor the container name, and tells you which of the three
 `docker exec` reads above is worth running. See

@@ -93,15 +93,21 @@ value_for() {
   done
 }
 
-@test "a missing, relative or shared-directory market-data allowlist stops the installer before any container starts (all scripts)" {
+@test "a missing, relative, symlinked or shared-directory market-data allowlist stops the installer before any container starts (all scripts)" {
   # Directories the allowlist shares: under SELinux the mount would relabel what is beside it.
   local shared="$BATS_TEST_TMPDIR/shared" hidden="$BATS_TEST_TMPDIR/hidden"
   mkdir -p "$shared" "$hidden/.ssh"
   printf '{}' >"$shared/allowlist.json"; : >"$shared/other"
   printf '{}' >"$hidden/allowlist.json"
+  # A symlinked directory: Docker mounts (and relabels) its target, which holds .ssh.
+  ln -s "$hidden" "$BATS_TEST_TMPDIR/linked"
+  # A symlinked allowlist: its target is outside the mounted directory.
+  mkdir -p "$BATS_TEST_TMPDIR/symfile"
+  ln -s "$ALLOWLIST_FILE" "$BATS_TEST_TMPDIR/symfile/allowlist.json"
   for s in "${SCRIPTS[@]}"; do
     for bad in "$BATS_TEST_TMPDIR/market-data/missing.json" relative/allowlist.json \
-      "$shared/allowlist.json" "$hidden/allowlist.json"; do
+      "$shared/allowlist.json" "$hidden/allowlist.json" "$BATS_TEST_TMPDIR/linked/allowlist.json" \
+      "$BATS_TEST_TMPDIR/symfile/allowlist.json"; do
       : >"$DOCKER_LOG"
       local out="$BATS_TEST_TMPDIR/$s.out"
       if ( common_env; export DZ_INSTALL_CLI=0 DZ_MARKET_DATA_ALLOWLIST="$bad"

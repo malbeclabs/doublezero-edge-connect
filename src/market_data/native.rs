@@ -3,7 +3,8 @@
 //!
 //! Nothing here reads a store or takes a lock: the caller hands in what one instrument (or one
 //! page) holds and gets JSON back. A field with no source is `null` or left out, never `0`.
-//! Prices and sizes are decimal strings at the instrument's exponent; times are RFC 3339 UTC with
+//! Prices and sizes are decimal strings at the exponent the value was published with (the
+//! instrument's, where the value carries no wire integers); times are RFC 3339 UTC with
 //! nanoseconds.
 
 use std::{fmt::Write as _, sync::Arc};
@@ -14,7 +15,7 @@ use serde_json::{json, Map, Value};
 use super::response::{Freshness as Status, Problem, ProblemKind};
 use crate::{
     ingest::quote_map::{Bbo, QuoteSource, TradeEntry},
-    model::Side,
+    model::{QuoteWire, Side, TradeWire},
 };
 
 /// One catalog entry named by its full key, `<source_id>:<category>:<channel>:<instrument_id>`.
@@ -170,6 +171,24 @@ pub fn decimal(value: f64, exponent: i8) -> String {
     format!("{value:.decimals$}")
 }
 
+/// `mantissa x 10^exponent` as a fixed-point decimal string at `exponent`'s precision, by integer
+/// arithmetic: exact at any number of significant digits, where [`decimal`]'s `f64` rounds past
+/// about 15. Formats every value `decimal` renders exactly the same way, so trailing zeros are kept:
+/// the string carries the instrument's declared precision.
+pub fn wire_decimal(mantissa: i128, exponent: i8) -> String {
+    if exponent >= 0 {
+        return match mantissa {
+            0 => "0".into(),
+            m => format!("{m}{}", "0".repeat(exponent.unsigned_abs().into())),
+        };
+    }
+    let dp = usize::from(exponent.unsigned_abs());
+    let digits = format!("{:0>width$}", mantissa.unsigned_abs(), width = dp + 1);
+    let (int, frac) = digits.split_at(digits.len() - dp);
+    let sign = if mantissa < 0 { "-" } else { "" };
+    format!("{sign}{int}.{frac}")
+}
+
 /// Nanoseconds since the Unix epoch as RFC 3339 UTC, always with nine fractional digits.
 pub fn rfc3339_ns(ns: u64) -> String {
     let secs = ns / 1_000_000_000;
@@ -306,20 +325,31 @@ pub fn quote_body(
     freshness: &FreshnessReport,
     links: &Links,
 ) -> Value {
-    let level = |side: Option<(f64, f64)>| {
-        side.map(|(price, size)| {
-            json!({
-                "price": decimal(price, inst.price_exponent),
-                "size": decimal(size, inst.qty_exponent),
+    // A side with size has a non-zero wire size from every input that carries the integers, so a
+    // zero one means there are none. Not `== QuoteWire::default()`: the public inputs set `channel`.
+    let level =
+        |side: Option<(f64, f64)>, wire: Option<&QuoteWire>, raw: fn(&QuoteWire) -> (i64, u64)| {
+            side.map(|(price, size)| {
+                let exact = wire.map(|w| (w, raw(w))).filter(|(_, (_, qty))| *qty != 0);
+                let (price, size) = match exact {
+                    Some((w, (p, q))) => (
+                        wire_decimal(p.into(), w.price_exponent),
+                        wire_decimal(q.into(), w.qty_exponent),
+                    ),
+                    None => (
+                        decimal(price, inst.price_exponent),
+                        decimal(size, inst.qty_exponent),
+                    ),
+                };
+                json!({ "price": price, "size": size })
             })
-        })
-    };
+        };
     // A value with neither side is no value: nothing to date or attribute.
     let quote = quote.filter(|(q, _)| q.bid.is_some() || q.ask.is_some());
     let quote_json = match quote {
         Some((q, source_ts_ns)) => json!({
-            "bid": level(q.bid),
-            "ask": level(q.ask),
+            "bid": level(q.bid, q.wire.as_ref(), |w| (w.bid_price, w.bid_qty)),
+            "ask": level(q.ask, q.wire.as_ref(), |w| (w.ask_price, w.ask_qty)),
             "as_of": opt_time(q.as_of_ns),
             "source_time": opt_time(source_ts_ns),
             "source": source_name(q.source),
@@ -335,9 +365,21 @@ pub fn quote_body(
         }),
     };
     let last_trade = trade.map(|t| {
+        let w = &t.wire;
+        let (price, size) = if *w == TradeWire::default() {
+            (
+                decimal(t.price, inst.price_exponent),
+                decimal(t.size, inst.qty_exponent),
+            )
+        } else {
+            (
+                wire_decimal(w.price.into(), w.price_exponent),
+                wire_decimal(w.qty.into(), w.qty_exponent),
+            )
+        };
         json!({
-            "price": decimal(t.price, inst.price_exponent),
-            "size": decimal(t.size, inst.qty_exponent),
+            "price": price,
+            "size": size,
             "side": match t.side {
                 Side::Buy => Some("buy"),
                 Side::Sell => Some("sell"),
@@ -484,6 +526,7 @@ mod tests {
             ask,
             source: QuoteSource::Tob,
             as_of_ns: 1_795_010_587_120_451_022,
+            wire: None,
         }
     }
 
@@ -495,6 +538,7 @@ mod tests {
             trade_id: 7,
             source_ts_ns: 1_795_010_586_900_000_000,
             as_of_ns: 1_795_010_586_902_114_377,
+            wire: TradeWire::default(),
         }
     }
 
@@ -589,6 +633,131 @@ mod tests {
         assert_eq!(decimal(97012.0, -1), "97012.0");
         assert_eq!(decimal(5.0, 2), "5");
         assert_eq!(decimal(1.0, i8::MIN), format!("1.{}", "0".repeat(128)));
+    }
+
+    /// Past about 15 significant digits an `f64` cannot hold the value, so its last digit is wrong.
+    #[test]
+    fn wire_decimal_is_exact_past_f64() {
+        let scaled = |m: i64, e: i8| crate::ingest::codec_common::apply_exponent(m, e);
+        // 16 and 17 significant digits.
+        assert_eq!(wire_decimal(1_234_567_890_123_457, -8), "12345678.90123457");
+        assert_eq!(
+            wire_decimal(12_345_678_901_234_567, -8),
+            "123456789.01234567"
+        );
+        assert_ne!(
+            decimal(scaled(12_345_678_901_234_567, -8), -8),
+            "123456789.01234567"
+        );
+        assert_eq!(wire_decimal(u64::MAX.into(), -8), "184467440737.09551615");
+        assert_eq!(wire_decimal(i64::MIN.into(), -2), "-92233720368547758.08");
+    }
+
+    #[test]
+    fn wire_decimal_exponent_extremes() {
+        assert_eq!(wire_decimal(1, i8::MIN), format!("0.{}1", "0".repeat(127)));
+        assert_eq!(wire_decimal(1, i8::MAX), format!("1{}", "0".repeat(127)));
+        assert_eq!(wire_decimal(0, i8::MIN), format!("0.{}", "0".repeat(128)));
+        assert_eq!(wire_decimal(0, i8::MAX), "0");
+    }
+
+    /// The wire's prices are signed, so a negative value renders with its sign.
+    #[test]
+    fn wire_decimal_zero_and_negative() {
+        assert_eq!(wire_decimal(0, -3), "0.000");
+        assert_eq!(wire_decimal(0, 0), "0");
+        assert_eq!(wire_decimal(-15, -1), "-1.5");
+        assert_eq!(wire_decimal(-5, -3), "-0.005");
+        assert_eq!(wire_decimal(-12, 2), "-1200");
+    }
+
+    /// Wherever the `f64` holds the value exactly, the two renderers agree, so switching a field to
+    /// the wire integers changes no output it already rendered correctly.
+    #[test]
+    fn wire_decimal_matches_decimal_where_f64_is_exact() {
+        let scaled = |m: i64, e: i8| crate::ingest::codec_common::apply_exponent(m, e);
+        // The largest value in the Hyperliquid market-by-order capture: 15 digits at -8.
+        assert_eq!(wire_decimal(111_013_600_000_000, -8), "1110136.00000000");
+        for m in [
+            0,
+            1,
+            5,
+            9,
+            10,
+            182,
+            970_120,
+            -15,
+            123_456_789,
+            111_013_600_000_000,
+        ] {
+            for e in -12..=4 {
+                assert_eq!(
+                    wire_decimal(m.into(), e),
+                    decimal(scaled(m, e), e),
+                    "{m}e{e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quote_body_renders_the_wire_integers() {
+        let mut q = bbo(Some((0.0, 1.0)), Some((0.0, 2.0)));
+        q.wire = Some(QuoteWire {
+            channel: 0,
+            bid_price: 12_345_678_901_234_567,
+            bid_qty: 100,
+            ask_price: 12_345_678_901_234_568,
+            ask_qty: 200,
+            price_exponent: -8,
+            qty_exponent: -2,
+        });
+        let mut t = trade(Side::Buy);
+        t.wire = TradeWire {
+            price: 1_234_567_890_123_457,
+            qty: 1,
+            price_exponent: -8,
+            qty_exponent: -2,
+        };
+        let body = quote_body(
+            "hyperliquid",
+            &inst("BTC", 3),
+            Some((&q, 0)),
+            Some(&t),
+            &live(),
+            &links(),
+        );
+        assert_eq!(
+            body["quote"]["bid"],
+            json!({ "price": "123456789.01234567", "size": "1.00" })
+        );
+        assert_eq!(
+            body["quote"]["ask"],
+            json!({ "price": "123456789.01234568", "size": "2.00" })
+        );
+        assert_eq!(body["last_trade"]["price"], "12345678.90123457");
+        assert_eq!(body["last_trade"]["size"], "0.01");
+    }
+
+    /// A side whose wire size is zero, or a trade with no wire integers at all, came from an input
+    /// that has none, and renders from the scaled values at the instrument's exponent.
+    #[test]
+    fn quote_body_without_wire_integers_renders_the_scaled_values() {
+        let mut q = bbo(Some((97012.0, 1.82)), None);
+        q.wire = Some(QuoteWire::default());
+        let body = quote_body(
+            "hyperliquid",
+            &inst("BTC", 3),
+            Some((&q, 0)),
+            Some(&trade(Side::Buy)),
+            &live(),
+            &links(),
+        );
+        assert_eq!(
+            body["quote"]["bid"],
+            json!({ "price": "97012.0", "size": "1.82" })
+        );
+        assert_eq!(body["last_trade"]["price"], "97012.0");
     }
 
     #[test]
