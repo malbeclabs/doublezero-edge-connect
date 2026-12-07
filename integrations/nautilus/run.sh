@@ -24,7 +24,7 @@ finish() {
 }
 trap finish EXIT
 
-"$bin" --feed-registry "$here/registry.json" --feed-registry-url "" --iface "${iface:-0.0.0.0}" \
+RUST_LOG=info "$bin" --feed-registry "$here/registry.json" --feed-registry-url "" --iface "${iface:-0.0.0.0}" \
   --subscription-gating-disable --binance-ws-bind "$sink" \
   --ws-bind "" --hl-ws-bind "" --kalshi-ws-bind "" --api-bind "" --admin-bind "" \
   > "$logs/bridge.log" 2>&1 &
@@ -42,6 +42,6 @@ until [ "$(grep -c "DZ Edge multicast receiver bound" "$logs/bridge.log")" -ge 2
 done
 
 for engine in usdsm spot; do
-  timeout 120 python3 "$here/node.py" "$engine" --sink "ws://$sink" --rest "http://$rest" > "$logs/node-$engine.log" 2>&1
+  timeout -k 10 120 python3 "$here/node.py" "$engine" --sink "ws://$sink" --rest "http://$rest" > "$logs/node-$engine.log" 2>&1
   tail -n 1 "$logs/node-$engine.log"
 done
