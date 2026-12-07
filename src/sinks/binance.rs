@@ -47,6 +47,7 @@ use super::{
 };
 use crate::{
     ingest::sources::{BINANCE_SPOT_SOURCE_ID, BINANCE_USDSM_SOURCE_ID},
+    market_data::native::wire_decimal,
     metrics::metrics,
     model::{FeedMessage, NormalizedQuote, NormalizedTrade, QuoteWire, Side, TradeWire},
 };
@@ -344,31 +345,16 @@ fn control(frame: &str, subs: &mut Subs) -> Vec<WsMessage> {
 
 // --- the wire shapes ---
 
-/// A wire integer at its exponent, trailing zeros kept: the instrument's declared precision, as
-/// Binance formats it. Nautilus's Python client takes precision from the string: its `QuoteTick`
-/// refuses a bid and ask of different precision, and its risk engine an order more precise than the
-/// instrument.
-fn fixed(mantissa: i128, exponent: i8) -> String {
-    if exponent >= 0 {
-        return match mantissa {
-            0 => "0".into(),
-            m => format!("{m}{}", "0".repeat(exponent.unsigned_abs().into())),
-        };
-    }
-    let dp = usize::from(exponent.unsigned_abs());
-    let digits = format!("{:0>width$}", mantissa.unsigned_abs(), width = dp + 1);
-    let (int, frac) = digits.split_at(digits.len() - dp);
-    let sign = if mantissa < 0 { "-" } else { "" };
-    format!("{sign}{int}.{frac}")
-}
-
 /// A value from an input with no wire integers, none of them Binance's today, at Binance's finest
 /// precision.
 fn unscaled(v: f64) -> String {
     format!("{v:.8}")
 }
 
-/// Bid price, bid size, ask price and ask size.
+/// Bid price, bid size, ask price and ask size, at the instrument's declared precision as Binance
+/// formats it: Nautilus's Python client takes precision from the string, its `QuoteTick` refuses a
+/// bid and ask of different precision, and its risk engine an order more precise than the
+/// instrument.
 fn quote_values(q: &NormalizedQuote) -> [String; 4] {
     let (w, scaled) = (&q.wire, [q.bid, q.bid_size, q.ask, q.ask_size]);
     // An all-zero wire is also a real empty book at integer precision, so only values it could not
@@ -377,10 +363,10 @@ fn quote_values(q: &NormalizedQuote) -> [String; 4] {
         return scaled.map(unscaled);
     }
     [
-        fixed(w.bid_price.into(), w.price_exponent),
-        fixed(w.bid_qty.into(), w.qty_exponent),
-        fixed(w.ask_price.into(), w.price_exponent),
-        fixed(w.ask_qty.into(), w.qty_exponent),
+        wire_decimal(w.bid_price.into(), w.price_exponent),
+        wire_decimal(w.bid_qty.into(), w.qty_exponent),
+        wire_decimal(w.ask_price.into(), w.price_exponent),
+        wire_decimal(w.ask_qty.into(), w.qty_exponent),
     ]
 }
 
@@ -391,8 +377,8 @@ fn trade_values(t: &NormalizedTrade) -> [String; 2] {
         return scaled.map(unscaled);
     }
     [
-        fixed(w.price.into(), w.price_exponent),
-        fixed(w.qty.into(), w.qty_exponent),
+        wire_decimal(w.price.into(), w.price_exponent),
+        wire_decimal(w.qty.into(), w.qty_exponent),
     ]
 }
 
@@ -1349,12 +1335,12 @@ mod tests {
 
     #[test]
     fn wire_integers_render_at_their_exponent() {
-        assert_eq!(fixed(5, -3), "0.005");
-        assert_eq!(fixed(0, -3), "0.000");
-        assert_eq!(fixed(-15, -1), "-1.5");
-        assert_eq!(fixed(12, 2), "1200");
-        assert_eq!(fixed(5, 0), "5");
-        assert_eq!(fixed(0, 2), "0");
+        assert_eq!(wire_decimal(5, -3), "0.005");
+        assert_eq!(wire_decimal(0, -3), "0.000");
+        assert_eq!(wire_decimal(-15, -1), "-1.5");
+        assert_eq!(wire_decimal(12, 2), "1200");
+        assert_eq!(wire_decimal(5, 0), "5");
+        assert_eq!(wire_decimal(0, 2), "0");
     }
 
     /// Past ~15 significant digits the scaled `f64` rounds; the wire integer does not.

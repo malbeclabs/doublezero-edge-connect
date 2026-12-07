@@ -5135,6 +5135,7 @@ mod tests {
                     source_ts_ns: 0,
                     venue_update_id: 0,
                     as_of_ns: 1,
+                    wire: Default::default(),
                 }),
                 trade: None,
             },

@@ -2263,6 +2263,7 @@ mod tests {
                 source_ts_ns: 0,
                 venue_update_id: 0,
                 as_of_ns: 1,
+                wire: Default::default(),
             }),
             trade: Some(crate::ingest::quote_map::TradeEntry {
                 price: 0.5,
@@ -2271,6 +2272,7 @@ mod tests {
                 trade_id: 1,
                 source_ts_ns: 0,
                 as_of_ns: 1,
+                wire: Default::default(),
             }),
         };
         crate::model::lock(&map).insert(key.clone(), entry);
