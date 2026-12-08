@@ -85,6 +85,7 @@ pub enum RegistryError {
     /// A `category` outside `[a-z0-9-]+`, which a market-data instrument id cannot carry.
     BadCategory {
         venue: String,
+        code: String,
         category: String,
     },
     /// A row declares a `source_id` the resolving `sources` table does not assign to its `venue` —
@@ -231,10 +232,15 @@ impl std::fmt::Display for RegistryError {
             RegistryError::DuplicateSource { id, name } => {
                 write!(f, "source id {id} (`{name}`) is assigned twice")
             }
-            RegistryError::BadCategory { venue, category } => write!(
+            RegistryError::BadCategory {
+                venue,
+                code,
+                category,
+            } => write!(
                 f,
-                "{venue}: category `{category}` is not `[a-z0-9-]+`; the market-data instrument \
-                 id `<source_id>:<category>:<channel>:<instrument_id>` could not carry it"
+                "{venue} row `{code}`: category `{category}` is not `[a-z0-9-]+`, so the \
+                 market-data instrument id `<source_id>:<category>:<channel>:<instrument_id>` \
+                 could not carry it; use lowercase letters, digits and `-`"
             ),
             RegistryError::UnknownVenue(v) => write!(
                 f,
@@ -1163,6 +1169,7 @@ fn feed_from(
     if !is_category(&row.category) {
         return Err(RegistryError::BadCategory {
             venue: row.venue.clone(),
+            code: row.code.clone(),
             category: row.category.clone(),
         });
     }
@@ -2677,6 +2684,12 @@ mod tests {
             assert!(
                 matches!(&err, RegistryError::BadCategory { category, .. } if category == bad),
                 "{bad}: refused for the wrong reason: {err}"
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains("row `c`")
+                    && message.contains("use lowercase letters, digits and `-`"),
+                "{message}"
             );
         }
     }
