@@ -9,8 +9,8 @@
 //!
 //! - **A0**: ingest alone.
 //! - **A**: ingest and the builder.
-//! - **B**: ingest, the builder, and keep-alive clients on their own threads asking the lookup
-//!   route and `/readyz` for random instruments as fast as they are answered.
+//! - **B**: ingest, the builder, and keep-alive clients on their own threads asking `/v1/quote`
+//!   and `/readyz` for random instruments as fast as they are answered.
 //!
 //! The builder cannot be stopped while the server holds a reader, so every A0 runs first, then
 //! every A, then every B; each comparison is between phases at one rate.
@@ -294,7 +294,11 @@ impl Publisher {
         let dst: socket2::SockAddr = SocketAddrV4::new(group, port).into();
         // A full send buffer is the sender's problem, not the receiver's: retry until it fits.
         while let Err(e) = self.sock.send_to(&d, &dst) {
-            assert_eq!(e.raw_os_error(), Some(libc_enobufs()), "send: {e}");
+            assert_eq!(
+                e.raw_os_error(),
+                Some(nix::errno::Errno::ENOBUFS as i32),
+                "send: {e}"
+            );
             thread::yield_now();
         }
     }
@@ -368,11 +372,6 @@ impl Publisher {
         }
         sent
     }
-}
-
-/// `ENOBUFS`, which Linux returns from `sendto` on a full socket buffer.
-fn libc_enobufs() -> i32 {
-    105
 }
 
 // ---- Measurements. ----
@@ -461,7 +460,7 @@ fn percentile_f(sorted: &[f64], p: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
 }
 
-/// One keep-alive client: lookups for random instruments, and every eighth request `/readyz`,
+/// One keep-alive client: quotes for random instruments, and every eighth request `/readyz`,
 /// until `stop`. Counts each answer by status.
 fn flood(
     addr: SocketAddr,
@@ -488,10 +487,7 @@ fn flood(
                 "/readyz".to_string()
             } else {
                 let id = 1 + (rng % INSTRUMENTS as u64) as u32;
-                format!(
-                    "/_market_data/lookup?venue={VENUE_ID}&symbol={}",
-                    symbol(id)
-                )
+                format!("/v1/quote?venue={VENUE_ID}&symbol={}", symbol(id))
             };
             n += 1;
             let req = format!("GET {path} HTTP/1.1\r\nHost: load\r\n\r\n");
@@ -787,7 +783,7 @@ fn ingest_keeps_up_under_an_http_flood() {
         run_phase("A0", rate, &mut publisher, None);
     }
 
-    // The builder, with the host marked connected so the warm-up can finish and lookups answer.
+    // The builder, with the host marked connected so the warm-up can finish and quotes answer.
     testing::connect(&link, &[TOB_CODE, MBP_CODE]);
     let (allowlist, allowlist_mtime) =
         build::load_allowlist(&allowlist_path, feeds::feeds()).expect("load the test allowlist");
@@ -927,7 +923,7 @@ fn ingest_keeps_up_under_an_http_flood() {
                 p.name, p.rate, p.delays, p.lagged
             ));
         }
-        // B measures a flood of successful lookups, not of errors or of nothing.
+        // B measures a flood of successful quotes, not of errors or of nothing.
         if p.name == "B" {
             let ok = p.statuses.get(&200).copied().unwrap_or(0);
             let all: u64 = p.statuses.values().sum();
@@ -1009,8 +1005,10 @@ fn allowlist_document() -> String {
         r#"{{
   "version": 1,
   "feeds": [
-    {{ "code": "{TOB_CODE}", "venue": "{VENUE_ID}", "threshold_ms": 5000, "status": "active" }},
-    {{ "code": "{MBP_CODE}", "venue": "{VENUE_ID}", "threshold_ms": 5000, "status": "active" }}
+    {{ "code": "{TOB_CODE}", "venue": "{VENUE_ID}", "quote_currency": "USD",
+       "threshold_ms": 5000, "status": "active" }},
+    {{ "code": "{MBP_CODE}", "venue": "{VENUE_ID}", "quote_currency": "USD",
+       "threshold_ms": 5000, "status": "active" }}
   ]
 }}"#
     )
