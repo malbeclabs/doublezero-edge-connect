@@ -1187,8 +1187,6 @@ mod tests {
 
     #[test]
     fn a_served_entry_needs_a_quote_currency() {
-        // The builder serves nothing on a scope without one, so the venue would be listed with
-        // every quote a 404.
         for status in [
             r#""status": "active""#,
             r#""status": "halted""#,
