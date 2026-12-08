@@ -1086,21 +1086,25 @@ mod tests {
     }
 
     #[test]
-    fn links_are_absolute_and_encoded() {
+    fn links_are_absolute_and_carry_symbols_raw() {
         let mut l = links();
         l.base = "https://md.example/".into();
         assert_eq!(
             l.quote_by_symbol("hyperliquid", "xyz:TSLA/USD.1"),
             "https://md.example/v1/quote?venue=hyperliquid&symbol=xyz:TSLA/USD.1"
         );
-        for symbol in ["xyz:TSLA/USD.1", "A&B=C+D E", "é%#?"] {
-            let url = l.quote_by_symbol("hyperliquid", symbol);
-            let query = url
-                .strip_prefix("https://md.example/v1/quote?venue=hyperliquid&symbol=")
-                .unwrap_or_else(|| panic!("{url}"));
-            assert!(query.bytes().all(|b| b.is_ascii_alphanumeric()
-                || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'/' | b'%')));
-            assert_eq!(decode(query), symbol);
+        // Only clean symbols are linked, and the routes refuse an encoded value, so each goes raw.
+        for symbol in [
+            "xyz:TSLA/USD.1",
+            "KXBTCD-25NOV1817-T95000",
+            "PURR/USDC",
+            "A.B_C",
+        ] {
+            assert!(crate::symbol::verdict(symbol).is_clean(), "{symbol}");
+            assert_eq!(
+                l.quote_by_symbol("hyperliquid", symbol),
+                format!("https://md.example/v1/quote?venue=hyperliquid&symbol={symbol}")
+            );
         }
     }
 
