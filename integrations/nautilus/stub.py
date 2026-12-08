@@ -19,12 +19,15 @@ DEFINITION, QUOTE, TRADE, MANIFEST = 0x02, 0x03, 0x04, 0x07
 BUY, SELL = 1, 2
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-# Both engines list BTCUSDT, at prices far apart, so a quote served from the wrong engine shows.
+# Both engines list BTCUSDT, at prices far apart, so a quote served from the wrong engine shows. Spot's
+# quotes are spotp's: a Venue Update ID and no Source Timestamp.
 ENGINES = {
     "usdsm": {"group": "233.84.178.23", "source_id": 6, "asset_class": 5, "price_exp": -2, "qty_exp": -3,
-              "tick": 10, "bid": 6_182_540, "qty": 5_512, "exchange_info": "/fapi/v1/exchangeInfo"},
-    "spot": {"group": "233.84.178.31", "source_id": 8, "asset_class": 0, "price_exp": -8, "qty_exp": -8,
-             "tick": 1_000_000, "bid": 8_278_338_000_000, "qty": 8_000, "exchange_info": "/api/v3/exchangeInfo"},
+              "tick": 10, "bid": 6_182_540, "qty": 5_512, "exchange_info": "/fapi/v1/exchangeInfo",
+              "update_ids": False},
+    "spot": {"group": "233.84.178.35", "source_id": 10, "asset_class": 0, "price_exp": -8, "qty_exp": -8,
+             "tick": 1_000_000, "bid": 8_278_338_000_000, "qty": 8_000, "exchange_info": "/api/v3/exchangeInfo",
+             "update_ids": True},
 }
 MKTDATA, REFDATA = 30001, 30002
 INSTRUMENT_ID, SYMBOL = 1, b"BTCUSDT"
@@ -50,11 +53,12 @@ def definition(engine):
         engine["asset_class"], engine["price_exp"], engine["qty_exp"], engine["tick"], 1))
 
 
-def quote(engine, bid):
+def quote(engine, bid, update_id):
     ask = bid + engine["tick"]
+    source_ts, update_id = (0, update_id) if engine["update_ids"] else (time.time_ns(), 0)
     return message(QUOTE, struct.pack(
-        "<IHBxQqQqQHHI", INSTRUMENT_ID, engine["source_id"], 0, time.time_ns(),
-        bid, engine["qty"], ask, engine["qty"] * 2, 1, 1, 0))
+        "<IHBxQqQqQHHI", INSTRUMENT_ID, engine["source_id"], 0, source_ts,
+        bid, engine["qty"], ask, engine["qty"] * 2, 1, 1, update_id))
 
 
 def trade(engine, price, trade_id, side):
@@ -83,7 +87,7 @@ def publish(iface):
             if tick % 10 == 0:
                 send(name, REFDATA, [manifest(), definition(engine)])
             bid = engine["bid"] + (tick % 20) * engine["tick"]
-            messages = [quote(engine, bid)]
+            messages = [quote(engine, bid, tick + 1)]
             if tick % 2 == 0:
                 trade_id = 1_000_000 + tick
                 # node.py checks this rule: a sell on every id divisible by 4, otherwise a buy.

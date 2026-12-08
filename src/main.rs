@@ -1919,7 +1919,7 @@ mod tests {
         codes.sort_unstable();
         assert_eq!(
             codes,
-            vec!["edge-binance-spot-tob", "edge-binance-usdsm-tob"]
+            vec!["edge-binance-spotp-tob", "edge-binance-usdsm-tob"]
         );
         assert!(sel
             .iter()

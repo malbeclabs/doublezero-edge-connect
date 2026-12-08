@@ -1075,11 +1075,11 @@ mod tests {
 
     #[test]
     fn one_venue_id_on_two_declared_source_ids_is_refused() {
-        // Binance's USD-M and spot rows share the name and declare Source IDs 6 and 8.
+        // Binance's USD-M and spot rows share the name and declare Source IDs 6 and 10.
         let e = err(r#"{ "version": 1, "feeds": [
             { "code": "edge-binance-usdsm-tob", "venue": "binance", "threshold_ms": 5000,
               "status": "active" },
-            { "code": "edge-binance-spot-tob", "venue": "binance", "threshold_ms": 5000,
+            { "code": "edge-binance-spotp-tob", "venue": "binance", "threshold_ms": 5000,
               "status": "active" } ] }"#);
         assert!(
             matches!(e, AllowlistError::SharedVenueId { .. }),
@@ -1118,13 +1118,13 @@ mod tests {
             source_id: None,
             ..*reg()
                 .iter()
-                .find(|f| f.code == "edge-binance-spot-tob")
+                .find(|f| f.code == "edge-binance-spotp-tob")
                 .unwrap()
         };
         let doc = r#"{ "version": 1, "feeds": [
             { "code": "edge-binance-usdsm-tob", "venue": "binance", "threshold_ms": 5000,
               "status": "active" },
-            { "code": "edge-binance-spot-tob", "venue": "binance", "threshold_ms": 5000,
+            { "code": "edge-binance-spotp-tob", "venue": "binance", "threshold_ms": 5000,
               "status": "active" } ] }"#;
         let e = parse(doc.as_bytes(), &[usdsm, spot]).unwrap_err();
         assert!(
@@ -1224,7 +1224,7 @@ mod tests {
     fn a_rowless_retired_entry_cannot_claim_a_registry_rows_scope() {
         let row = reg()
             .iter()
-            .find(|f| f.code == "edge-binance-spot-tob")
+            .find(|f| f.code == "edge-binance-spotp-tob")
             .unwrap();
         let doc = format!(
             r#"{{ "version": 1, "feeds": [

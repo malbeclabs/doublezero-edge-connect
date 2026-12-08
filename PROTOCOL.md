@@ -400,12 +400,12 @@ subscription filter matches every ID under the name; to follow one engine, add t
 filter dimension (see [Subscriptions & filtering](#subscriptions--filtering)).
 
 Binance is the worked example: its USD-margined perpetuals are Source ID `6` and its spot market
-Source ID `8`, both named `BINANCE`, and both list `BTCUSDT`. `{"venue":"BINANCE","symbol":"BTCUSDT"}`
+Source ID `10`, both named `BINANCE`, and both list `BTCUSDT`. `{"venue":"BINANCE","symbol":"BTCUSDT"}`
 delivers the perpetual's quotes *and* the spot quotes, interleaved, under one `venue` and one
 `symbol`; the two are told apart only by `source_id`. (`channel` is no substitute on `instrument`:
 nothing makes channel ids unique across engines, so both may use the same one.)
-`{"venue":"BINANCE","source_id":8,"symbol":"BTCUSDT"}` delivers the spot market alone, and only the
-`status` frames stamped `8`.
+`{"venue":"BINANCE","source_id":10,"symbol":"BTCUSDT"}` delivers the spot market alone, and only the
+`status` frames stamped `10`.
 
 **Planned for v2: `venue` names a matching engine, not a venue.** The edge-feed-spec glossary is explicit that a Source ID identifies one matching engine and that a venue may hold several IDs, so the field is misnamed as well as redundant. Retiring it — rather than merely deprecating it, which this release does — is a v2 change, and upstream's own `sources/spec.md` still describes the field the old way.
 
@@ -451,10 +451,10 @@ A subscription filter is `{ "source_name"?: string, "venue"?: string, "source_id
 
 `source_id` selects one Source ID — one matching engine — where several share a name (see
 [*Several Source IDs can share one name*](#source_name-source_id-and-the-deprecated-venue)). Every message carries a `source_id`,
-`status` included, so it has no venue-level carve-out: `{"source_id":8}` receives the `status`
-frames stamped `8` and not those stamped `6`. ⚠️ A `status` is per engine only where the bridge's
+`status` included, so it has no venue-level carve-out: `{"source_id":10}` receives the `status`
+frames stamped `10` and not those stamped `6`. ⚠️ A `status` is per engine only where the bridge's
 feed registry declares each engine's Source ID on its row; where it does not, liveness is
-aggregated per **name** and every ID under it carries the same `state`, so a `status` stamped `8`
+aggregated per **name** and every ID under it carries the same `state`, so a `status` stamped `10`
 can read `ok` while only `6` is streaming. It is additive: a bridge that predates it ignores the
 unknown key and delivers every engine under the name, which is why the `subscription_response` echo
 is worth checking — a bridge that honours the key echoes it back.

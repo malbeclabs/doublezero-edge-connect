@@ -30,15 +30,16 @@ pub const HYPERLIQUID_SOURCE_ID: u16 = 1;
 /// Kalshi's Source ID, named here for the Kalshi-schema sink (`sinks::kalshi`).
 pub const KALSHI_SOURCE_ID: u16 = 3;
 
-/// Binance's two matching engines, named here for the Binance-schema sink (`sinks::binance`).
+/// The Binance Source IDs the Binance-schema sink (`sinks::binance`) serves: USD-margined perpetuals,
+/// and spot read through its JSON interface (spotp), the live spot feed.
 pub const BINANCE_USDSM_SOURCE_ID: u16 = 6;
-pub const BINANCE_SPOT_SOURCE_ID: u16 = 8;
+pub const BINANCE_SPOTP_SOURCE_ID: u16 = 10;
 
 /// The compiled-in mirror, used when the resolved document carries no `sources` block. It carries
 /// **every** ID `edge-feed-spec/sources/spec.md` assigns, not only the ones a built-in row uses: a
 /// document with no block validates every row against this table, so a missing ID refuses a valid
 /// row declaring it, and labels that ID's traffic `SOURCE_<id>` instead of its name.
-const BUILT_IN: [SourceAssignment; 8] = [
+const BUILT_IN: [SourceAssignment; 10] = [
     SourceAssignment {
         id: HYPERLIQUID_SOURCE_ID,
         name: "HYPERLIQUID",
@@ -61,9 +62,9 @@ const BUILT_IN: [SourceAssignment; 8] = [
         id: 5,
         name: "SETAI_COMMODITIES",
     },
-    // Two matching engines under one name — USD-margined perpetuals and spot. Carried here as well
-    // as in the document because a `Url` failure degrades to the built-in copy, and the Binance
-    // rows must still resolve there.
+    // Three matching engines under one name — USD-margined perpetuals, spot and coin-margined
+    // futures. Carried here as well as in the document because a document with no `sources` block
+    // resolves against this table, and the Binance rows must still resolve there.
     SourceAssignment {
         id: BINANCE_USDSM_SOURCE_ID,
         name: BINANCE,
@@ -74,12 +75,23 @@ const BUILT_IN: [SourceAssignment; 8] = [
         name: "HYPERLIQUID",
     },
     SourceAssignment {
-        id: BINANCE_SPOT_SOURCE_ID,
+        id: 8,
+        name: BINANCE,
+    },
+    // Coin-margined futures. Named here, though `sinks::binance` does not serve it.
+    SourceAssignment {
+        id: 9,
+        name: BINANCE,
+    },
+    // ID 8's spot engine, read through its JSON interface.
+    SourceAssignment {
+        id: BINANCE_SPOTP_SOURCE_ID,
         name: BINANCE,
     },
 ];
 
-/// Source IDs 6 (USD-margined perpetuals) and 8 (spot)'s shared registry name.
+/// Source IDs 6 (USD-margined perpetuals), 8 (spot), 9 (coin-margined futures) and 10 (spot, JSON
+/// interface)'s shared registry name.
 const BINANCE: &str = "BINANCE";
 
 /// The assignments in force, installed once by `ingest::feeds::init` alongside the feed rows.
@@ -245,12 +257,14 @@ mod tests {
         assert_eq!(source_name(6), Some(BINANCE));
         assert_eq!(source_name(7), Some("HYPERLIQUID"));
         assert_eq!(source_name(8), Some(BINANCE));
+        assert_eq!(source_name(9), Some(BINANCE));
+        assert_eq!(source_name(10), Some(BINANCE));
     }
 
-    /// Both Binance engines resolve under the one name, and neither swallows the other.
+    /// Every Binance Source ID resolves under the one name, and none swallows another.
     #[test]
-    fn both_binance_engines_resolve_under_one_name() {
-        assert_eq!(source_ids_of(BINANCE), vec![6, 8]);
+    fn every_binance_source_id_resolves_under_one_name() {
+        assert_eq!(source_ids_of(BINANCE), vec![6, 8, 9, 10]);
     }
 
     /// Registry names are uppercase, so a consumer composing `SOURCE:SYMBOL` never has to case-fold

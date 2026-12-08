@@ -1052,7 +1052,7 @@ mod tests {
             for i in [
                 btc(),
                 inst("edge-phoenix-tob", 5, 0, 1, "SOL"),
-                inst("edge-binance-spot-tob", 8, 0, 1, "BTCUSDT"),
+                inst("edge-binance-spotp-tob", 10, 0, 1, "BTCUSDT"),
             ] {
                 m.insert(key_of(&i), i);
             }

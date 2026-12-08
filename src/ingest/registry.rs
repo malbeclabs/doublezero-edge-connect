@@ -2376,7 +2376,7 @@ mod tests {
     /// the venue's mode depend on which row the document happens to list last.
     #[test]
     fn the_binance_rows_disagreeing_on_arbitration_are_refused() {
-        let spot = r#""code": "edge-binance-spot-tob","#;
+        let spot = r#""code": "edge-binance-spotp-tob","#;
         let at = BUILT_IN.find(spot).expect("the built-in spot row");
         let (head, tail) = BUILT_IN.split_at(at);
         let tail = tail.replacen(

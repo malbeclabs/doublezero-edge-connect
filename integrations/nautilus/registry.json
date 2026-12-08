@@ -9,7 +9,7 @@
       "name": "BINANCE"
     },
     {
-      "id": 8,
+      "id": 10,
       "name": "BINANCE"
     }
   ],
@@ -34,13 +34,13 @@
     },
     {
       "venue": "BINANCE",
-      "category": "spot",
-      "code": "edge-binance-spot-tob",
+      "category": "spotp",
+      "code": "edge-binance-spotp-tob",
       "kind": "TopOfBook",
-      "group": "233.84.178.31",
+      "group": "233.84.178.35",
       "emit_trades": true,
       "arbitration": "Sticky",
-      "source_id": 8,
+      "source_id": 10,
       "publishers": {
         "explicit": [
           {

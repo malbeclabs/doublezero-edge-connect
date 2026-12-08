@@ -491,7 +491,7 @@ mod tests {
                 ("KALSHI", "updown", FeedKind::TopOfBook) => "edge-kalshi-updown-tob",
                 ("KALSHI", "updown", FeedKind::MarketByPrice) => "edge-kalshi-updown-mbp",
                 ("BINANCE", "usdsm", FeedKind::TopOfBook) => "edge-binance-usdsm-tob",
-                ("BINANCE", "spot", FeedKind::TopOfBook) => "edge-binance-spot-tob",
+                ("BINANCE", "spotp", FeedKind::TopOfBook) => "edge-binance-spotp-tob",
                 other => panic!("unexpected feed {other:?}"),
             };
             assert_eq!(f.code, expected, "{} {:?} has wrong code", f.venue, f.kind);
@@ -856,7 +856,7 @@ mod tests {
     /// more.** Its literals were transcribed from the same place the document's were — the
     /// publisher's deployment inventory — so it catches a later edit that moves a value and can never
     /// catch one that was wrong when written. The external check is the packet capture under PORT
-    /// PROVENANCE in `CLAUDE.md`; until it passes, both rows say so in their `notes`.
+    /// PROVENANCE in `CLAUDE.md`; until it passes, a row says so in its `notes`.
     ///
     /// The two engines share a name, a kind and a port block, and differ in the group, the code, the
     /// category and — the one thing their health and status are keyed on — the declared Source ID.
@@ -876,10 +876,10 @@ mod tests {
                 6,
             ),
             (
-                "spot",
-                "edge-binance-spot-tob",
-                Ipv4Addr::new(233, 84, 178, 31),
-                8,
+                "spotp",
+                "edge-binance-spotp-tob",
+                Ipv4Addr::new(233, 84, 178, 35),
+                10,
             ),
         ] {
             let f = row(category);

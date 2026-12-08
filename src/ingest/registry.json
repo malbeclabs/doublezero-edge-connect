@@ -82,6 +82,14 @@
     {
       "id": 8,
       "name": "BINANCE"
+    },
+    {
+      "id": 9,
+      "name": "BINANCE"
+    },
+    {
+      "id": 10,
+      "name": "BINANCE"
     }
   ],
   "feeds": [
@@ -588,7 +596,7 @@
       "arbitration": "Sticky",
       "source_id": 6,
       "notes": [
-        "USD-margined perpetual futures: best bid and offer. Trades are not sent yet.",
+        "USD-margined perpetual futures: best bid and offer, and every trade.",
         "",
         "Top-of-Book & Trades wire format:",
         "https://github.com/malbeclabs/edge-feed-spec/blob/main/top-of-book/spec.md",
@@ -597,7 +605,7 @@
         "",
         "PUBLISHERS. 1, on this one port block.",
         "",
-        "SOURCE. Source ID 6. The spot row below is Source ID 8 under the same name, BINANCE, and both list",
+        "SOURCE. Source ID 6. The spot row below is Source ID 10 under the same name, BINANCE, and both list",
         "symbols such as BTCUSDT: tell them apart by `source_id`, never by `venue` and `symbol` alone.",
         "",
         "STATUS. Not yet confirmed from a subscriber. A permanently-zero dz_receiver_up here is a wrong value",
@@ -614,27 +622,25 @@
     },
     {
       "venue": "BINANCE",
-      "category": "spot",
-      "code": "edge-binance-spot-tob",
+      "category": "spotp",
+      "code": "edge-binance-spotp-tob",
       "kind": "TopOfBook",
-      "group": "233.84.178.31",
+      "group": "233.84.178.35",
       "emit_trades": true,
       "arbitration": "Sticky",
-      "source_id": 8,
+      "source_id": 10,
       "notes": [
-        "Spot: best bid and offer. Trades are not sent yet.",
+        "Spot, read without a key: best bid and offer, and every trade.",
+        "Quotes carry no Source Timestamp.",
         "",
         "Top-of-Book & Trades wire format:",
         "https://github.com/malbeclabs/edge-feed-spec/blob/main/top-of-book/spec.md",
         "",
         "PORTS. One block, read verbatim. The same ports as the USD-margined row, on a different group.",
         "",
-        "PUBLISHERS. 1, on this one port block.",
+        "PUBLISHERS. 2, sharing this one port block and distinguished only by source IP address.",
         "",
-        "SOURCE. Source ID 8; see the USD-margined row above for the shared name.",
-        "",
-        "STATUS. Not yet confirmed from a subscriber. A permanently-zero dz_receiver_up here is a wrong value",
-        "in this row, not a quiet feed."
+        "SOURCE. Source ID 10; see the USD-margined row above for the shared name."
       ],
       "publishers": {
         "explicit": [
