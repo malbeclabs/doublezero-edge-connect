@@ -283,10 +283,8 @@ fn freshness(
     )
 }
 
-/// The response for an outcome, with its cache policy: a quote by its freshness, a markets page for
-/// [`NEGATIVE_TTL_S`](crate::market_data::response::NEGATIVE_TTL_S) once the venue's lists are
-/// complete and as a stale body until then, a problem by its kind. Every header value is a constant
-/// or a number, so no feed or request text reaches a header.
+/// The response for an outcome, with its cache policy. Every header value but a redirect's
+/// `Location` is a constant or a number, so no feed or request text reaches a header.
 pub fn render(outcome: Outcome, links: &Links) -> FtResponse {
     let problem = |kind, detail: &str, extensions| Problem {
         kind,
