@@ -36,9 +36,9 @@
 //!   keyed by it, so listing any served row of a scope serves the scope's instruments, whichever
 //!   row carries them. A scope's entries must therefore have the same status, date and reason,
 //!   and a served scope's the same `quote_currency`.
-//! - `quote_currency` and `asset_class` are optional and come only from here; the wire does not
-//!   state them reliably. `threshold_ms` is the freshness threshold and is required on a served
-//!   entry. `retry_after_s` (default 5) is what a cold channel's instruments send in
+//! - `quote_currency` and `asset_class` come only from here; the wire does not state them
+//!   reliably. `quote_currency` and `threshold_ms` (the freshness threshold) are required on a
+//!   served entry; `asset_class` is optional. `retry_after_s` (default 5) is what a cold channel's instruments send in
 //!   `Retry-After`. `example_symbol` is an operator-written symbol for documentation examples.
 //! - `status` is `active`; `retiring` with a `date`; `halted`, set by an operator and served with
 //!   the last values; or `retired` with a `reason` and `date`. A retired entry may list its former
@@ -60,10 +60,7 @@ use std::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::{
-    ingest::{feeds::Feed, sources},
-    market_data::native,
-};
+use crate::ingest::{feeds::Feed, registry::is_category, sources};
 
 /// The only file version this build reads.
 pub const SUPPORTED_VERSION: u32 = 1;
@@ -492,6 +489,10 @@ fn entry(
             Some(0) => return Err(AllowlistError::ZeroThreshold(code)),
             Some(_) => {}
         }
+        // The wire's legs are not a quote currency, so without one nothing on the scope is served.
+        if e.quote_currency.is_none() {
+            return Err(missing("quote_currency"));
+        }
     }
 
     let status = match e.status {
@@ -521,7 +522,7 @@ fn entry(
             row_channels.sort_unstable();
             row_channels.dedup();
             if row.is_none() {
-                if let Some(category) = e.category.as_ref().filter(|c| !native::is_category(c)) {
+                if let Some(category) = e.category.as_ref().filter(|c| !is_category(c)) {
                     return Err(AllowlistError::BadCategory {
                         code,
                         category: category.clone(),
@@ -841,9 +842,9 @@ mod tests {
     #[test]
     fn one_registry_venue_and_category_with_two_venue_ids_is_refused() {
         let e = err(r#"{ "version": 1, "feeds": [
-            { "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "threshold_ms": 5000,
+            { "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "quote_currency": "USDC", "threshold_ms": 5000,
               "status": "active" },
-            { "code": "edge-hyper-hl-mbo", "venue": "hyperliquid-perps", "threshold_ms": 5000,
+            { "code": "edge-hyper-hl-mbo", "venue": "hyperliquid-perps", "quote_currency": "USDC", "threshold_ms": 5000,
               "status": "active" } ] }"#);
         assert!(matches!(e, AllowlistError::SplitVenue { .. }), "got {e:?}");
     }
@@ -851,9 +852,9 @@ mod tests {
     #[test]
     fn two_engines_of_one_registry_venue_get_separate_ids() {
         let a = ok(r#"{ "version": 1, "feeds": [
-            { "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "threshold_ms": 5000,
+            { "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "quote_currency": "USDC", "threshold_ms": 5000,
               "status": "active" },
-            { "code": "edge-hyper-xyz-tob", "venue": "hyperliquid-xyz", "threshold_ms": 5000,
+            { "code": "edge-hyper-xyz-tob", "venue": "hyperliquid-xyz", "quote_currency": "USDC", "threshold_ms": 5000,
               "status": "active" } ] }"#);
         assert_eq!(
             &*a.by_code("edge-hyper-hl-tob").unwrap().venue,
@@ -877,7 +878,7 @@ mod tests {
         ] {
             let doc = format!(
                 r#"{{ "version": 1, "feeds": [
-                    {{ "code": "edge-hyper-hl-tob", "venue": "{venue}", "threshold_ms": 5000,
+                    {{ "code": "edge-hyper-hl-tob", "venue": "{venue}", "quote_currency": "USDC", "threshold_ms": 5000,
                        "status": "active" }} ] }}"#
             );
             assert!(
@@ -889,7 +890,7 @@ mod tests {
         let max = "a".repeat(32);
         ok(&format!(
             r#"{{ "version": 1, "feeds": [
-                {{ "code": "edge-hyper-hl-tob", "venue": "{max}", "threshold_ms": 5000,
+                {{ "code": "edge-hyper-hl-tob", "venue": "{max}", "quote_currency": "USDC", "threshold_ms": 5000,
                    "status": "active" }} ] }}"#
         ));
     }
@@ -897,7 +898,7 @@ mod tests {
     #[test]
     fn halted_parses() {
         let a = ok(r#"{ "version": 1, "feeds": [
-            { "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+            { "code": "edge-phoenix-tob", "venue": "phoenix", "quote_currency": "USDC", "threshold_ms": 2000,
               "status": "halted" } ] }"#);
         assert_eq!(
             a.by_code("edge-phoenix-tob").unwrap().status,
@@ -923,7 +924,7 @@ mod tests {
     #[test]
     fn retiring_without_date_is_refused() {
         let e = err(r#"{ "version": 1, "feeds": [
-            { "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+            { "code": "edge-phoenix-tob", "venue": "phoenix", "quote_currency": "USDC", "threshold_ms": 2000,
               "status": "retiring" } ] }"#);
         assert!(
             matches!(e, AllowlistError::MissingField { field: "date", .. }),
@@ -934,7 +935,7 @@ mod tests {
     #[test]
     fn a_malformed_date_is_refused() {
         let e = err(r#"{ "version": 1, "feeds": [
-            { "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+            { "code": "edge-phoenix-tob", "venue": "phoenix", "quote_currency": "USDC", "threshold_ms": 2000,
               "status": "retiring", "date": "15 Dec 2026" } ] }"#);
         assert!(matches!(e, AllowlistError::BadDate { .. }), "got {e:?}");
     }
@@ -952,7 +953,7 @@ mod tests {
         ] {
             let doc = format!(
                 r#"{{ "version": 1, "feeds": [
-                    {{ "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+                    {{ "code": "edge-phoenix-tob", "venue": "phoenix", "quote_currency": "USDC", "threshold_ms": 2000,
                        "status": "retiring", "date": "{date}" }} ] }}"#
             );
             assert!(
@@ -963,7 +964,7 @@ mod tests {
         for date in ["2028-02-29", "2000-02-29", "2026-12-31"] {
             ok(&format!(
                 r#"{{ "version": 1, "feeds": [
-                    {{ "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+                    {{ "code": "edge-phoenix-tob", "venue": "phoenix", "quote_currency": "USDC", "threshold_ms": 2000,
                        "status": "retiring", "date": "{date}" }} ] }}"#
             ));
         }
@@ -1053,7 +1054,7 @@ mod tests {
             },
         ];
         let doc = r#"{ "version": 1, "feeds": [
-            { "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "threshold_ms": 5000,
+            { "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "quote_currency": "USDC", "threshold_ms": 5000,
               "status": "active" } ] }"#;
         let e = parse(doc.as_bytes(), &registry).unwrap_err();
         assert!(
@@ -1065,8 +1066,8 @@ mod tests {
     #[test]
     fn one_venue_id_on_two_registry_venues_is_refused() {
         let e = err(r#"{ "version": 1, "feeds": [
-            { "code": "edge-hyper-hl-tob", "venue": "x", "threshold_ms": 5000, "status": "active" },
-            { "code": "edge-phoenix-tob", "venue": "x", "threshold_ms": 5000, "status": "active" } ] }"#);
+            { "code": "edge-hyper-hl-tob", "venue": "x", "quote_currency": "USDC", "threshold_ms": 5000, "status": "active" },
+            { "code": "edge-phoenix-tob", "venue": "x", "quote_currency": "USDC", "threshold_ms": 5000, "status": "active" } ] }"#);
         assert!(
             matches!(e, AllowlistError::SharedVenueId { .. }),
             "got {e:?}"
@@ -1077,9 +1078,9 @@ mod tests {
     fn one_venue_id_on_two_declared_source_ids_is_refused() {
         // Binance's USD-M and spot rows share the name and declare Source IDs 6 and 10.
         let e = err(r#"{ "version": 1, "feeds": [
-            { "code": "edge-binance-usdsm-tob", "venue": "binance", "threshold_ms": 5000,
+            { "code": "edge-binance-usdsm-tob", "venue": "binance", "quote_currency": "USDC", "threshold_ms": 5000,
               "status": "active" },
-            { "code": "edge-binance-spotp-tob", "venue": "binance", "threshold_ms": 5000,
+            { "code": "edge-binance-spotp-tob", "venue": "binance", "quote_currency": "USDC", "threshold_ms": 5000,
               "status": "active" } ] }"#);
         assert!(
             matches!(e, AllowlistError::SharedVenueId { .. }),
@@ -1091,9 +1092,9 @@ mod tests {
     fn one_venue_id_on_two_engines_of_one_name_is_refused_in_either_order() {
         // Native perps (ID 1) and the XYZ builder DEX (ID 7): neither row declares an ID and the
         // name carries both, so they cannot be shown to be one engine.
-        let hl = r#"{ "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "threshold_ms": 5000,
+        let hl = r#"{ "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "quote_currency": "USDC", "threshold_ms": 5000,
                       "status": "active" }"#;
-        let xyz = r#"{ "code": "edge-hyper-xyz-tob", "venue": "hyperliquid", "threshold_ms": 5000,
+        let xyz = r#"{ "code": "edge-hyper-xyz-tob", "venue": "hyperliquid", "quote_currency": "USDC", "threshold_ms": 5000,
                        "status": "active" }"#;
         for (a, b) in [(hl, xyz), (xyz, hl)] {
             let doc = format!(r#"{{ "version": 1, "feeds": [ {a}, {b} ] }}"#);
@@ -1122,9 +1123,9 @@ mod tests {
                 .unwrap()
         };
         let doc = r#"{ "version": 1, "feeds": [
-            { "code": "edge-binance-usdsm-tob", "venue": "binance", "threshold_ms": 5000,
+            { "code": "edge-binance-usdsm-tob", "venue": "binance", "quote_currency": "USDC", "threshold_ms": 5000,
               "status": "active" },
-            { "code": "edge-binance-spotp-tob", "venue": "binance", "threshold_ms": 5000,
+            { "code": "edge-binance-spotp-tob", "venue": "binance", "quote_currency": "USDC", "threshold_ms": 5000,
               "status": "active" } ] }"#;
         let e = parse(doc.as_bytes(), &[usdsm, spot]).unwrap_err();
         assert!(
@@ -1136,7 +1137,7 @@ mod tests {
     #[test]
     fn a_scope_cannot_be_partly_retired() {
         let e = err(r#"{ "version": 1, "feeds": [
-            { "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "threshold_ms": 5000,
+            { "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "quote_currency": "USDC", "threshold_ms": 5000,
               "status": "active" },
             { "code": "edge-hyper-hl-mbo", "venue": "hyperliquid", "status": "retired",
               "reason": "r", "date": "2026-11-30" } ] }"#);
@@ -1148,7 +1149,7 @@ mod tests {
 
     #[test]
     fn a_scopes_entries_must_share_one_status() {
-        let tob = r#"{ "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "threshold_ms": 5000,
+        let tob = r#"{ "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "quote_currency": "USDC", "threshold_ms": 5000,
                        "status": "active" }"#;
         for mbo in [
             r#""status": "halted""#,
@@ -1156,7 +1157,7 @@ mod tests {
         ] {
             let doc = format!(
                 r#"{{ "version": 1, "feeds": [ {tob},
-                    {{ "code": "edge-hyper-hl-mbo", "venue": "hyperliquid", "threshold_ms": 5000,
+                    {{ "code": "edge-hyper-hl-mbo", "venue": "hyperliquid", "quote_currency": "USDC", "threshold_ms": 5000,
                        {mbo} }} ] }}"#
             );
             assert!(
@@ -1166,7 +1167,7 @@ mod tests {
         }
         let retiring = |code: &str, date: &str| {
             format!(
-                r#"{{ "code": "{code}", "venue": "hyperliquid", "threshold_ms": 5000,
+                r#"{{ "code": "{code}", "venue": "hyperliquid", "quote_currency": "USDC", "threshold_ms": 5000,
                       "status": "retiring", "date": "{date}" }}"#
             )
         };
@@ -1185,37 +1186,54 @@ mod tests {
     }
 
     #[test]
+    fn a_served_entry_needs_a_quote_currency() {
+        for status in [
+            r#""status": "active""#,
+            r#""status": "halted""#,
+            r#""status": "retiring", "date": "2026-12-15""#,
+        ] {
+            let doc = format!(
+                r#"{{ "version": 1, "feeds": [
+                    {{ "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+                       {status} }} ] }}"#
+            );
+            assert!(
+                matches!(
+                    err(&doc),
+                    AllowlistError::MissingField {
+                        field: "quote_currency",
+                        ..
+                    }
+                ),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
     fn a_served_scopes_entries_must_share_one_quote_currency() {
         let doc = |tob: &str, mbo: &str| {
             format!(
                 r#"{{ "version": 1, "feeds": [
                     {{ "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "threshold_ms": 5000,
-                       "status": "active"{tob} }},
+                       "status": "active", "quote_currency": "{tob}" }},
                     {{ "code": "edge-hyper-hl-mbo", "venue": "hyperliquid", "threshold_ms": 5000,
-                       "status": "active"{mbo} }} ] }}"#
+                       "status": "active", "quote_currency": "{mbo}" }} ] }}"#
             )
         };
-        let usdc = r#", "quote_currency": "USDC""#;
-        let usdt = r#", "quote_currency": "USDT""#;
-        for (tob, mbo) in [("", usdc), (usdc, ""), (usdc, usdt)] {
-            assert!(
-                matches!(
-                    err(&doc(tob, mbo)),
-                    AllowlistError::MixedScopeCurrency { .. }
-                ),
-                "tob {tob:?} mbo {mbo:?}"
-            );
-        }
-        ok(&doc(usdc, usdc));
-        ok(&doc("", ""));
+        assert!(matches!(
+            err(&doc("USDC", "USDT")),
+            AllowlistError::MixedScopeCurrency { .. }
+        ));
+        ok(&doc("USDC", "USDC"));
     }
 
     #[test]
     fn categories_of_one_undeclared_venue_may_share_an_id() {
         let a = ok(r#"{ "version": 1, "feeds": [
-            { "code": "edge-kalshi-perps-tob", "venue": "kalshi", "threshold_ms": 5000,
+            { "code": "edge-kalshi-perps-tob", "venue": "kalshi", "quote_currency": "USDC", "threshold_ms": 5000,
               "status": "active" },
-            { "code": "edge-kalshi-sports-mbp", "venue": "kalshi", "threshold_ms": 5000,
+            { "code": "edge-kalshi-sports-mbp", "venue": "kalshi", "quote_currency": "USDC", "threshold_ms": 5000,
               "status": "active" } ] }"#);
         assert_eq!(a.feeds.len(), 2);
     }
@@ -1252,7 +1270,7 @@ mod tests {
     #[test]
     fn a_retired_only_field_on_a_served_entry_is_refused() {
         let e = err(r#"{ "version": 1, "feeds": [
-            { "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+            { "code": "edge-phoenix-tob", "venue": "phoenix", "quote_currency": "USDC", "threshold_ms": 2000,
               "status": "active", "reason": "r" } ] }"#);
         assert!(
             matches!(
@@ -1300,9 +1318,9 @@ mod tests {
     #[test]
     fn a_duplicate_code_is_refused() {
         let e = err(r#"{ "version": 1, "feeds": [
-            { "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+            { "code": "edge-phoenix-tob", "venue": "phoenix", "quote_currency": "USDC", "threshold_ms": 2000,
               "status": "active" },
-            { "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+            { "code": "edge-phoenix-tob", "venue": "phoenix", "quote_currency": "USDC", "threshold_ms": 2000,
               "status": "halted" } ] }"#);
         assert!(
             matches!(e, AllowlistError::DuplicateCode(ref c) if c == "edge-phoenix-tob"),
@@ -1316,14 +1334,14 @@ mod tests {
         for doc in [
             r#"{ "version": 1, "feeds": [], "extra": true }"#,
             r#"{ "version": 1, "feeds": [
-                { "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+                { "code": "edge-phoenix-tob", "venue": "phoenix", "quote_currency": "USDC", "threshold_ms": 2000,
                   "status": "active", "retry_after": 9 } ] }"#,
         ] {
             assert!(matches!(err(doc), AllowlistError::Parse(_)), "doc {doc}");
         }
         assert!(matches!(
             err(r#"{ "version": 1, "feeds": [
-                { "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+                { "code": "edge-phoenix-tob", "venue": "phoenix", "quote_currency": "USDC", "threshold_ms": 2000,
                   "status": "paused" } ] }"#),
             AllowlistError::Parse(_)
         ));
@@ -1332,13 +1350,12 @@ mod tests {
     #[test]
     fn defaults_apply() {
         let a = ok(r#"{ "version": 1, "feeds": [
-            { "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+            { "code": "edge-phoenix-tob", "venue": "phoenix", "quote_currency": "USDC", "threshold_ms": 2000,
               "status": "active" },
-            { "code": "edge-phoenix-mbp", "venue": "phoenix", "threshold_ms": 2000,
+            { "code": "edge-phoenix-mbp", "venue": "phoenix", "quote_currency": "USDC", "threshold_ms": 2000,
               "status": "active", "retry_after_s": 30, "asset_class": "perpetual" } ] }"#);
         let tob = a.by_code("edge-phoenix-tob").unwrap();
         assert_eq!(tob.retry_after_s, 5);
-        assert_eq!(tob.quote_currency, None);
         assert_eq!(tob.asset_class, None);
         assert_eq!(tob.example_symbol, None);
         let mbp = a.by_code("edge-phoenix-mbp").unwrap();

@@ -85,6 +85,7 @@ pub enum RegistryError {
     /// A `category` outside `[a-z0-9-]+`, which a market-data instrument id cannot carry.
     BadCategory {
         venue: String,
+        code: String,
         category: String,
     },
     /// A row declares a `source_id` the resolving `sources` table does not assign to its `venue` —
@@ -231,10 +232,15 @@ impl std::fmt::Display for RegistryError {
             RegistryError::DuplicateSource { id, name } => {
                 write!(f, "source id {id} (`{name}`) is assigned twice")
             }
-            RegistryError::BadCategory { venue, category } => write!(
+            RegistryError::BadCategory {
+                venue,
+                code,
+                category,
+            } => write!(
                 f,
-                "{venue}: category `{category}` is not `[a-z0-9-]+`; the market-data instrument \
-                 id `<source_id>:<category>:<channel>:<instrument_id>` could not carry it"
+                "{venue} row `{code}`: category `{category}` is not `[a-z0-9-]+`, so the \
+                 market-data instrument id `<source_id>:<category>:<channel>:<instrument_id>` \
+                 could not carry it; use lowercase letters, digits and `-`"
             ),
             RegistryError::UnknownVenue(v) => write!(
                 f,
@@ -861,6 +867,14 @@ fn undeclared_shared_rows(
     out
 }
 
+/// Whether `s` is a category a row may carry: `[a-z0-9-]+`, so the market-data instrument id
+/// `<source_id>:<category>:<channel>:<instrument_id>` can carry it.
+pub fn is_category(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// Names `sources::source_label` synthesizes for an unassigned Source ID, so a block may not claim
 /// one.
 fn reserved(name: &str) -> bool {
@@ -1152,9 +1166,10 @@ fn feed_from(
         }
     }
     // Otherwise the row would publish instrument ids that `NativeId::parse` refuses.
-    if !crate::market_data::native::is_category(&row.category) {
+    if !is_category(&row.category) {
         return Err(RegistryError::BadCategory {
             venue: row.venue.clone(),
+            code: row.code.clone(),
             category: row.category.clone(),
         });
     }
@@ -2670,6 +2685,12 @@ mod tests {
                 matches!(&err, RegistryError::BadCategory { category, .. } if category == bad),
                 "{bad}: refused for the wrong reason: {err}"
             );
+            let message = err.to_string();
+            assert!(
+                message.contains("row `c`")
+                    && message.contains("use lowercase letters, digits and `-`"),
+                "{message}"
+            );
         }
     }
 
@@ -2702,10 +2723,7 @@ mod tests {
     #[test]
     fn the_built_in_document_has_id_safe_categories() {
         let loaded = load_built_in().expect("built-in loads");
-        assert!(loaded
-            .rows
-            .iter()
-            .all(|f| crate::market_data::native::is_category(f.category)));
+        assert!(loaded.rows.iter().all(|f| is_category(f.category)));
     }
 
     #[test]

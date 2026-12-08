@@ -196,8 +196,8 @@ Modules are grouped by role under `src/`:
   There is deliberately **no `deny_unknown_fields`** anywhere in the module — same rule as
   `doublezero-edge/src/types.rs` — so an additive upstream change is ignored and reported by path at
   `warn`, never rejected; a *missing required* field stays fatal, so a typo cannot quietly default.
-  Validation covers the structural per-row rules (non-empty `code`/`category`, a `venue` that
-  `sources::source_ids_of` resolves, base ports unique within a row, a non-empty published set, no port
+  Validation covers the structural per-row rules (a non-empty `code`, a `category` of `[a-z0-9-]+`,
+  which the market-data instrument id carries, a `venue` that `sources::source_ids_of` resolves, base ports unique within a row, a non-empty published set, no port
   overflow, and a **port shape matching the protocol** — `MarketByPrice`/`MarketByOrder` bind three
   port roles, `TopOfBook`/`Midpoint` two, which is what turns a misspelled optional `snapshot` key
   from a

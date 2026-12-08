@@ -14,7 +14,10 @@ use serde_json::{json, Map, Value};
 
 use super::response::{Freshness as Status, Problem, ProblemKind};
 use crate::{
-    ingest::quote_map::{Bbo, QuoteSource, TradeEntry},
+    ingest::{
+        quote_map::{Bbo, QuoteSource, TradeEntry},
+        registry::is_category,
+    },
     model::{QuoteWire, Side, TradeWire},
 };
 
@@ -54,13 +57,6 @@ impl NativeId {
             instrument_id: canonical_number(instrument_id)?,
         })
     }
-}
-
-/// Whether `s` is a registry category an id can carry: `[a-z0-9-]+`.
-pub fn is_category(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Plain ASCII decimal with no sign and no leading zero but `0` itself, within `T`. The digit
@@ -297,6 +293,10 @@ pub fn check_url(url: &str) -> Result<(), &'static str> {
 
 /// Every byte outside RFC 3986's unreserved set, `:` and `/` as `%XX`. `:` and `/` stay raw because
 /// the routes redirect an encoded value to this spelling, and both are legal in a query.
+///
+/// A link is valid only while this leaves every character a `Clean` symbol may hold
+/// ([`crate::symbol::verdict`]) raw: one encoded byte and the route refuses the link. Widening that
+/// set means widening this one; `every_clean_symbol_character_is_left_raw` fails until both agree.
 fn percent_encode(s: &str, out: &mut String) {
     for b in s.bytes() {
         if super::params::link_safe(b) {
@@ -1108,21 +1108,37 @@ mod tests {
     }
 
     #[test]
-    fn links_are_absolute_and_encoded() {
+    fn links_are_absolute_and_carry_symbols_raw() {
         let mut l = links();
         l.base = "https://md.example/".into();
         assert_eq!(
             l.quote_by_symbol("hyperliquid", "xyz:TSLA/USD.1"),
             "https://md.example/v1/quote?venue=hyperliquid&symbol=xyz:TSLA/USD.1"
         );
-        for symbol in ["xyz:TSLA/USD.1", "A&B=C+D E", "é%#?"] {
-            let url = l.quote_by_symbol("hyperliquid", symbol);
-            let query = url
-                .strip_prefix("https://md.example/v1/quote?venue=hyperliquid&symbol=")
-                .unwrap_or_else(|| panic!("{url}"));
-            assert!(query.bytes().all(|b| b.is_ascii_alphanumeric()
-                || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'/' | b'%')));
-            assert_eq!(decode(query), symbol);
+        // Only clean symbols are linked, and the routes refuse an encoded value, so each goes raw.
+        for symbol in [
+            "xyz:TSLA/USD.1",
+            "KXBTCD-25NOV1817-T95000",
+            "PURR/USDC",
+            "A.B_C",
+        ] {
+            assert!(crate::symbol::verdict(symbol).is_clean(), "{symbol}");
+            assert_eq!(
+                l.quote_by_symbol("hyperliquid", symbol),
+                format!("https://md.example/v1/quote?venue=hyperliquid&symbol={symbol}")
+            );
+        }
+    }
+
+    #[test]
+    fn every_clean_symbol_character_is_left_raw() {
+        for c in char::MIN..=char::MAX {
+            let s = c.to_string();
+            if crate::symbol::verdict(&s).is_clean() {
+                let mut out = String::new();
+                percent_encode(&s, &mut out);
+                assert_eq!(out, s, "{c:?}");
+            }
         }
     }
 

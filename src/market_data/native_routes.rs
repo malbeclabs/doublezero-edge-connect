@@ -1043,12 +1043,9 @@ mod tests {
         let b = markets_page(&c, &format!("{MARKETS}?venue={}", testing::VENUE));
         for m in b["markets"].as_array().unwrap() {
             let link = m["links"]["quote"].as_str().unwrap();
-            // An ambiguous symbol is linked by id, so every link answers one instrument.
-            let r = follow(&c, link);
-            assert_ne!(r.status, 409, "{link}");
-            if r.status == 200 {
-                assert_eq!(body(&r)["instrument"]["id"], m["instrument"]["id"]);
-            }
+            // An ambiguous symbol is linked by id, so every link answers what its id does.
+            let id = m["instrument"]["id"].as_str().unwrap();
+            assert_eq!(follow(&c, link), by_id(&c, testing::VENUE, id), "{link}");
         }
     }
 
