@@ -473,6 +473,11 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
         };
         // `allowlist::parse` refuses a served entry without one.
         let Some(quote_currency) = f.quote_currency.clone() else {
+            debug_assert!(
+                false,
+                "served allowlist entry {} has no quote_currency",
+                f.code
+            );
             continue;
         };
         let key = key_of(inst);
