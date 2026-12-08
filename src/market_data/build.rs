@@ -459,7 +459,6 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
     };
 
     let mut entries = Vec::new();
-    let mut no_quote_currency = 0;
     for inst in c
         .instruments
         .iter()
@@ -472,9 +471,8 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
         }) else {
             continue;
         };
-        // Served only with the operator's quote currency: the wire's legs are not one.
+        // `allowlist::parse` refuses a served entry without one.
         let Some(quote_currency) = f.quote_currency.clone() else {
-            no_quote_currency += 1;
             continue;
         };
         let key = key_of(inst);
@@ -534,9 +532,6 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
         });
     }
 
-    metrics()
-        .market_data_no_quote_currency
-        .set(no_quote_currency);
     let retired = allow
         .feeds
         .iter()
@@ -1095,24 +1090,6 @@ mod tests {
         assert_eq!(e.asset_class.as_deref(), Some("perp"));
         // Passed through as written: USDT stays USDT.
         assert_eq!(&*e.quote_currency, "USDT");
-    }
-
-    #[test]
-    fn instrument_without_quote_currency_is_not_served() {
-        let doc = ALLOW.replace(r#""quote_currency": "USDT","#, "");
-        let a = allow(&doc);
-        let xyz = inst("edge-hyper-xyz-tob", 7, 0, 3, "xyz:TSLA");
-        let mut c = hl(vec![xyz.clone()]);
-        c.instances
-            .push(instance("edge-hyper-xyz-tob", 0, 1, warm_at(T0)));
-        let s = MarketDataSnapshot::from_parts(assemble(c, &a, &mut state(), T0));
-        // Neither listed nor quotable, while its venue is still served.
-        assert!(s.by_key(&key_of(&xyz)).is_none());
-        assert!(s.venue_entries("hyperliquid-xyz").is_empty());
-        assert!(matches!(
-            s.lookup("hyperliquid-xyz", "xyz:TSLA"),
-            Lookup::Unknown { .. }
-        ));
     }
 
     #[test]
