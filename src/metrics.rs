@@ -360,14 +360,17 @@ pub struct Metrics {
     pub ws_bytes_sent: IntCounterVec,
     /// Times a client fell behind and the broadcast dropped messages for it (`Lagged`).
     pub ws_client_lagged: IntCounter,
-    /// Book-repair passes run for a lagging client. Counts the **pass**, not the re-baselines it
+    /// Book-repair passes run for a client that lagged or missed a serializer loss (which also
+    /// moves [`Self::ws_serializer_lagged`], never [`Self::ws_client_lagged`]). Counts the **pass**, not the re-baselines it
     /// wrote: a pass over a client whose filters match no baselined market sends nothing, which is
     /// the ordinary case on a deployment carrying no book-bearing feed at all. Counting the frames
     /// instead would make this metric silent exactly where it is read from — the pace, below.
     ///
     /// Paced per client (`sinks::ws::LAG_REPAIR_MIN_INTERVAL`), so this is **below**
     /// [`Self::ws_client_lagged`] whenever a client is lagging faster than it can be repaired; the
-    /// difference is the lag events that were coalesced into a later repair, not lost ones. A ratio
+    /// difference is the lag events that were coalesced into a later repair, not lost ones. Only
+    /// while [`Self::ws_serializer_lagged`] is flat: each serializer loss adds a pass per book
+    /// client and no client lag. A ratio
     /// near 1 with a high lag count means many separate slow moments; a ratio far below 1 means one
     /// client is continuously behind, which is a consumer or link problem — the repair itself is
     /// bounded either way.
@@ -389,8 +392,8 @@ pub struct Metrics {
     /// there is nothing honest to send it.
     pub ws_bootstrap_withheld: IntCounterVec,
     /// Book frames a client was not sent, by `venue` and `reason`: `watermark` (the batch is
-    /// already in the bootstrap this client was just handed) or `awaiting` (the market is still
-    /// withheld). Both are correct in the small and pathological in the large — a market whose
+    /// already in the bootstrap or repair this client was just handed), `awaiting` (the market is
+    /// still withheld) or `repair` (a repair is owed and will carry the batch). Both are correct in the small and pathological in the large — a market whose
     /// `awaiting` drops never stop is a client dark on that book.
     pub ws_frames_dropped: IntCounterVec,
 
@@ -1189,7 +1192,8 @@ impl Metrics {
             ws_lag_repairs: counter(
                 &registry,
                 "dz_ws_lag_repairs_total",
-                "Book-repair passes run for a lagging WebSocket client, paced per client (a pass \
+                "Book-repair passes run for a WebSocket client that lagged or missed a serializer loss, \
+                 paced per client (a pass \
                  writes nothing when the client's filters match no baselined market)",
             ),
             ws_serializer_lagged: counter(
@@ -1223,7 +1227,7 @@ impl Metrics {
             ws_frames_dropped: counter_vec(
                 &registry,
                 "dz_ws_frames_dropped_total",
-                "Book frames not forwarded to a client, by reason (watermark/awaiting)",
+                "Book frames not forwarded to a client, by reason (watermark/awaiting/repair)",
                 &["venue", "reason"],
             ),
             hl_sink_clients: gauge(

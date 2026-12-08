@@ -526,12 +526,12 @@ full). If a consumer needs a bound here rather than an eventual correction, re-s
 handshake.
 
 `book` and `order_book` are the exception, because they are incremental: a dropped batch would leave
-the book permanently wrong. So a client the producer had to drop messages for is **re-baselined** -
+the book permanently wrong. So a client the producer had to drop messages for, whether because the client fell behind or because the producer did, is **re-baselined** -
 each of its markets is re-sent as a `clear` plus the complete current state, exactly as on connect.
 That repair is **paced**: a client that keeps falling behind is re-baselined at most once every few
 seconds and the lags in between are coalesced into the next one, so a struggling consumer receives a
 bounded repair and keeps streaming rather than being handed an ever-larger replay it is even less
-able to drain. Nothing else is replayed on a drop - the definitions and the latest `depth` are
+able to drain. From the moment the producer registers a drop until the repair goes out, the client is sent no `book` or `order_book` batch; one already on its way can still arrive first, and the repair corrects it. Nothing else is replayed on a drop - the definitions and the latest `depth` are
 re-sent only on connect and on `subscribe`.
 
 One consequence of that, for a consumer that joins books to definitions: a re-baseline can arrive

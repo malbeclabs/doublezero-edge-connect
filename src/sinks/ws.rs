@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::broadcast,
+    sync::{broadcast, watch},
 };
 use tokio_tungstenite::tungstenite::{Message as WsMessage, Utf8Bytes};
 use tracing::{info, warn};
@@ -61,6 +61,9 @@ struct PreparedFrame {
     /// The frame's `recv_ts_ns`, carried so the join watermark can be applied without re-parsing
     /// the JSON. Only read for a `book_market` frame; `0` on the rest.
     recv_ts_ns: u64,
+    /// How many times the serializer had fallen behind the backbone when it prepared this frame. A
+    /// frame below a generation was prepared before that loss, so it is in every replay read after it.
+    loss_gen: u64,
 }
 
 /// Markets one client has **not** been bootstrapped for and must therefore not be handed
@@ -111,7 +114,7 @@ struct ClientBooks {
 /// Serialize one backbone message once: clone it, stamp the shared `ws_send_ts_ns`, render the JSON,
 /// and capture the fields the per-client filter needs. Returns `None` only if serialization fails
 /// (never expected for our own types).
-fn prepare(m: &FeedMessage) -> Option<Arc<PreparedFrame>> {
+fn prepare(m: &FeedMessage, loss_gen: u64) -> Option<Arc<PreparedFrame>> {
     let mut m = m.clone();
     let now = now_ns();
     // Stamp the WS hand-off time on the latency-bearing kinds. One stamp, shared by every client
@@ -198,6 +201,7 @@ fn prepare(m: &FeedMessage) -> Option<Arc<PreparedFrame>> {
         channel: m.channel(),
         book_market,
         recv_ts_ns,
+        loss_gen,
     }))
 }
 
@@ -370,10 +374,13 @@ pub async fn serve(
     // no-consumer case stays as cheap as the old no-subscriber `send`.
     let (prepared_tx, _prepared_rx) =
         broadcast::channel::<Arc<PreparedFrame>>(cfg.broadcast_capacity);
+    // Out of band, so a client with nothing queued still learns of a loss; see `serve_client`.
+    let (loss_tx, loss_rx) = watch::channel(0u64);
     {
         let prepared_tx = prepared_tx.clone();
         let mut backbone = tx.subscribe();
         tokio::spawn(async move {
+            let mut loss_gen = 0;
             loop {
                 match backbone.recv().await {
                     Ok(m) => {
@@ -388,13 +395,17 @@ pub async fn serve(
                         if prepared_tx.receiver_count() == 0 {
                             continue;
                         }
-                        if let Some(frame) = prepare(&m) {
+                        if let Some(frame) = prepare(&m, loss_gen) {
                             let _ = prepared_tx.send(frame);
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         metrics().ws_serializer_lagged.inc();
                         warn!("ws serializer lagged, dropped {n}");
+                        // No client's own queue reports this loss. Published before the next frame
+                        // is prepared, which is what makes `loss_gen` a fence.
+                        loss_gen += 1;
+                        loss_tx.send_replace(loss_gen);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -421,6 +432,7 @@ pub async fn serve(
             .inc();
         metrics().ws_clients.inc();
         let rx = prepared_tx.subscribe();
+        let loss = loss_rx.clone();
         let instruments = instruments.clone();
         let depth = depth.clone();
         let books = books.clone();
@@ -432,7 +444,7 @@ pub async fn serve(
         };
         tokio::spawn(async move {
             let _guard = guard;
-            if let Err(e) = serve_client(stream, rx, instruments, depth, books, cfg).await {
+            if let Err(e) = serve_client(stream, rx, loss, instruments, depth, books, cfg).await {
                 warn!(%peer, "client ended: {e}");
             }
         });
@@ -600,6 +612,19 @@ fn lag_repair_reaches(subs: &[SubFilter]) -> bool {
             .any(|f| f.admits_kind("book") || f.admits_kind("order_book"))
 }
 
+/// Account serializer loss generation `gen` against the one this client's books are repaired for.
+/// A client that cannot receive books holds none the loss could have left wrong, so it is covered.
+fn note_loss(gen: u64, subs: &[SubFilter], covered: &mut u64, repair_due: &mut bool) {
+    if gen <= *covered {
+        return;
+    }
+    if lag_repair_reaches(subs) {
+        *repair_due = true;
+    } else {
+        *covered = gen;
+    }
+}
+
 /// How much current state one [`replay_scoped`] call sends.
 ///
 /// The distinction is which products **cannot heal on their own**, and it is the whole reason a lag
@@ -692,9 +717,18 @@ where
         Vec::new()
     };
     let rebaselines: Vec<FeedMessage> = {
-        let guard = crate::model::lock(books);
+        // Locked per market, not across the scan: a serializer loss sends every book client here
+        // at once, and the arbiter folds each published batch under this mutex.
+        let keys: Vec<BookKey> = crate::model::lock(books)
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect();
         let mut out = Vec::new();
-        for (key, acc) in guard.iter() {
+        for key in &keys {
+            let guard = crate::model::lock(books);
+            let Some(acc) = guard.get(key) else {
+                continue;
+            };
             // The key's second element is the producer-side arbitration scope (`Feed::category`,
             // which keeps two universes' colliding instrument ids apart in the map); it is not a
             // filter dimension and never reaches the wire.
@@ -802,6 +836,7 @@ where
 async fn serve_client(
     stream: TcpStream,
     mut rx: broadcast::Receiver<Arc<PreparedFrame>>,
+    mut loss: watch::Receiver<u64>,
     instruments: InstrumentSnapshot,
     depth: DepthSnapshot,
     books: BookSnapshot,
@@ -818,6 +853,11 @@ async fn serve_client(
     // bootstrapped immediately instead of waiting for the next periodic book. (Quotes/trades are not
     // replayed - the next quote is itself full state.) `subs` is empty here, so this connect-time
     // replay is unfiltered.
+    //
+    // `covered` is the serializer loss generation this client's books are known to include. It is
+    // read before each covering replay materializes, so a loss landing in between is repaired again
+    // rather than assumed covered.
+    let mut covered = *loss.borrow_and_update();
     replay_scoped(
         &mut write,
         &instruments,
@@ -838,9 +878,9 @@ async fn serve_client(
     // a connection is healthy; `Burst` would then fire every one of them at once the moment a
     // market is withheld again.
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Lag repair state: when this client was last repaired, and whether a lag since then is still
-    // owed one. Both are needed — the pace alone would drop the repair a suppressed lag asked
-    // for, leaving that client's book wrong for as long as it stays connected.
+    // Lag repair state: when this client was last repaired, and whether a lag or serializer loss
+    // since then is still owed one. Both are needed — the pace alone would drop the repair a
+    // suppressed lag asked for, leaving that client's book wrong for as long as it stays connected.
     let mut last_lag_repair: Option<Instant> = None;
     let mut lag_repair_due = false;
 
@@ -848,11 +888,9 @@ async fn serve_client(
         // Discharge an owed lag repair here, at the top of the loop rather than in the `Lagged` arm
         // that owed it: a client that keeps lagging never reaches a quiet moment of its own, and one
         // that recovers would otherwise hold a stale book until its next lag. This runs on the next
-        // pass through the loop, so an owed repair goes out on this client's next frame or, on a
-        // silent feed, its next heartbeat tick — never later than that, and a silent feed is not one
-        // producing the batches the book is missing. Ordering against the live frames written in
-        // between is not a hazard: the re-baseline is materialized here, so it is current as of this
-        // moment and the batches that follow apply on top of it.
+        // pass through the loop: the next frame, loss notice or, if the pace held it, the
+        // `repair_at` deadline below. Book frames are suppressed until then, so none lands on a
+        // book missing the batches the repair restores.
         if lag_repair_ready(lag_repair_due, last_lag_repair, cfg.lag_repair_min_interval) {
             lag_repair_due = false;
             // Counts the repair *pass*, which is the quantity the pace above governs and the one
@@ -861,8 +899,9 @@ async fn serve_client(
             // deployment carrying no book-bearing feed). Counting frames instead would leave this
             // silent on exactly the deployments where a lag is worth reading about, and would make
             // its ratio against `dz_ws_client_lagged_total` unreadable: a gap would no longer mean
-            // "coalesced by the pace".
+            // "coalesced by the pace" (while no serializer loss adds passes of its own).
             metrics().ws_lag_repairs.inc();
+            covered = *loss.borrow_and_update();
             replay_scoped(
                 &mut write,
                 &instruments,
@@ -874,14 +913,16 @@ async fn serve_client(
             )
             .await?;
             // Stamped *after* the write, not before it, so the pace bounds the duty cycle and not
-            // merely the count. A repair is written into a client that is by definition slow, so
-            // the write itself can outlast the window — and a start-to-start pace would then make
-            // the next repair eligible the instant this one drained, leaving zero streaming in
-            // between and reproducing #149's shape at O(markets) instead of O(catalog). End-to-start
-            // guarantees the client gets a whole window of live frames between two repairs, however
-            // long a repair takes.
+            // merely the count. A repair may be written into a slow client, so the write itself
+            // can outlast the window — and a start-to-start pace would then make the next repair
+            // eligible the instant this one drained, leaving zero streaming in between and
+            // reproducing #149's shape at O(markets) instead of O(catalog). End-to-start guarantees
+            // a whole window between two repairs, however long a repair takes.
             last_lag_repair = Some(Instant::now());
         }
+        let repair_at = last_lag_repair
+            .filter(|_| lag_repair_due)
+            .map(|t| tokio::time::Instant::from_std(t + cfg.lag_repair_min_interval));
 
         tokio::select! {
             incoming = read.next() => match incoming {
@@ -969,6 +1010,14 @@ async fn serve_client(
                 }
             },
 
+            // A repair the pace held: wake for it rather than wait on a frame a quiet market may not send.
+            _ = tokio::time::sleep_until(repair_at.unwrap_or_else(tokio::time::Instant::now)), if repair_at.is_some() => {},
+
+            // A serializer loss, which nothing on `rx` reports.
+            Ok(()) = loss.changed() => {
+                note_loss(*loss.borrow(), &subs, &mut covered, &mut lag_repair_due);
+            },
+
             // Heartbeat tick: reap silent clients, otherwise ping to keep liveness measurable.
             _ = hb.tick() => {
                 if last_seen.elapsed() > cfg.idle_timeout {
@@ -983,6 +1032,18 @@ async fn serve_client(
             // upstream (see `serve`); here we only filter and write a cheap `Utf8Bytes` clone.
             msg = rx.recv() => match msg {
                 Ok(frame) => {
+                    // One match path for every kind, venue-level included: a dimension added to
+                    // `matches` cannot silently exempt half the feed.
+                    let pass = subs.is_empty()
+                        || subs.iter().any(|f| {
+                            f.matches(
+                                frame.source_id,
+                                &frame.venue,
+                                frame.symbol.as_deref(),
+                                frame.channel,
+                                frame.kind,
+                            )
+                        });
                     // A batch strictly older than the bootstrap this client was just sent: queued
                     // on `rx` before the replay read the market, so forwarding it would re-apply
                     // state the snapshot already carries — silently wrong on an incremental
@@ -1000,6 +1061,28 @@ async fn serve_client(
                     // bootstrap ends exactly at the last folded batch of that set, so re-applying
                     // lands on the same state.
                     if let Some(key) = &frame.book_market {
+                        // Checked here as well as in the `changed` arm, which `select!` may poll
+                        // after this one: a frame prepared after a loss must not land first.
+                        if loss.has_changed().unwrap_or(false) {
+                            note_loss(*loss.borrow_and_update(), &subs, &mut covered, &mut lag_repair_due);
+                        }
+                        // Owed a repair, cooldown included: applied now, this batch lands on a book
+                        // missing the ones lost, and the repair carries it anyway.
+                        if lag_repair_due {
+                            if pass {
+                                metrics().ws_frames_dropped.with_label_values(&[&frame.venue, "repair"]).inc();
+                            }
+                            continue;
+                        }
+                        // Prepared before a loss this client was since repaired or bootstrapped for,
+                        // so already in that replay. The watermark cannot exclude it: a tie passes,
+                        // and re-applied it reverts levels the lost batches moved.
+                        if frame.loss_gen < covered {
+                            if pass {
+                                metrics().ws_frames_dropped.with_label_values(&[&frame.venue, "watermark"]).inc();
+                            }
+                            continue;
+                        }
                         // A market this client was not bootstrapped for: an incremental batch
                         // applied to a book the client does not hold is a book it can never
                         // correct. A frame for it is also the cheapest evidence that the market has
@@ -1025,18 +1108,6 @@ async fn serve_client(
                             books_seen.watermarks.remove(key);
                         }
                     }
-                    // One match path for every kind, venue-level included: a dimension added to
-                    // `matches` cannot silently exempt half the feed.
-                    let pass = subs.is_empty()
-                        || subs.iter().any(|f| {
-                            f.matches(
-                                frame.source_id,
-                                &frame.venue,
-                                frame.symbol.as_deref(),
-                                frame.channel,
-                                frame.kind,
-                            )
-                        });
                     if pass {
                         metrics().ws_messages_sent.with_label_values(&[frame.kind]).inc();
                         metrics().ws_bytes_sent.with_label_values(&[frame.kind]).inc_by(frame.payload.len() as u64);
@@ -1235,7 +1306,7 @@ mod tests {
         use super::prepare;
         let mut b = book_batch("SOL", vec![level_update(BookSide::Bid, 0.62, 150.0)], true);
         let payload = |b: &NormalizedBook| {
-            prepare(&FeedMessage::Book(b.clone()))
+            prepare(&FeedMessage::Book(b.clone()), 0)
                 .expect("serializes")
                 .payload
                 .to_string()
@@ -1274,7 +1345,7 @@ mod tests {
             ws_send_ts_ns: 0,
             category: "default".into(),
         });
-        let f = prepare(&b).expect("serializes");
+        let f = prepare(&b, 0).expect("serializes");
         assert_eq!(f.kind, "book");
         assert_eq!(f.channel, Some(2));
         assert!(
@@ -1286,20 +1357,23 @@ mod tests {
             !f.payload.contains(r#""ws_send_ts_ns":0"#),
             "stamped, not left at 0"
         );
-        let i = prepare(&FeedMessage::Instrument(NormalizedInstrument {
-            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
-            tick_size: 0,
-            asset_class: 0,
-            venue: "KALSHI".into(),
-            source_name: "KALSHI".into(),
-            source_id: 0,
-            symbol: "KXBTCPERP".into(),
-            channel: 2,
-            instrument_id: 41,
-            category: "default".into(),
-            price_exponent: -2,
-            qty_exponent: -2,
-        }))
+        let i = prepare(
+            &FeedMessage::Instrument(NormalizedInstrument {
+                symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
+                tick_size: 0,
+                asset_class: 0,
+                venue: "KALSHI".into(),
+                source_name: "KALSHI".into(),
+                source_id: 0,
+                symbol: "KXBTCPERP".into(),
+                channel: 2,
+                instrument_id: 41,
+                category: "default".into(),
+                price_exponent: -2,
+                qty_exponent: -2,
+            }),
+            0,
+        )
         .expect("serializes");
         assert_eq!(i.kind, "instrument");
         assert_eq!(i.channel, Some(2));
@@ -1309,7 +1383,7 @@ mod tests {
         );
 
         assert_eq!(
-            prepare(&FeedMessage::Quote(sample_quote()))
+            prepare(&FeedMessage::Quote(sample_quote()), 0)
                 .expect("serializes")
                 .channel,
             None
@@ -1327,13 +1401,13 @@ mod tests {
         b.venue = unregistered.into();
         b.source_name = unregistered.into();
         b.source_id = 4242;
-        let f = prepare(&FeedMessage::Book(b)).expect("serializes");
+        let f = prepare(&FeedMessage::Book(b), 0).expect("serializes");
         assert_eq!(f.book_market.as_ref().map(|k| k.0.id()), Some(0));
         assert_eq!(f.source_id, 0, "the replay key's id, not the wire's");
 
         let mut q = sample_quote();
         q.source_id = 4242;
-        let f = prepare(&FeedMessage::Quote(q)).expect("serializes");
+        let f = prepare(&FeedMessage::Quote(q), 0).expect("serializes");
         assert_eq!(f.source_id, 4242, "a non-book frame keeps its wire id");
     }
 
@@ -2105,12 +2179,12 @@ mod tests {
         order.order_level = true;
         order.changes[0].order_id = 7;
 
-        let plain = prepare(&FeedMessage::Book(level)).expect("serializes");
+        let plain = prepare(&FeedMessage::Book(level), 0).expect("serializes");
         assert_eq!(
             plain.kind, "book",
             "a price-aggregated market keeps the type it always had"
         );
-        let f = prepare(&FeedMessage::Book(order)).expect("serializes");
+        let f = prepare(&FeedMessage::Book(order), 0).expect("serializes");
         assert_eq!(f.kind, "order_book");
         assert!(
             f.payload.as_str().contains(r#""type":"order_book""#),
@@ -2996,7 +3070,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (prepared_tx, prepared_rx) = broadcast::channel(1);
         for _ in 0..2 {
-            let frame = prepare(&FeedMessage::Quote(sample_quote())).expect("serializes");
+            let frame = prepare(&FeedMessage::Quote(sample_quote()), 0).expect("serializes");
             assert!(prepared_tx.send(frame).is_ok(), "the receiver is alive");
         }
 
@@ -3025,6 +3099,7 @@ mod tests {
             serve_client(
                 stream,
                 prepared_rx,
+                tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
@@ -3067,7 +3142,7 @@ mod tests {
         // Two sends with no await between them: the runtime is current-thread, so the client task
         // cannot drain the first, and the capacity-1 buffer overflows deterministically.
         for _ in 0..2 {
-            let frame = prepare(&FeedMessage::Quote(sample_quote())).expect("serializes");
+            let frame = prepare(&FeedMessage::Quote(sample_quote()), 0).expect("serializes");
             assert!(prepared_tx.send(frame).is_ok(), "the receiver is alive");
         }
 
@@ -3119,6 +3194,7 @@ mod tests {
             serve_client(
                 stream,
                 prepared_rx,
+                tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(defs)),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
@@ -3178,14 +3254,17 @@ mod tests {
         );
         // `recv_ts_ns` is the watermark's unit, so the queued frames straddle the fold at `N`.
         let queued = |recv_ts_ns: u64, price: f64| {
-            prepare(&FeedMessage::Book(NormalizedBook {
-                recv_ts_ns,
-                category: "perps".into(),
-                channel: 2,
-                instrument_id: 41,
-                changes: vec![level_update(BookSide::Bid, price, 10.0)],
-                ..book_batch("KXBTCPERP", Vec::new(), true)
-            }))
+            prepare(
+                &FeedMessage::Book(NormalizedBook {
+                    recv_ts_ns,
+                    category: "perps".into(),
+                    channel: 2,
+                    instrument_id: 41,
+                    changes: vec![level_update(BookSide::Bid, price, 10.0)],
+                    ..book_batch("KXBTCPERP", Vec::new(), true)
+                }),
+                0,
+            )
             .expect("serializes")
         };
 
@@ -3235,6 +3314,7 @@ mod tests {
             serve_client(
                 stream,
                 prepared_rx,
+                tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
@@ -3290,14 +3370,17 @@ mod tests {
             41u32,
         );
         let tied = |changes: Vec<BookChange>, last: bool| {
-            prepare(&FeedMessage::Book(NormalizedBook {
-                recv_ts_ns: T,
-                category: "perps".into(),
-                channel: 2,
-                instrument_id: 41,
-                last,
-                ..book_batch("KXBTCPERP", changes, last)
-            }))
+            prepare(
+                &FeedMessage::Book(NormalizedBook {
+                    recv_ts_ns: T,
+                    category: "perps".into(),
+                    channel: 2,
+                    instrument_id: 41,
+                    last,
+                    ..book_batch("KXBTCPERP", changes, last)
+                }),
+                0,
+            )
             .expect("serializes")
         };
 
@@ -3351,6 +3434,7 @@ mod tests {
             serve_client(
                 stream,
                 prepared_rx,
+                tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
@@ -3403,14 +3487,17 @@ mod tests {
             41u32,
         );
         let queued = |recv_ts_ns: u64, price: f64| {
-            prepare(&FeedMessage::Book(NormalizedBook {
-                recv_ts_ns,
-                category: "perps".into(),
-                channel: 2,
-                instrument_id: 41,
-                changes: vec![level_update(BookSide::Bid, price, 10.0)],
-                ..book_batch("KXBTCPERP", Vec::new(), true)
-            }))
+            prepare(
+                &FeedMessage::Book(NormalizedBook {
+                    recv_ts_ns,
+                    category: "perps".into(),
+                    channel: 2,
+                    instrument_id: 41,
+                    changes: vec![level_update(BookSide::Bid, price, 10.0)],
+                    ..book_batch("KXBTCPERP", Vec::new(), true)
+                }),
+                0,
+            )
             .expect("serializes")
         };
 
@@ -3469,6 +3556,7 @@ mod tests {
             serve_client(
                 stream,
                 prepared_rx,
+                tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
@@ -3565,6 +3653,7 @@ mod tests {
             serve_client(
                 stream,
                 prepared_rx,
+                tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
@@ -3585,14 +3674,17 @@ mod tests {
             .snapshot
         );
         let live = |recv_ts_ns: u64| {
-            prepare(&FeedMessage::Book(NormalizedBook {
-                recv_ts_ns,
-                category: "perps".into(),
-                channel: 2,
-                instrument_id: 41,
-                changes: vec![level_update(BookSide::Bid, 0.55, 10.0)],
-                ..book_batch("KXBTCPERP", Vec::new(), true)
-            }))
+            prepare(
+                &FeedMessage::Book(NormalizedBook {
+                    recv_ts_ns,
+                    category: "perps".into(),
+                    channel: 2,
+                    instrument_id: 41,
+                    changes: vec![level_update(BookSide::Bid, 0.55, 10.0)],
+                    ..book_batch("KXBTCPERP", Vec::new(), true)
+                }),
+                0,
+            )
             .expect("serializes")
         };
         assert!(prepared_tx.send(live(1)).is_ok(), "receiver alive");
@@ -3628,7 +3720,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (prepared_tx, prepared_rx) = broadcast::channel(1);
-        let quote = || prepare(&FeedMessage::Quote(sample_quote())).expect("serializes");
+        let quote = || prepare(&FeedMessage::Quote(sample_quote()), 0).expect("serializes");
         for _ in 0..2 {
             assert!(prepared_tx.send(quote()).is_ok(), "the receiver is alive");
         }
@@ -3658,6 +3750,7 @@ mod tests {
             serve_client(
                 stream,
                 prepared_rx,
+                tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
@@ -3738,6 +3831,7 @@ mod tests {
             serve_client(
                 stream,
                 prepared_rx,
+                tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
@@ -3768,7 +3862,7 @@ mod tests {
         // The client is parked on `recv` and holds a book-excluding filter; overflow it.
         let before = metrics().ws_lag_repairs.get();
         for _ in 0..2 {
-            let frame = prepare(&FeedMessage::Quote(sample_quote())).expect("serializes");
+            let frame = prepare(&FeedMessage::Quote(sample_quote()), 0).expect("serializes");
             assert!(prepared_tx.send(frame).is_ok(), "the receiver is alive");
         }
         let quote = next_frame(&mut ws, Duration::from_secs(2))
@@ -3827,6 +3921,7 @@ mod tests {
             serve_client(
                 stream,
                 prepared_rx,
+                tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
@@ -3858,7 +3953,7 @@ mod tests {
 
         let before = metrics().ws_lag_repairs.get();
         for _ in 0..2 {
-            let frame = prepare(&FeedMessage::Quote(sample_quote())).expect("serializes");
+            let frame = prepare(&FeedMessage::Quote(sample_quote()), 0).expect("serializes");
             assert!(prepared_tx.send(frame).is_ok(), "the receiver is alive");
         }
         let survivor = next_frame(&mut ws, Duration::from_secs(2))
@@ -3951,6 +4046,7 @@ mod tests {
             serve_client(
                 stream,
                 prepared_rx,
+                tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
@@ -3970,7 +4066,7 @@ mod tests {
         // First lag: repaired immediately — a client's only correction must not wait on the pace.
         let before = metrics().ws_lag_repairs.get();
         for _ in 0..2 {
-            let frame = prepare(&FeedMessage::Quote(sample_quote())).expect("serializes");
+            let frame = prepare(&FeedMessage::Quote(sample_quote()), 0).expect("serializes");
             assert!(prepared_tx.send(frame).is_ok(), "the receiver is alive");
         }
         let repair = next_frame(&mut ws, Duration::from_secs(2))
@@ -3986,7 +4082,7 @@ mod tests {
         // Second lag, inside the window: held. Reading the frame that survived it proves the
         // `Lagged` arm has already run, so an unchanged counter here is suppression, not a race.
         for _ in 0..2 {
-            let frame = prepare(&FeedMessage::Quote(sample_quote())).expect("serializes");
+            let frame = prepare(&FeedMessage::Quote(sample_quote()), 0).expect("serializes");
             assert!(prepared_tx.send(frame).is_ok(), "the receiver is alive");
         }
         let survivor = next_frame(&mut ws, Duration::from_secs(2))
@@ -3999,19 +4095,11 @@ mod tests {
             "a lag inside the window is coalesced, not repaired"
         );
 
-        // Once the window passes the held repair goes out on this client's next frame. The loop
-        // discharges at its top, so the quote that wakes it is written first and the re-baseline
-        // follows — the ordering is safe either way, the re-baseline is materialized when it is sent.
-        tokio::time::sleep(window + Duration::from_millis(300)).await;
-        let frame = prepare(&FeedMessage::Quote(sample_quote())).expect("serializes");
-        assert!(prepared_tx.send(frame).is_ok(), "the receiver is alive");
-        let waker = next_frame(&mut ws, Duration::from_secs(2))
+        // Once the window passes the held repair goes out with nothing else on the feed: the loop
+        // wakes for its deadline, well before the 30s heartbeat.
+        let held = next_frame(&mut ws, window * 4)
             .await
-            .expect("the quote that wakes the loop");
-        assert!(waker.contains(r#""type":"quote""#), "got {waker}");
-        let held = next_frame(&mut ws, Duration::from_secs(2))
-            .await
-            .expect("the held repair");
+            .expect("the held repair, on its deadline");
         assert_eq!(
             parse_book(&held).instrument_id,
             41,
@@ -4021,6 +4109,312 @@ mod tests {
             metrics().ws_lag_repairs.get(),
             before + 2,
             "exactly one further pass: the held one"
+        );
+
+        srv.abort();
+    }
+
+    fn loss_market() -> crate::model::BookKey {
+        (
+            crate::model::SourceKey::unassigned("KALSHI"),
+            Arc::<str>::from("perps"),
+            2u8,
+            41u32,
+        )
+    }
+
+    /// One complete batch for [`loss_market`].
+    fn loss_batch(changes: Vec<BookChange>, recv_ts_ns: u64) -> NormalizedBook {
+        NormalizedBook {
+            recv_ts_ns,
+            category: "perps".into(),
+            channel: 2,
+            instrument_id: 41,
+            changes,
+            ..book_batch("KXBTCPERP", Vec::new(), true)
+        }
+    }
+
+    fn clear_both() -> BookChange {
+        BookChange {
+            action: BookAction::Clear,
+            side: BookSide::Both,
+            price: 0.0,
+            size: 0.0,
+            order_id: 0,
+        }
+    }
+
+    /// A `serve_client` whose serializer the test plays: it holds the prepared ring and the loss
+    /// generation, and `books` (baselined at `0.50 x 1`) is the canonical replay map.
+    async fn loss_client(
+        window: Duration,
+    ) -> (
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+        broadcast::Sender<Arc<super::PreparedFrame>>,
+        tokio::sync::watch::Sender<u64>,
+        std::net::SocketAddr,
+        crate::model::BookSnapshot,
+    ) {
+        let books = Arc::new(Mutex::new(BookReplay::default()));
+        fold(
+            &books,
+            &loss_market(),
+            &loss_batch(
+                vec![clear_both(), level_update(BookSide::Bid, 0.50, 1.0)],
+                10,
+            ),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (prepared_tx, prepared_rx) = broadcast::channel(64);
+        let (loss_tx, loss_rx) = tokio::sync::watch::channel(0);
+        let cfg = WsConfig {
+            heartbeat: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(60),
+            max_clients: 8,
+            max_subs: 8,
+            max_inbound_per_min: 600,
+            broadcast_capacity: 64,
+            lag_repair_min_interval: window,
+            bootstrap_release_deadline: super::BOOTSTRAP_RELEASE_DEADLINE,
+        };
+        let served = books.clone();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            super::serve_client(
+                stream,
+                prepared_rx,
+                loss_rx,
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(Mutex::new(HashMap::new())),
+                served,
+                cfg,
+            )
+            .await
+        });
+        (srv, prepared_tx, loss_tx, addr, books)
+    }
+
+    /// Apply a book frame the way a consumer does, asserting it is one.
+    fn consume(book: &mut BookAccumulator, frame: &str) -> NormalizedBook {
+        let b = parse_book(frame);
+        book.apply(&b);
+        b
+    }
+
+    fn matches_canonical(books: &crate::model::BookSnapshot, client: &BookAccumulator) -> bool {
+        crate::model::lock(books)
+            .get(&loss_market())
+            .is_some_and(|c| c.same_state(client))
+    }
+
+    /// A serializer loss reaches no client's queue, so a client with nothing else arriving must still
+    /// be re-baselined — on the loss notice, not on its 30s heartbeat.
+    #[tokio::test]
+    #[serial]
+    async fn a_serializer_loss_rebaselines_a_client_with_nothing_queued() {
+        let (srv, _prepared_tx, loss_tx, addr, books) =
+            loss_client(super::LAG_REPAIR_MIN_INTERVAL).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let mut client = BookAccumulator::new("KXBTCPERP".into());
+        consume(
+            &mut client,
+            &next_frame(&mut ws, Duration::from_secs(2))
+                .await
+                .expect("bootstrap"),
+        );
+        let (repairs, client_lags) = (
+            metrics().ws_lag_repairs.get(),
+            metrics().ws_client_lagged.get(),
+        );
+
+        fold(
+            &books,
+            &loss_market(),
+            &loss_batch(vec![level_update(BookSide::Bid, 0.50, 2.0)], 20),
+        );
+        loss_tx.send_replace(1);
+
+        let repair = next_frame(&mut ws, Duration::from_secs(2))
+            .await
+            .expect("a repair well before the heartbeat");
+        assert_eq!(
+            consume(&mut client, &repair).changes[0].action,
+            BookAction::Clear
+        );
+        assert!(matches_canonical(&books, &client), "got {repair}");
+        assert_eq!(metrics().ws_lag_repairs.get(), repairs + 1);
+        assert_eq!(
+            metrics().ws_client_lagged.get(),
+            client_lags,
+            "not a client lag"
+        );
+        assert_eq!(next_frame(&mut ws, Duration::from_millis(200)).await, None);
+
+        srv.abort();
+    }
+
+    /// A loss inside the pace window holds the repair to its deadline, and every book batch arriving
+    /// meanwhile is held back with it: applied, it would land on a book missing the lost one.
+    #[tokio::test]
+    #[serial]
+    async fn a_loss_inside_the_pace_window_leaks_no_batch_before_its_repair() {
+        use super::prepare;
+
+        let window = Duration::from_millis(500);
+        let (srv, prepared_tx, loss_tx, addr, books) = loss_client(window).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let mut client = BookAccumulator::new("KXBTCPERP".into());
+        consume(
+            &mut client,
+            &next_frame(&mut ws, Duration::from_secs(2))
+                .await
+                .expect("bootstrap"),
+        );
+
+        fold(
+            &books,
+            &loss_market(),
+            &loss_batch(vec![level_update(BookSide::Bid, 0.50, 2.0)], 20),
+        );
+        loss_tx.send_replace(1);
+        consume(
+            &mut client,
+            &next_frame(&mut ws, Duration::from_secs(2))
+                .await
+                .expect("first repair"),
+        );
+        let held = metrics()
+            .ws_frames_dropped
+            .with_label_values(&["KALSHI", "repair"])
+            .get();
+
+        fold(
+            &books,
+            &loss_market(),
+            &loss_batch(vec![level_update(BookSide::Bid, 0.51, 3.0)], 30),
+        );
+        loss_tx.send_replace(2);
+        let live = loss_batch(vec![level_update(BookSide::Bid, 0.52, 4.0)], 40);
+        fold(&books, &loss_market(), &live);
+        assert!(prepared_tx
+            .send(prepare(&FeedMessage::Book(live), 2).expect("serializes"))
+            .is_ok());
+
+        let repair = next_frame(&mut ws, window * 4)
+            .await
+            .expect("the held repair, on its deadline");
+        assert_eq!(
+            consume(&mut client, &repair).changes[0].action,
+            BookAction::Clear,
+            "no delta may precede the repair, got {repair}"
+        );
+        assert!(matches_canonical(&books, &client), "got {repair}");
+        assert_eq!(
+            metrics()
+                .ws_frames_dropped
+                .with_label_values(&["KALSHI", "repair"])
+                .get(),
+            held + 1
+        );
+        assert_eq!(next_frame(&mut ws, Duration::from_millis(200)).await, None);
+
+        srv.abort();
+    }
+
+    /// A batch prepared before a loss and dequeued after the client's repair for it must not be
+    /// applied. A tie with the repair's watermark passes that gate, so only the generation keeps it
+    /// from reverting the level the lost batch moved.
+    #[tokio::test]
+    #[serial]
+    async fn a_pre_loss_batch_tied_with_the_repair_never_follows_it() {
+        use super::prepare;
+
+        let (srv, prepared_tx, loss_tx, addr, books) =
+            loss_client(super::LAG_REPAIR_MIN_INTERVAL).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let mut client = BookAccumulator::new("KXBTCPERP".into());
+        consume(
+            &mut client,
+            &next_frame(&mut ws, Duration::from_secs(2))
+                .await
+                .expect("bootstrap"),
+        );
+
+        let pre = loss_batch(vec![level_update(BookSide::Bid, 0.50, 2.0)], 50);
+        fold(&books, &loss_market(), &pre);
+        fold(
+            &books,
+            &loss_market(),
+            &loss_batch(vec![level_update(BookSide::Bid, 0.50, 3.0)], 50),
+        );
+        loss_tx.send_replace(1);
+
+        let repair = next_frame(&mut ws, Duration::from_secs(2))
+            .await
+            .expect("repair");
+        assert_eq!(
+            consume(&mut client, &repair).changes[0].action,
+            BookAction::Clear
+        );
+        assert!(matches_canonical(&books, &client), "got {repair}");
+        // Stamped before the loss, reaching the client only now: still queued behind the repair.
+        assert!(prepared_tx
+            .send(prepare(&FeedMessage::Book(pre), 0).expect("serializes"))
+            .is_ok());
+        assert_eq!(
+            next_frame(&mut ws, Duration::from_millis(200)).await,
+            None,
+            "the pre-loss batch must not cross the repair"
+        );
+
+        srv.abort();
+    }
+
+    /// A client accepted while the serializer was losing batches is bootstrapped past that loss:
+    /// it gets one baseline, no repair for a loss the baseline already holds, and the pre-loss batch
+    /// queued for it before the bootstrap is not applied on top.
+    #[tokio::test]
+    #[serial]
+    async fn a_client_joining_after_a_loss_is_bootstrapped_once_past_it() {
+        use super::prepare;
+
+        let (srv, prepared_tx, loss_tx, addr, books) =
+            loss_client(super::LAG_REPAIR_MIN_INTERVAL).await;
+        let pre = loss_batch(vec![level_update(BookSide::Bid, 0.50, 2.0)], 50);
+        fold(&books, &loss_market(), &pre);
+        assert!(prepared_tx
+            .send(prepare(&FeedMessage::Book(pre), 0).expect("serializes"))
+            .is_ok());
+        fold(
+            &books,
+            &loss_market(),
+            &loss_batch(vec![level_update(BookSide::Bid, 0.50, 3.0)], 50),
+        );
+        loss_tx.send_replace(1);
+        let repairs = metrics().ws_lag_repairs.get();
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let mut client = BookAccumulator::new("KXBTCPERP".into());
+        let bootstrap = next_frame(&mut ws, Duration::from_secs(2))
+            .await
+            .expect("bootstrap");
+        consume(&mut client, &bootstrap);
+        assert!(matches_canonical(&books, &client), "got {bootstrap}");
+        assert_eq!(next_frame(&mut ws, Duration::from_millis(300)).await, None);
+        assert_eq!(
+            metrics().ws_lag_repairs.get(),
+            repairs,
+            "the bootstrap covers the loss"
         );
 
         srv.abort();

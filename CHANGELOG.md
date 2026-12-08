@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocked every unrelated pull request until now.
 
 ### Fixed
+- **A book batch the WebSocket sink's shared serializer dropped left every client's `book` and `order_book` wrong until the producer next re-baselined the market.** The serializer only counted the loss, and no client's own queue reported it, so clients kept applying deltas to a stale book. Each loss now gets every book client the paced `clear`-led repair its own lag would, with book batches withheld until it goes out, and a repair the pace holds is sent when the pace lapses instead of on the client's next frame or heartbeat (malbeclabs/infra#4092).
 - **Native quote bodies could print a wrong last digit for prices or sizes past ~15 significant digits**, because they rendered from `f64`. They now render from the wire integers, except book-sourced quotes.
 - **The feed registry accepted a `category` outside `[a-z0-9-]+`**, which yields market-data instrument ids that never resolve. The loader now refuses it like its other validation errors.
 - **After a reboot or `docker stop`/`start`, the container had no tunnel.** The stop disconnects the session and nothing reconnected it. The entrypoint now reconnects on the next start when it was the one that disconnected.
