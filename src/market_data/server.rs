@@ -76,8 +76,8 @@ pub struct Request {
     pub method: String,
     /// The target's path as sent, not percent-decoded: routes match it exactly.
     pub path: String,
-    /// Every query pair, percent-decoded, in wire order. Repeats and empty values are kept; a query
-    /// with an empty segment (`a=1&&b=2`) is refused before this is built.
+    /// Every query pair, percent-decoded, in wire order. Repeats and empty values are kept; empty
+    /// segments (`a=1&&b=2`) are skipped here and refused by the routes that read a query.
     pub params: Vec<(String, String)>,
     /// `key_encoded[i]` is true when `params[i]`'s key held a `%` on the wire, so a route can refuse
     /// a key that only matches its name once decoded (`%76enue`).
@@ -241,10 +241,6 @@ fn parse_head(head: &[u8]) -> Result<Request, &'static str> {
     }
 
     let (path, raw_query) = target.split_once('?').unwrap_or((target, ""));
-    // `?&venue=x&` and `?venue=x` would be two spellings, so two cache keys, of one request.
-    if !raw_query.is_empty() && raw_query.split('&').any(str::is_empty) {
-        return Err("empty_param");
-    }
     let (mut params, mut key_encoded) = (Vec::new(), Vec::new());
     for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -345,6 +341,7 @@ fn wants_keep_alive(req: &Request) -> bool {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -611,6 +608,7 @@ fn headers_ok(resp: &mut FtResponse, req: &Request, cfg: &RouteConfig) -> bool {
 fn status_label(status: u16) -> &'static str {
     match status {
         200 => "200",
+        308 => "308",
         400 => "400",
         404 => "404",
         405 => "405",
@@ -1323,30 +1321,6 @@ mod tests {
             assert_eq!(r.body, own(kind).body, "{}", kind.slug());
             assert_eq!(r.header("content-type"), Some("application/problem+json"));
             assert_eq!(r.header("cache-control"), Some("no-store"), "{}", r.status);
-        }
-    }
-
-    #[test]
-    fn a_query_with_an_empty_segment_is_refused() {
-        let addr = testing::spawn(snapshot());
-        for target in [
-            "/v1/quote?&venue=x",
-            "/v1/quote?venue=x&",
-            "/v1/quote?a=1&&b=2",
-            "/?&",
-        ] {
-            let r = refused(
-                addr,
-                format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
-            );
-            let b: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-            assert_eq!(b["code"], "malformed-request", "{target}");
-        }
-        // A bare `?` is no query at all, and an empty value is the route's to judge.
-        for target in ["/nope?", "/nope?a=&b"] {
-            assert!(
-                parse_head(format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).is_ok()
-            );
         }
     }
 

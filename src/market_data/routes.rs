@@ -163,12 +163,18 @@ fn readyz(ctx: &RequestCtx) -> FtResponse {
 
 /// `GET /`: the index the builder rendered when the allowlist loaded. Not gated on readiness: it
 /// describes the API, not the market. It depends on nothing but the snapshot, so it is cached like
-/// any other answer fixed by the cache key and the snapshot.
-fn index(_: &Request, ctx: &RequestCtx) -> FtResponse {
+/// any other answer fixed by the cache key and the snapshot, but only with no query: it reads none,
+/// so each query would be one more cached copy a caller could mint.
+fn index(req: &Request, ctx: &RequestCtx) -> FtResponse {
+    let policy = if req.raw_query.is_empty() {
+        CachePolicy::Negative
+    } else {
+        CachePolicy::NoStore
+    };
     FtResponse {
         status: 200,
         content_type: TEXT_PLAIN,
-        headers: vec![("Cache-Control", cache_control(CachePolicy::Negative).into())],
+        headers: vec![("Cache-Control", cache_control(policy).into())],
         body: ctx.snapshot.index.to_vec(),
     }
 }
@@ -305,7 +311,11 @@ mod tests {
     }
 
     #[test]
-    fn root_is_cached_as_a_snapshot_answer() {
+    fn root_is_cached_as_a_snapshot_answer_only_with_no_query() {
+        for target in ["/?venue=x", "/?client=a"] {
+            let r = route(&get(target), &ctx(fixture()));
+            assert_eq!(header(&r, "cache-control"), Some("no-store"), "{target}");
+        }
         let r = route(&get("/"), &ctx(fixture()));
         assert_eq!(
             header(&r, "cache-control"),
@@ -866,6 +876,53 @@ mod tests {
                 assert!(head.body.is_empty());
                 assert_eq!(strip(head), strip(get(addr, target)), "{target}");
             }
+        }
+
+        /// The one header holding request text: a `308`'s location, which is the configured base
+        /// and the decoded values, each limited to characters a URL carries as they are.
+        #[test]
+        fn a_redirect_carries_only_the_canonical_location() {
+            let addr = server();
+            let r = get(
+                addr,
+                "/v1/quote?venue=hyperliquid&symbol=xyz%3ATSLA&client=%0D%0A",
+            );
+            assert_eq!(r.status, 308);
+            assert_eq!(
+                r.header("location"),
+                Some("https://md.example/v1/quote?venue=hyperliquid&symbol=xyz:TSLA")
+            );
+            assert_eq!(r.cache(), NEGATIVE);
+            common("308", &r);
+            let mut names: Vec<String> = r
+                .headers
+                .iter()
+                .map(|(n, _)| n.to_ascii_lowercase())
+                .collect();
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                [
+                    "access-control-allow-origin",
+                    "cache-control",
+                    "connection",
+                    "content-length",
+                    "content-type",
+                    "date",
+                    "link",
+                    "location",
+                    "vary",
+                    "x-content-type-options",
+                    "x-robots-tag",
+                ]
+            );
+            // A value that would need encoding again is refused, never placed in a location.
+            let r = get(
+                addr,
+                "/v1/quote?venue=hyperliquid&symbol=EV%0D%0AX-Evil%3A%201",
+            );
+            assert_eq!(r.status, 400);
+            assert_eq!(r.header("location"), None);
         }
 
         #[test]

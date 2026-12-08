@@ -20,10 +20,13 @@ use crate::{
     market_data::{
         allowlist::DEFAULT_RETRY_AFTER_S,
         native::{
-            ambiguous_instrument, markets_body, quote_body, FreshnessReport, InstrumentView, Links,
-            MarketView, NativeId,
+            ambiguous_instrument, markets_body, quote_body, unknown_instrument, FreshnessReport,
+            InstrumentView, Links, MarketView, NativeId,
         },
-        params::{check_venue, parse_markets, parse_quote, ParamError, Target},
+        near_match::near_matches,
+        params::{
+            check_venue, parse_markets, parse_quote, Invalid, ParamError, Target, MARKETS_KEYS,
+        },
         response::{cache_control, CachePolicy, Problem, ProblemKind},
         server::{FtResponse, Request, RequestCtx},
         snapshot::{InstrumentEntry, Lookup, MarketDataSnapshot, Retired},
@@ -36,6 +39,7 @@ pub const PAGE_SIZE: usize = 500;
 
 const PROBLEM_JSON: &str = "application/problem+json";
 const JSON: &str = "application/json";
+const TEXT_PLAIN: &str = "text/plain; charset=utf-8";
 
 /// What one request resolved to. [`render`] turns it into the response.
 #[derive(Debug)]
@@ -46,10 +50,12 @@ pub enum Outcome<'a> {
     Ambiguous(Problem),
     /// A parameter or venue rule refused the request.
     Refused(ParamError),
-    /// Nothing by that symbol or id; `false` while the venue's lists are still filling.
-    Unknown {
-        lists_complete: bool,
-    },
+    /// A valid request sent with a percent-encoded value: the canonical URL to redirect to.
+    Redirect(String),
+    /// Nothing by that symbol or id, and the venue's lists are complete.
+    Unknown(Problem),
+    /// Nothing by that symbol or id while the venue's lists are still filling.
+    Filling,
     NotReady,
     NotWarm {
         retry_after_s: u32,
@@ -76,11 +82,17 @@ pub fn quote<'a>(req: &Request, ctx: &'a RequestCtx) -> Outcome<'a> {
     if let Some(early) = ready_venue(snap, &p.venue, ctx.now_ns) {
         return early;
     }
+    let links = &ctx.config.links;
+    if p.encoded {
+        return Outcome::Redirect(match &p.target {
+            Target::Symbol(symbol) => links.quote_by_symbol(&p.venue, symbol),
+            Target::Id(id) => links.quote_by_id(&p.venue, id),
+        });
+    }
     let found = match &p.target {
         Target::Symbol(symbol) => snap.lookup(&p.venue, symbol),
         Target::Id(id) => snap.lookup_key(&p.venue, &book_key(snap, &p.venue, id)),
     };
-    let links = &ctx.config.links;
     match found {
         Lookup::Found(e) => {
             // A value with neither side is no value, for the body and the verdict alike.
@@ -102,13 +114,32 @@ pub fn quote<'a>(req: &Request, ctx: &'a RequestCtx) -> Outcome<'a> {
         }
         Lookup::NotWarm { retry_after_s } => Outcome::NotWarm { retry_after_s },
         Lookup::Retired(r) => Outcome::Retired(r),
-        Lookup::Unknown { lists_complete } => Outcome::Unknown { lists_complete },
+        Lookup::Unknown {
+            lists_complete: false,
+        } => Outcome::Filling,
+        Lookup::Unknown {
+            lists_complete: true,
+        } => {
+            let hints = match &p.target {
+                Target::Symbol(symbol) => {
+                    let names = snap.symbols(&p.venue);
+                    near_matches(symbol, names, |&id| &*snap.entry(id).symbol)
+                        .into_iter()
+                        .map(|&id| (view(snap.entry(id)), !snap.entry(id).ambiguous))
+                        .collect()
+                }
+                Target::Id(_) => Vec::new(),
+            };
+            Outcome::Unknown(unknown_instrument(&p.venue, &hints, links))
+        }
         // Unreachable: `check_venue` has passed, so the snapshot serves or retires the venue.
         Lookup::UnknownVenue => {
             debug_assert!(false, "check_venue passed an unknown venue");
             Outcome::Refused(ParamError {
                 kind: ProblemKind::UnknownVenue,
                 parameter: None,
+                invalid: None,
+                allowed: &[],
                 venues: snap.venues().map(str::to_owned).collect(),
             })
         }
@@ -140,15 +171,18 @@ pub fn markets<'a>(req: &Request, ctx: &'a RequestCtx) -> Outcome<'a> {
             }) {
                 Ok(i) => i + 1,
                 Err(_) => {
-                    return Outcome::Refused(ParamError {
-                        kind: ProblemKind::InvalidParameter,
-                        parameter: Some("cursor".into()),
-                        venues: Vec::new(),
-                    })
+                    return Outcome::Refused(ParamError::invalid(
+                        "cursor",
+                        Invalid::NotListed,
+                        MARKETS_KEYS,
+                    ))
                 }
             }
         }
     };
+    if p.encoded {
+        return Outcome::Redirect(ctx.config.links.markets(&p.venue, p.cursor.as_ref()));
+    }
     let page = &ids[start..ids.len().min(start + PAGE_SIZE)];
     let next = page
         .last()
@@ -278,11 +312,22 @@ pub fn render(outcome: Outcome, links: &Links) -> FtResponse {
             };
             return ok(&body, policy);
         }
-        Outcome::Ambiguous(p) => (p, None),
+        // Cached like any answer fixed by the key and the snapshot: one per encoded spelling, each
+        // naming the one canonical URL. The location is built from the configured base and the
+        // decoded values, which `params` has limited to characters a URL carries as they are.
+        Outcome::Redirect(location) => {
+            let mut r = response(308, TEXT_PLAIN, Vec::new(), CachePolicy::Negative, None);
+            r.headers.push(("Location", location));
+            return r;
+        }
+        Outcome::Ambiguous(p) | Outcome::Unknown(p) => (p, None),
         Outcome::Refused(e) => {
             let mut extensions = Vec::new();
-            if let Some(key) = e.parameter {
+            if let Some(key) = &e.parameter {
                 extensions.push(("parameter", json!(key)));
+            }
+            if !e.allowed.is_empty() {
+                extensions.push(("allowed", json!(e.allowed)));
             }
             if matches!(
                 e.kind,
@@ -290,21 +335,9 @@ pub fn render(outcome: Outcome, links: &Links) -> FtResponse {
             ) {
                 extensions.push(("venues", json!(e.venues)));
             }
-            (problem(e.kind, refusal_detail(e.kind), extensions), None)
+            (problem(e.kind, refusal_detail(&e), extensions), None)
         }
-        Outcome::Unknown {
-            lists_complete: true,
-        } => (
-            problem(
-                ProblemKind::UnknownInstrument,
-                "No instrument of this venue matches the request.",
-                Vec::new(),
-            ),
-            None,
-        ),
-        Outcome::Unknown {
-            lists_complete: false,
-        } => retry(
+        Outcome::Filling => retry(
             ProblemKind::NotWarm,
             "The venue's instrument list is still loading; retry after the given seconds.",
             DEFAULT_RETRY_AFTER_S,
@@ -365,14 +398,34 @@ fn response(
     }
 }
 
-fn refusal_detail(kind: ProblemKind) -> &'static str {
-    match kind {
-        ProblemKind::UnknownParameter => "The route does not take this parameter.",
-        ProblemKind::RepeatedParameter => "A parameter may appear only once.",
-        ProblemKind::InstrumentRequired => "Name exactly one instrument, by symbol or by id.",
-        ProblemKind::InvalidVenue => "Venue ids are lowercase; use one of the listed venues.",
-        ProblemKind::UnknownVenue => "No venue by that id is served; use one of the listed venues.",
-        _ => "The parameter is missing, empty, too long or not in its canonical form.",
+fn refusal_detail(e: &ParamError) -> &'static str {
+    match (e.kind, e.invalid) {
+        (ProblemKind::UnknownParameter, _) => {
+            "The route does not take this parameter; allowed lists the ones it does."
+        }
+        (ProblemKind::RepeatedParameter, _) => "A parameter may appear only once.",
+        (ProblemKind::InstrumentRequired, _) => "Name exactly one instrument, by symbol or by id.",
+        (ProblemKind::InvalidVenue, _) => "Venue ids are lowercase; use one of the listed venues.",
+        (ProblemKind::UnknownVenue, _) => {
+            "No venue by that id is served; use one of the listed venues."
+        }
+        (_, Some(Invalid::Missing)) => "This parameter is required.",
+        (_, Some(Invalid::Empty)) => "The parameter's value is empty.",
+        (_, Some(Invalid::TooLong)) => "The parameter's value is longer than 128 bytes.",
+        (_, Some(Invalid::Encoded)) => {
+            "The parameter's value, percent-decoded, holds a character no instrument name or id has."
+        }
+        (_, Some(Invalid::NotListed)) => {
+            "The cursor names no instrument this venue lists; start again from the markets list."
+        }
+        (_, Some(Invalid::EmptySegment)) => {
+            "The query has an empty segment: a leading, trailing or doubled &."
+        }
+        // `NotCanonical`, raised for `id` and `cursor` alone.
+        _ => {
+            "The value is not an instrument id in its canonical form, \
+             <source_id>:<category>:<channel>:<instrument_id>."
+        }
     }
 }
 
@@ -1069,5 +1122,181 @@ mod tests {
     fn the_unmodified_fixture_answers_too() {
         let c = ctx(fixture());
         assert_eq!(quote_of(&c, testing::VENUE, testing::FRESH).status, 200);
+    }
+
+    #[test]
+    fn an_encoded_value_redirects_to_the_canonical_url() {
+        let c = ctx(snapshot());
+        for (target, want) in [
+            (
+                format!("{QUOTE}?venue=hyperliquid&symbol=%42TC"),
+                format!("{BASE}{QUOTE}?venue=hyperliquid&symbol=BTC"),
+            ),
+            (
+                format!("{QUOTE}?venue=%68yperliquid&id=1%3Ahl-perps%3A0%3A1&client=x"),
+                format!("{BASE}{QUOTE}?venue=hyperliquid&id=1:hl-perps:0:1"),
+            ),
+            // Redirected before the lookup: the canonical URL answers the 404 once.
+            (
+                format!("{QUOTE}?venue=hyperliquid&symbol=xyz%3ANOPE"),
+                format!("{BASE}{QUOTE}?venue=hyperliquid&symbol=xyz:NOPE"),
+            ),
+            (
+                format!("{MARKETS}?venue=hyperliquid&cursor=1%3Ahl-perps%3A0%3A1"),
+                format!("{BASE}{MARKETS}?venue=hyperliquid&cursor=1:hl-perps:0:1"),
+            ),
+        ] {
+            let r = route(&get(&target), &c);
+            assert_eq!(r.status, 308, "{target}");
+            assert_eq!(header(&r, "location"), Some(want.as_str()), "{target}");
+            assert_eq!(
+                header(&r, "cache-control"),
+                Some(cache_control(CachePolicy::Negative))
+            );
+            assert!(r.body.is_empty());
+            // The location answers directly.
+            assert_ne!(follow(&c, &want).status, 308);
+        }
+    }
+
+    #[test]
+    fn an_encoded_request_that_fails_a_rule_is_not_redirected() {
+        let c = ctx(snapshot());
+        for (target, status, code) in [
+            (
+                format!("{QUOTE}?venue=hyperliquid&symbol=A%20B"),
+                400,
+                "invalid-parameter",
+            ),
+            (
+                format!("{QUOTE}?%73ymbol=BTC&venue=hyperliquid"),
+                400,
+                "unknown-parameter",
+            ),
+            (
+                format!("{QUOTE}?venue=hyperliquid&symbol=%42TC&x=1"),
+                400,
+                "unknown-parameter",
+            ),
+            (
+                format!("{QUOTE}?venue=%48yperliquid&symbol=BTC"),
+                400,
+                "invalid-venue",
+            ),
+            (
+                format!("{QUOTE}?venue=nonesuc%68&symbol=BTC"),
+                404,
+                "unknown-venue",
+            ),
+            (
+                format!("{MARKETS}?venue=hyperliquid&cursor=1%3Ahl-perps%3A0%3A999"),
+                400,
+                "invalid-parameter",
+            ),
+        ] {
+            problem(&route(&get(&target), &c), status, code);
+        }
+        // A host that is not ready answers that first.
+        let mut down = parts(0);
+        down.host.dz_connected = false;
+        let c = ctx(MarketDataSnapshot::from_parts(down));
+        let r = route(&get(&format!("{QUOTE}?venue=hyperliquid&symbol=%42TC")), &c);
+        problem(&r, 503, "not-ready");
+    }
+
+    #[test]
+    fn invalid_parameter_says_why_and_lists_the_keys() {
+        let c = ctx(snapshot());
+        let long = "A".repeat(129);
+        for (target, words) in [
+            (format!("{QUOTE}?symbol=BTC"), "required"),
+            (format!("{QUOTE}?venue=hyperliquid&symbol="), "empty"),
+            (
+                format!("{QUOTE}?venue=hyperliquid&symbol={long}"),
+                "longer than",
+            ),
+            (
+                format!("{QUOTE}?venue=hyperliquid&&symbol=BTC"),
+                "empty segment",
+            ),
+            (
+                format!("{QUOTE}?venue=hyperliquid&symbol=A%20B"),
+                "percent-decoded",
+            ),
+            (
+                format!("{QUOTE}?venue=hyperliquid&id=01:hl-perps:0:1"),
+                "<source_id>:<category>:<channel>:<instrument_id>",
+            ),
+            (
+                format!("{MARKETS}?venue=hyperliquid&cursor=1:HL:0:1"),
+                "<source_id>:<category>:<channel>:<instrument_id>",
+            ),
+            (
+                format!("{MARKETS}?venue=hyperliquid&cursor=1:hl-perps:0:999"),
+                "names no instrument",
+            ),
+        ] {
+            let b = problem(&route(&get(&target), &c), 400, "invalid-parameter");
+            let detail = b["detail"].as_str().unwrap();
+            assert!(detail.contains(words), "{target}: {detail}");
+        }
+        for (target, allowed) in [
+            (
+                format!("{QUOTE}?venue=hyperliquid&x=1"),
+                json!(["venue", "symbol", "id"]),
+            ),
+            (
+                format!("{QUOTE}?venue=hyperliquid"),
+                json!(["venue", "symbol", "id"]),
+            ),
+            (
+                format!("{MARKETS}?venue=hyperliquid&symbol=x"),
+                json!(["venue", "cursor"]),
+            ),
+        ] {
+            assert_eq!(
+                body(&route(&get(&target), &c))["allowed"],
+                allowed,
+                "{target}"
+            );
+        }
+        let b = body(&quote_of(&c, "Hyperliquid", "BTC"));
+        assert!(b.get("allowed").is_none(), "a venue problem lists venues");
+        let too_long = ParamError::invalid("symbol", Invalid::TooLong, &[]);
+        let bytes = format!("{} bytes", crate::market_data::params::MAX_VALUE_BYTES);
+        assert!(refusal_detail(&too_long).contains(&bytes));
+    }
+
+    #[test]
+    fn unknown_instrument_links_the_markets_and_hints_the_nearest_names() {
+        let c = ctx(snapshot());
+        let b = problem(
+            &quote_of(&c, testing::VENUE, "btx"),
+            404,
+            "unknown-instrument",
+        );
+        assert_eq!(
+            b["links"]["markets"],
+            format!("{BASE}{MARKETS}?venue=hyperliquid")
+        );
+        let hints = b["hints"].as_array().unwrap();
+        assert_eq!(hints[0]["symbol"], "BTC");
+        // Every hint resolves, a shared symbol by id.
+        let dup = body(&quote_of(&c, testing::VENUE, "DUQ"));
+        let dup = dup["hints"].as_array().unwrap();
+        assert_eq!(dup.iter().filter(|h| h["symbol"] == "DUP").count(), 2);
+        for h in hints.iter().chain(dup) {
+            let r = follow(&c, h["links"]["quote"].as_str().unwrap());
+            assert!(matches!(r.status, 200 | 503), "{h}");
+        }
+        assert!(!b["detail"].as_str().unwrap().contains("btx"));
+        // By id there is no name to be near, but the list is still linked.
+        let b = problem(
+            &by_id(&c, testing::VENUE, "1:hl-perps:0:999"),
+            404,
+            "unknown-instrument",
+        );
+        assert_eq!(b["hints"], json!([]));
+        assert!(b["links"]["markets"].is_string());
     }
 }
