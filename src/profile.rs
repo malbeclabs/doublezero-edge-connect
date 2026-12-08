@@ -65,6 +65,7 @@ pub struct Settings<'a> {
     pub feed_registry_url: &'a str,
     pub feed_registry: &'a str,
     pub market_data_bind: &'a str,
+    pub market_data_base_url: &'a str,
 }
 
 /// One setting the market-data profile refuses: its env name, the value found, and what passes.
@@ -80,7 +81,7 @@ pub fn check_market_data(s: &Settings) -> Vec<Violation> {
     let q = |v: &str| format!("{v:?}");
     let list = |v: &[String]| format!("{:?}", v.join(","));
     // (refused, env, found, fix)
-    let rules: [(bool, &'static str, String, &'static str); 14] = [
+    let rules: [(bool, &'static str, String, &'static str); 15] = [
         (
             !s.ws_bind.is_empty(),
             "WS_BIND",
@@ -171,6 +172,12 @@ pub fn check_market_data(s: &Settings) -> Vec<Violation> {
             "DZ_MARKET_DATA_BIND",
             q(s.market_data_bind),
             "set DZ_MARKET_DATA_BIND to a literal loopback address, e.g. 127.0.0.1:9100",
+        ),
+        (
+            !s.market_data_bind.is_empty() && s.market_data_base_url.is_empty(),
+            "DZ_MARKET_DATA_BASE_URL",
+            q(s.market_data_base_url),
+            "set DZ_MARKET_DATA_BASE_URL to the public https:// URL the server is reached at",
         ),
     ];
     rules
@@ -286,6 +293,10 @@ pub const REVIEWED_ARGS: &[(&str, Coverage)] = &[
     ("market_data_threads", Coverage::Harmless),
     ("market_data_max_conns", Coverage::Harmless),
     ("market_data_warm_timeout", Coverage::Harmless),
+    ("market_data_base_url", Coverage::Checked),
+    // Where the responses link and attribute; checked as URLs when the server starts.
+    ("market_data_docs_url", Coverage::Harmless),
+    ("market_data_attribution_url", Coverage::Harmless),
 ];
 
 #[cfg(test)]
@@ -310,6 +321,7 @@ mod tests {
             feed_registry_url: "",
             feed_registry: "/etc/doublezero-edge/registry.json",
             market_data_bind: "127.0.0.1:9100",
+            market_data_base_url: "https://md.example",
         }
     }
 
@@ -471,6 +483,24 @@ mod tests {
                 "DZ_MARKET_DATA_BIND",
             );
         }
+    }
+
+    #[test]
+    fn profile_requires_the_base_url() {
+        refused_for(
+            &Settings {
+                market_data_base_url: "",
+                ..market_data_ok()
+            },
+            "DZ_MARKET_DATA_BASE_URL",
+        );
+        // Not while the server is off: nothing links from it.
+        let off = Settings {
+            market_data_bind: "",
+            market_data_base_url: "",
+            ..market_data_ok()
+        };
+        assert_eq!(check_market_data(&off), []);
     }
 
     #[test]

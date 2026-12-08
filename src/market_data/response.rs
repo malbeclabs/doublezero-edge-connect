@@ -273,14 +273,10 @@ impl Problem {
     /// Members in the order `type`, `title`, `status`, `detail`, `code`, then the extensions.
     /// With no docs URL, `type` is `about:blank` and `title` the status phrase (RFC 9457 §4.2.1);
     /// `code` carries the slug either way.
-    pub fn to_json(&self, docs_url: &str) -> Vec<u8> {
-        let (ty, title) = if docs_url.is_empty() {
-            ("about:blank".to_owned(), self.kind.status_phrase())
-        } else {
-            (
-                format!("{docs_url}#{}", self.kind.slug()),
-                self.kind.title(),
-            )
+    pub fn to_json(&self, docs_url: Option<&str>) -> Vec<u8> {
+        let (ty, title) = match docs_url {
+            None => ("about:blank".to_owned(), self.kind.status_phrase()),
+            Some(docs) => (format!("{docs}#{}", self.kind.slug()), self.kind.title()),
         };
         // The crate's `serde_json` map is unordered, so the members are written by hand.
         let mut out = Vec::with_capacity(256);
@@ -568,7 +564,7 @@ mod tests {
         }
     }
 
-    fn parse(p: &Problem, docs: &str) -> Value {
+    fn parse(p: &Problem, docs: Option<&str>) -> Value {
         serde_json::from_slice(&p.to_json(docs)).expect("valid JSON")
     }
 
@@ -576,7 +572,7 @@ mod tests {
     fn problem_type_links_the_docs_heading() {
         let v = parse(
             &problem(ProblemKind::UnknownInstrument),
-            "https://docs.example/md",
+            Some("https://docs.example/md"),
         );
         assert_eq!(v["type"], "https://docs.example/md#unknown-instrument");
         assert_eq!(v["title"], "Unknown instrument");
@@ -584,7 +580,7 @@ mod tests {
 
     #[test]
     fn about_blank_uses_the_status_phrase_and_keeps_the_code() {
-        let v = parse(&problem(ProblemKind::NotReady), "");
+        let v = parse(&problem(ProblemKind::NotReady), None);
         assert_eq!(v["type"], "about:blank");
         assert_eq!(v["title"], "Service Unavailable");
         assert_eq!(v["code"], "not-ready");
@@ -593,7 +589,7 @@ mod tests {
     #[test]
     fn code_is_always_the_slug() {
         for k in ProblemKind::ALL {
-            for docs in ["", "https://docs.example/md"] {
+            for docs in [None, Some("https://docs.example/md")] {
                 assert_eq!(parse(&problem(k), docs)["code"], k.slug());
             }
         }
@@ -601,7 +597,8 @@ mod tests {
 
     #[test]
     fn problem_member_order_is_type_title_status_detail_code_then_extensions() {
-        let json = String::from_utf8(problem(ProblemKind::UnknownInstrument).to_json("")).unwrap();
+        let json =
+            String::from_utf8(problem(ProblemKind::UnknownInstrument).to_json(None)).unwrap();
         let at = |key: &str| json.find(&format!("\"{key}\":")).expect(key);
         let order = [
             "type",
@@ -619,7 +616,7 @@ mod tests {
     #[test]
     fn problem_status_matches_the_kind() {
         for k in ProblemKind::ALL {
-            assert_eq!(parse(&problem(k), "")["status"], k.status());
+            assert_eq!(parse(&problem(k), None)["status"], k.status());
         }
     }
 
@@ -627,7 +624,7 @@ mod tests {
     fn detail_is_escaped_not_spliced() {
         let mut p = problem(ProblemKind::InternalError);
         p.detail = "a \"quoted\"\r\nline".into();
-        assert_eq!(parse(&p, "")["detail"], "a \"quoted\"\r\nline");
+        assert_eq!(parse(&p, None)["detail"], "a \"quoted\"\r\nline");
     }
 
     #[test]
@@ -638,7 +635,7 @@ mod tests {
             detail: String::new(),
             extensions: vec![("hints", json!([])), ("hints", json!([]))],
         }
-        .to_json("");
+        .to_json(None);
     }
 
     #[test]
@@ -649,6 +646,6 @@ mod tests {
             detail: String::new(),
             extensions: vec![("code", json!("x"))],
         }
-        .to_json("");
+        .to_json(None);
     }
 }

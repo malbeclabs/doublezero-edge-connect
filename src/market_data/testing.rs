@@ -94,7 +94,7 @@ fn entry(symbol: &str, key: BookKey, channels: Vec<ChannelId>) -> InstrumentEntr
         venue: Arc::from(VENUE),
         symbol: Arc::from(symbol),
         ambiguous: false,
-        quote_currency: Some(Arc::from("USDC")),
+        quote_currency: Arc::from("USDC"),
         price_exponent: -2,
         qty_exponent: -3,
         tick_size: 1,
@@ -136,6 +136,11 @@ fn retired(code: &str, venue: &str, instruments: &[&str]) -> Retired {
 /// (live, live, not warm) and 3 its halted book channel. To test a host that is not ready, change
 /// `host` or `built_at_ns` on the result.
 pub fn fixture() -> MarketDataSnapshot {
+    MarketDataSnapshot::from_parts(fixture_parts())
+}
+
+/// [`fixture`]'s parts, for a test that adds entries, channels or venues before indexing them.
+pub fn fixture_parts() -> SnapshotParts {
     let now = now_ns();
     let live = channel(TOB, FeedKind::TopOfBook, 0, now);
     let cold = ChannelState {
@@ -176,7 +181,7 @@ pub fn fixture() -> MarketDataSnapshot {
         registered: true,
         channels: Vec::new(),
     };
-    MarketDataSnapshot::from_parts(SnapshotParts {
+    SnapshotParts {
         seq: 1,
         built_at_ns: now,
         host: HostState {
@@ -204,5 +209,5 @@ pub fn fixture() -> MarketDataSnapshot {
                 }],
             },
         ],
-    })
+    }
 }

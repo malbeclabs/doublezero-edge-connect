@@ -224,7 +224,7 @@ pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// The URLs the bodies link to, all from configuration and never from the request, so a response
 /// depends on nothing a caller can vary outside the cache key.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Links {
     /// The public base URL, e.g. `https://host`.
     pub base: Arc<str>,
@@ -274,11 +274,32 @@ impl Links {
     }
 }
 
-/// Every byte outside RFC 3986's unreserved set as `%XX`, so a symbol's `/`, `:`, `&`, `+` or
-/// space survives the round trip whatever the server's query decoder does with `+`.
+/// Whether a configured URL can be linked as given: an absolute `https` URL naming a host, with no
+/// credentials, query or fragment, in URI characters only. The links append their own path and
+/// query to it, and a body built from it is shared by every caller of a URL.
+pub fn check_url(url: &str) -> Result<(), &'static str> {
+    const WHY: &str =
+        "it must be an absolute https:// URL with a host, and no credentials, query, \
+                       fragment, space or other character a URL cannot hold";
+    let rest = url.strip_prefix("https://").ok_or(WHY)?;
+    let host = rest.split('/').next().unwrap_or_default();
+    // `?`, `#` and `@` are outside the set, which refuses a query, a fragment and credentials.
+    let uri_char = |b: u8| b.is_ascii_alphanumeric() || b"-._~:/[]!$&'()*+,;=%".contains(&b);
+    if host.is_empty() || host.starts_with(':') || !url.bytes().all(uri_char) {
+        return Err(WHY);
+    }
+    // The character set cannot judge a port or a bracketed host.
+    match reqwest::Url::parse(url) {
+        Ok(u) if u.host().is_some() => Ok(()),
+        _ => Err(WHY),
+    }
+}
+
+/// Every byte outside RFC 3986's unreserved set, `:` and `/` as `%XX`. `:` and `/` stay raw because
+/// the routes refuse an encoded value, and both are legal in a query.
 fn percent_encode(s: &str, out: &mut String) {
     for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'/') {
             out.push(b as char);
         } else {
             let _ = write!(out, "%{b:02X}");
@@ -807,7 +828,7 @@ mod tests {
                     "url": "https://doublezero.xyz",
                 },
                 "links": {
-                    "self": "https://md.example/v1/quote?venue=hyperliquid&id=1%3Ahl-perps%3A0%3A3",
+                    "self": "https://md.example/v1/quote?venue=hyperliquid&id=1:hl-perps:0:3",
                     "markets": "https://md.example/v1/markets?venue=hyperliquid",
                     "docs": "https://docs.example/md/",
                 },
@@ -1014,7 +1035,7 @@ mod tests {
         );
         assert_eq!(
             body["markets"][1]["links"]["quote"],
-            "https://md.example/v1/quote?venue=hyperliquid&id=1%3Ahl-perps%3A0%3A4"
+            "https://md.example/v1/quote?venue=hyperliquid&id=1:hl-perps:0:4"
         );
         assert!(body["markets"][1].get("retiring_on").is_none());
     }
@@ -1033,11 +1054,11 @@ mod tests {
         );
         assert_eq!(
             body["links"]["self"],
-            "https://md.example/v1/markets?venue=hyperliquid&cursor=1%3Ahl-perps%3A0%3A3"
+            "https://md.example/v1/markets?venue=hyperliquid&cursor=1:hl-perps:0:3"
         );
         assert_eq!(
             body["links"]["next"],
-            "https://md.example/v1/markets?venue=hyperliquid&cursor=1%3Ahl-perps%3A0%3A900"
+            "https://md.example/v1/markets?venue=hyperliquid&cursor=1:hl-perps:0:900"
         );
         let last = markets_body("hyperliquid", &[], Some(&next), None, 1201, true, &links());
         assert!(!last["links"].as_object().unwrap().contains_key("next"));
@@ -1064,15 +1085,55 @@ mod tests {
     fn links_are_absolute_and_encoded() {
         let mut l = links();
         l.base = "https://md.example/".into();
+        assert_eq!(
+            l.quote_by_symbol("hyperliquid", "xyz:TSLA/USD.1"),
+            "https://md.example/v1/quote?venue=hyperliquid&symbol=xyz:TSLA/USD.1"
+        );
         for symbol in ["xyz:TSLA/USD.1", "A&B=C+D E", "é%#?"] {
             let url = l.quote_by_symbol("hyperliquid", symbol);
             let query = url
                 .strip_prefix("https://md.example/v1/quote?venue=hyperliquid&symbol=")
                 .unwrap_or_else(|| panic!("{url}"));
-            assert!(query.bytes().all(
-                |b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'%')
-            ));
+            assert!(query.bytes().all(|b| b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'/' | b'%')));
             assert_eq!(decode(query), symbol);
+        }
+    }
+
+    #[test]
+    fn check_url_takes_an_absolute_https_url_only() {
+        for good in [
+            "https://md.example",
+            "https://md.example/",
+            "https://md.example:8443/api",
+            "https://doublezero.xyz",
+            "https://docs.example/market-data-api/",
+            "https://[::1]:8443",
+        ] {
+            assert_eq!(check_url(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "",
+            "http://md.example",
+            "HTTPS://md.example",
+            "md.example",
+            "//md.example",
+            "https://",
+            "https:///path",
+            "https://:443",
+            "https://md.example?x=1",
+            "https://md.example/#top",
+            "https://user:pw@md.example",
+            "https://md.example/a b",
+            "https://md.example/\r\n",
+            "https://md.example/\"",
+            "https://md.example/<x>",
+            "https://md.exämple",
+            "https://md.example:abc",
+            "https://md.example:99999",
+            "https://[broken",
+        ] {
+            assert!(check_url(bad).is_err(), "{bad:?}");
         }
     }
 
@@ -1082,7 +1143,7 @@ mod tests {
         let mut b = inst("BTC", 3);
         b.id.category = "xyz-perps".into();
         let problem = ambiguous_instrument("hyperliquid", &[a, b], &links());
-        let body: Value = serde_json::from_slice(&problem.to_json("")).unwrap();
+        let body: Value = serde_json::from_slice(&problem.to_json(None)).unwrap();
         assert_eq!(body["status"], 409);
         assert_eq!(body["code"], "ambiguous-instrument");
         let c = body["candidates"].as_array().unwrap();
@@ -1109,7 +1170,7 @@ mod tests {
         };
         let given = [at("xyz-perps", 0), at("hl-perps", 10), at("hl-perps", 9)];
         let body: Value = serde_json::from_slice(
-            &ambiguous_instrument("hyperliquid", &given, &links()).to_json(""),
+            &ambiguous_instrument("hyperliquid", &given, &links()).to_json(None),
         )
         .unwrap();
         let ids: Vec<&str> = body["candidates"]
