@@ -296,7 +296,7 @@ pub fn check_url(url: &str) -> Result<(), &'static str> {
 }
 
 /// Every byte outside RFC 3986's unreserved set, `:` and `/` as `%XX`. `:` and `/` stay raw because
-/// the routes refuse an encoded id, cursor or symbol, and both are legal in a query.
+/// the routes refuse an encoded value, and both are legal in a query.
 fn percent_encode(s: &str, out: &mut String) {
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'/') {

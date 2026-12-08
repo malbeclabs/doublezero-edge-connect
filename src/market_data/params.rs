@@ -4,8 +4,8 @@
 //! keys outside the route's list, a key percent-encoded on the wire, a repeated key, an empty or
 //! over-long value and a non-canonical id are each refused, in that order, before the snapshot is
 //! read. A value percent-encoded on the wire is refused too: every encoding would be its own cache
-//! key and origin build. `client` is dropped first, whatever its form or count: the cache key leaves it out, so a
-//! refusal it caused would be served to every caller of the clean URL.
+//! key and origin build. `client` is dropped first, whatever its form or count: the cache key
+//! leaves it out, so a refusal it caused would be served to every caller of the clean URL.
 
 use std::sync::Arc;
 
