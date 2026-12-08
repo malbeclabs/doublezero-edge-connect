@@ -60,10 +60,7 @@ use std::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::{
-    ingest::{feeds::Feed, sources},
-    market_data::native,
-};
+use crate::ingest::{feeds::Feed, registry::is_category, sources};
 
 /// The only file version this build reads.
 pub const SUPPORTED_VERSION: u32 = 1;
@@ -525,7 +522,7 @@ fn entry(
             row_channels.sort_unstable();
             row_channels.dedup();
             if row.is_none() {
-                if let Some(category) = e.category.as_ref().filter(|c| !native::is_category(c)) {
+                if let Some(category) = e.category.as_ref().filter(|c| !is_category(c)) {
                     return Err(AllowlistError::BadCategory {
                         code,
                         category: category.clone(),

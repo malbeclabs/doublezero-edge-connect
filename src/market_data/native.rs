@@ -14,7 +14,10 @@ use serde_json::{json, Map, Value};
 
 use super::response::{Freshness as Status, Problem, ProblemKind};
 use crate::{
-    ingest::quote_map::{Bbo, QuoteSource, TradeEntry},
+    ingest::{
+        quote_map::{Bbo, QuoteSource, TradeEntry},
+        registry::is_category,
+    },
     model::{QuoteWire, Side, TradeWire},
 };
 
@@ -54,13 +57,6 @@ impl NativeId {
             instrument_id: canonical_number(instrument_id)?,
         })
     }
-}
-
-/// Whether `s` is a registry category an id can carry: `[a-z0-9-]+`.
-pub fn is_category(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Plain ASCII decimal with no sign and no leading zero but `0` itself, within `T`. The digit

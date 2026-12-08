@@ -861,6 +861,14 @@ fn undeclared_shared_rows(
     out
 }
 
+/// Whether `s` is a category a row may carry: `[a-z0-9-]+`, so the market-data instrument id
+/// `<source_id>:<category>:<channel>:<instrument_id>` can carry it.
+pub fn is_category(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// Names `sources::source_label` synthesizes for an unassigned Source ID, so a block may not claim
 /// one.
 fn reserved(name: &str) -> bool {
@@ -1152,7 +1160,7 @@ fn feed_from(
         }
     }
     // Otherwise the row would publish instrument ids that `NativeId::parse` refuses.
-    if !crate::market_data::native::is_category(&row.category) {
+    if !is_category(&row.category) {
         return Err(RegistryError::BadCategory {
             venue: row.venue.clone(),
             category: row.category.clone(),
@@ -2702,10 +2710,7 @@ mod tests {
     #[test]
     fn the_built_in_document_has_id_safe_categories() {
         let loaded = load_built_in().expect("built-in loads");
-        assert!(loaded
-            .rows
-            .iter()
-            .all(|f| crate::market_data::native::is_category(f.category)));
+        assert!(loaded.rows.iter().all(|f| is_category(f.category)));
     }
 
     #[test]
