@@ -8,7 +8,8 @@
 //! `TradingNode` runs (`nautilus_trader/adapters/binance`).
 //!
 //! The URL path picks the matching engine: `/usdsm` serves USD-margined perpetuals (Source ID 6) and
-//! `/spot` serves spot (Source ID 8). Both list `BTCUSDT`, so there is no default.
+//! `/spot` serves spot (Source ID 10, the spot engine read through its JSON interface). Both list
+//! `BTCUSDT`, so there is no default.
 
 use std::{
     collections::HashSet,
@@ -46,7 +47,7 @@ use super::{
     },
 };
 use crate::{
-    ingest::sources::{BINANCE_SPOT_SOURCE_ID, BINANCE_USDSM_SOURCE_ID},
+    ingest::sources::{BINANCE_SPOTP_SOURCE_ID, BINANCE_USDSM_SOURCE_ID},
     market_data::native::wire_decimal,
     metrics::metrics,
     model::{FeedMessage, NormalizedQuote, NormalizedTrade, QuoteWire, Side, TradeWire},
@@ -62,7 +63,7 @@ const MAX_SYMBOL_LEN: usize = 32;
 const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 
 const NOT_FOUND: &str = "not found: connect to /usdsm (Binance USD-M perpetuals, Source ID 6) or \
-                         /spot (Binance spot, Source ID 8)\n";
+                         /spot (Binance spot, Source ID 10)\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Engine {
@@ -74,7 +75,7 @@ impl Engine {
     fn source_id(self) -> u16 {
         match self {
             Self::UsdM => BINANCE_USDSM_SOURCE_ID,
-            Self::Spot => BINANCE_SPOT_SOURCE_ID,
+            Self::Spot => BINANCE_SPOTP_SOURCE_ID,
         }
     }
 }
@@ -451,10 +452,19 @@ fn framed<T: Serialize>(framing: Framing, symbol: &str, kind: Kind, data: &T) ->
     }
 }
 
-/// Venue time in both `E` and `T`: the feed carries one timestamp.
+/// Venue time in milliseconds, else the bridge's receive time: spotp's quotes carry no venue time.
+fn event_ms(source_ts_ns: u64, recv_ts_ns: u64) -> u64 {
+    ms_or_now(if source_ts_ns != 0 {
+        source_ts_ns
+    } else {
+        recv_ts_ns
+    })
+}
+
+/// One time in both `E` and `T`: the feed carries one timestamp.
 fn book_ticker(q: &NormalizedQuote, engine: Engine, framing: Framing) -> String {
     let [b, bid_qty, a, ask_qty] = quote_values(q);
-    let time = ms_or_now(q.source_ts_ns);
+    let time = event_ms(q.source_ts_ns, q.recv_ts_ns);
     let futures = engine == Engine::UsdM;
     let data = BookTicker {
         e: futures.then_some("bookTicker"),
@@ -471,7 +481,7 @@ fn book_ticker(q: &NormalizedQuote, engine: Engine, framing: Framing) -> String 
 }
 
 fn trade(t: &NormalizedTrade, kind: Kind, buyer_is_maker: bool, framing: Framing) -> String {
-    let time = ms_or_now(t.source_ts_ns);
+    let time = event_ms(t.source_ts_ns, t.recv_ts_ns);
     let [p, q] = trade_values(t);
     if kind == Kind::AggTrade {
         let data = AggTrade {
@@ -808,6 +818,7 @@ mod tests {
     use crate::ingest::codec_common::apply_exponent;
 
     const VENUE: &str = "BINANCE";
+    const SPOT: u16 = BINANCE_SPOTP_SOURCE_ID;
     /// 2023-11-14T22:13:20.123Z, so `E`/`T` carry a millisecond fraction.
     const TS_NS: u64 = 1_700_000_000_123_000_000;
     const TS_MS: u64 = 1_700_000_000_123;
@@ -862,10 +873,13 @@ mod tests {
         )
     }
 
+    /// As spotp sends it: no venue time.
     fn spot_quote() -> NormalizedQuote {
         let (bid, ask) = ((8_278_338_000_000, 8_000), (8_278_339_000_000, 150_000_000));
-        let mut q = quote(8, "BTCUSDT", bid, ask, (-8, -8));
-        q.category = "spot".into();
+        let mut q = quote(SPOT, "BTCUSDT", bid, ask, (-8, -8));
+        q.category = "spotp".into();
+        q.source_ts_ns = 0;
+        q.recv_ts_ns = TS_NS;
         q
     }
 
@@ -1347,11 +1361,11 @@ mod tests {
     #[test]
     fn values_past_an_f64s_precision_render_exactly() {
         let big = 10_000_000_000_000_001;
-        let q = quote(8, "BTCUSDT", (1, big), (2, big), (-8, -8));
+        let q = quote(SPOT, "BTCUSDT", (1, big), (2, big), (-8, -8));
         assert_ne!(format!("{:.8}", q.bid_size), "100000000.00000001");
         let v = parse(&book_ticker(&q, Engine::Spot, Framing::Raw));
         assert_eq!(v["B"], "100000000.00000001");
-        let t = traded(8, Side::Buy, (1, big), (-8, -8));
+        let t = traded(SPOT, Side::Buy, (1, big), (-8, -8));
         let v = parse(&trade(&t, Kind::Trade, false, Framing::Raw));
         assert_eq!(v["q"], "100000000.00000001");
     }
@@ -1376,11 +1390,13 @@ mod tests {
 
     /// The feed's `0` means no venue time, which Nautilus would date to 1970.
     #[test]
-    fn a_missing_venue_time_becomes_the_send_time() {
-        let mut q = usdsm_quote();
-        q.source_ts_ns = 0;
-        let v = parse(&book_ticker(&q, Engine::UsdM, Framing::Raw));
-        assert!(v["T"].as_u64().unwrap() > TS_MS);
+    fn a_missing_venue_time_becomes_the_receive_time() {
+        let mut q = spot_quote();
+        let v = parse(&book_ticker(&q, Engine::Spot, Framing::Raw));
+        assert_eq!(v["T"], TS_MS);
+        q.recv_ts_ns = 0;
+        let v = parse(&book_ticker(&q, Engine::Spot, Framing::Raw));
+        assert!(v["T"].as_u64().unwrap() > TS_MS, "else the send time");
     }
 
     /// One execution per frame; `m` is true when the seller was the aggressor.
@@ -1403,7 +1419,7 @@ mod tests {
 
     #[test]
     fn a_trade_carries_the_raw_trade_id() {
-        let t = traded(8, Side::Buy, (6_182_550_000_000, 200_000), (-8, -8));
+        let t = traded(SPOT, Side::Buy, (6_182_550_000_000, 200_000), (-8, -8));
         let v = parse(&trade(&t, Kind::Trade, false, Framing::Raw));
         assert_eq!(
             v,
@@ -1446,7 +1462,7 @@ mod tests {
         hl.source_id = 1;
         assert!(Prepared::new(&FeedMessage::Quote(hl)).is_none());
         assert!(Prepared::new(&FeedMessage::Quote(usdsm_quote())).is_some());
-        assert!(Prepared::new(&FeedMessage::Trade(print(8, Side::Buy))).is_some());
+        assert!(Prepared::new(&FeedMessage::Trade(print(SPOT, Side::Buy))).is_some());
     }
 
     /// Both engines list `BTCUSDT`: the path's Source ID is the only thing that keeps them apart.
@@ -1458,7 +1474,7 @@ mod tests {
         assert!(frames(&spot, Engine::UsdM, Framing::Raw, &s).is_empty());
         assert!(frames(&usdsm, Engine::Spot, Framing::Raw, &s).is_empty());
         assert_eq!(frames(&usdsm, Engine::UsdM, Framing::Raw, &s).len(), 1);
-        let spot_print = FeedMessage::Trade(print(8, Side::Buy));
+        let spot_print = FeedMessage::Trade(print(SPOT, Side::Buy));
         assert!(frames(&spot_print, Engine::UsdM, Framing::Raw, &s).is_empty());
     }
 
@@ -1497,7 +1513,7 @@ mod tests {
 
     #[test]
     fn golden_frames_match_the_committed_fixtures() {
-        let spot_print = traded(8, Side::Buy, (8_278_338_000_000, 8_000), (-8, -8));
+        let spot_print = traded(SPOT, Side::Buy, (8_278_338_000_000, 8_000), (-8, -8));
         for (frame, fixture, name) in [
             (
                 book_ticker(&usdsm_quote(), Engine::UsdM, Framing::Raw),
@@ -1624,7 +1640,7 @@ mod tests {
         // a print reaches it.
         let v = timeout(WAIT, async {
             loop {
-                let _ = tx.send(Arc::new(FeedMessage::Trade(print(8, Side::Buy))));
+                let _ = tx.send(Arc::new(FeedMessage::Trade(print(SPOT, Side::Buy))));
                 if let Some(v) = next_text(&mut ws, Duration::from_millis(20)).await {
                     return v;
                 }

@@ -159,7 +159,7 @@ Like the Hyperliquid sink, it is a rendering, not a second protocol. Nothing abo
 | `/usdsm/public/ws` or `/usdsm/public/stream` | The same, `bookTicker` and `trade` only | As above |
 | `/usdsm/market/ws` or `/usdsm/market/stream` | The same, `aggTrade` only | As above |
 | `/usdsm/private/ws` or `/usdsm/private/stream` | No stream: Binance serves account data there | As above |
-| `/spot`, `/spot/ws` or `/spot/stream` | Spot (Source ID 8, `edge-binance-spot-tob`) | As above |
+| `/spot`, `/spot/ws` or `/spot/stream` | Spot, read through Binance's JSON interface (Source ID 10, `edge-binance-spotp-tob`) | As above |
 
 `/public`, `/market` and `/private` split USD-M's streams as Binance does. A stream subscribed on the wrong one is refused here, where Binance would acknowledge it and send nothing. Spot has no such split.
 
@@ -179,7 +179,7 @@ A `SUBSCRIBE` naming any other stream (`@depth`, `@markPrice`, `@kline_…`, tic
 
 - `u`, Binance's book update id, is `0`. The feed carries only its low 32 bits, and Nautilus reads a sequence of `0` as none.
 - Each `aggTrade` frame is a single execution: `a`, `f` and `l` all carry Binance's raw trade id, which is also `trade`'s `t`. A consumer therefore sees more prints than Binance's own aggregated stream sends.
-- `E` and `T` both carry the venue time in milliseconds, or the send time when the venue gave none.
+- `E` and `T` both carry the venue time in milliseconds, or, when the venue gave none, the time the bridge received the message. Spot quotes never carry one, so spot's `T` is always the receive time.
 
 A print whose aggressor side is unknown is dropped, since `m` has no "unknown", and counted as `dz_binance_sink_dropped_total{reason="unknown_aggressor"}`. An empty side of the book renders as a zero price and size, and Nautilus's Rust spot client logs and skips such a quote. Prices and quantities carry the instrument's declared precision, trailing zeros included, as Binance formats them. Nautilus's Python client takes a value's precision from its string, so `101` beside `100.5` would fail the quote.
 

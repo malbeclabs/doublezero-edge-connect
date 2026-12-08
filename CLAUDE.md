@@ -272,17 +272,20 @@ Modules are grouped by role under `src/`:
   only thing that separates them. Each expanded `FeedPublisher` records the `channel` it came from
   (`None` on an explicit block) — the fact the channel filter below is built on. The two **Binance**
   rows are the first venue where **several Source IDs share one name**: USD-margined perps
-  (`edge-binance-usdsm-tob`, group `233.84.178.23`, Source ID 6, category `usdsm`) and spot
-  (`edge-binance-spot-tob`, `233.84.178.31`, Source ID 8, category `spot`), both `BINANCE`, both
-  Top-of-Book on the **same** `30001`/`30002` block from one publisher host, both `Sticky` and
-  claiming the tape (quotes only until the publisher sends `Trade`). Nothing in the name, kind or
+  (`edge-binance-usdsm-tob`, group `233.84.178.23`, Source ID 6, category `usdsm`) and spot read
+  through its JSON interface (`edge-binance-spotp-tob`, `233.84.178.35`, Source ID 10, category
+  `spotp`; Source ID 8, spot over SBE, has been shut down since 2026-10-20), both `BINANCE`, both
+  Top-of-Book on the **same** `30001`/`30002` block, both `Sticky` and claiming the tape.
+  ⚠️ spotp's quotes carry **no Source Timestamp**, only a `Venue Update ID`, so the arbiter dedupes
+  them in the ID regime and `sinks::binance` renders `T` from `recv_ts_ns`. Nothing in the name, kind or
   port tells them apart, so each row declares its **`source_id`** (see `ingest/health.rs`) and the
   per-receiver metrics carry `category`; the two engines list overlapping symbols (`BTCUSDT`), which
   is what the WS `source_id` subscription filter exists for, and the `#channel.instrument` product-id
   suffix separates them only if
   their `(channel, instrument_id)` pairs differ, which no capture has confirmed; where they collide,
-  `products::render_ambiguous` names the category instead. ⚠️ Their ports come from the publisher's deployment inventory and are **not yet
-  confirmed by capture** — the rows' `notes` say so until PORT PROVENANCE's check passes. Only the
+  `products::render_ambiguous` names the category instead. ⚠️ The USD-margined row's ports come from the publisher's deployment inventory and are **not yet
+  confirmed by capture** — its `notes` say so until PORT PROVENANCE's check passes; spotp's were
+  confirmed by a 2026-10-30 capture beside a subscribing bridge. Only the
   compiled-in rows carry `source_id` today: the hosted rows are copied from the publisher's fragments,
   which gain it separately, and until then they report at the name-level `(BINANCE, None)` key.
 - **`ingest/channel_filter.rs`** — the **channel filter**: which channels of an activated feed this
@@ -1143,7 +1146,7 @@ Modules are grouped by role under `src/`:
   documented in `docs/output-sinks.md` and never in PROTOCOL.md, and it reuses that sink's limits and
   helpers. The compatibility target is **NautilusTrader v1.231.0**: its Rust futures and spot-JSON
   clients and the Python client a Python `TradingNode` runs. The **path picks the engine**, `/usdsm`
-  Source ID 6 and `/spot` 8, with no default because both list `BTCUSDT`; `/ws` or the bare path sends
+  Source ID 6 and `/spot` 10, with no default because both list `BTCUSDT`; `/ws` or the bare path sends
   bare events (Nautilus's futures client uses its base URL verbatim) and `/stream` wraps them (its spot
   and Python clients append `/stream`). Below the engine the paths are Binance's own, for CCXT, python-binance and Binance's SDKs: streams named after `/ws`, and USD-M's `/public`, `/market` and `/private`, which split the three streams as Binance does (`Category`). Four traps, each checked against that source:
   ⚠️ **prices and quantities render at the instrument's declared precision, trailing zeros kept** —
