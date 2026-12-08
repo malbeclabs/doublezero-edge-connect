@@ -109,7 +109,9 @@ generated from `edge-feed-spec/sources/spec.md`, which stays the authority for i
   { "id": 5, "name": "SETAI_COMMODITIES" },
   { "id": 6, "name": "BINANCE" },
   { "id": 7, "name": "HYPERLIQUID" },
-  { "id": 8, "name": "BINANCE" }
+  { "id": 8, "name": "BINANCE" },
+  { "id": 9, "name": "BINANCE" },
+  { "id": 10, "name": "BINANCE" }
 ]
 ```
 
