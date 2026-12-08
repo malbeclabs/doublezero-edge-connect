@@ -297,6 +297,10 @@ pub fn check_url(url: &str) -> Result<(), &'static str> {
 
 /// Every byte outside RFC 3986's unreserved set, `:` and `/` as `%XX`. `:` and `/` stay raw because
 /// the routes refuse an encoded value, and both are legal in a query.
+///
+/// A link is valid only while this leaves every character a `Clean` symbol may hold
+/// ([`crate::symbol::verdict`]) raw: one encoded byte and the route refuses the link. Widening that
+/// set means widening this one; `every_clean_symbol_character_is_left_raw` fails until both agree.
 fn percent_encode(s: &str, out: &mut String) {
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'/') {
@@ -1097,6 +1101,18 @@ mod tests {
             assert!(query.bytes().all(|b| b.is_ascii_alphanumeric()
                 || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'/' | b'%')));
             assert_eq!(decode(query), symbol);
+        }
+    }
+
+    #[test]
+    fn every_clean_symbol_character_is_left_raw() {
+        for c in char::MIN..=char::MAX {
+            let s = c.to_string();
+            if crate::symbol::verdict(&s).is_clean() {
+                let mut out = String::new();
+                percent_encode(&s, &mut out);
+                assert_eq!(out, s, "{c:?}");
+            }
         }
     }
 
