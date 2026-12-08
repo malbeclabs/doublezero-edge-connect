@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "notes": [
+    "The registry the NautilusTrader end-to-end test runs edge-connect against: the built-in document's two Binance rows, pinned so the test does not move when that document does. stub.py publishes to these groups and ports."
+  ],
+  "sources": [
+    {
+      "id": 6,
+      "name": "BINANCE"
+    },
+    {
+      "id": 8,
+      "name": "BINANCE"
+    }
+  ],
+  "feeds": [
+    {
+      "venue": "BINANCE",
+      "category": "usdsm",
+      "code": "edge-binance-usdsm-tob",
+      "kind": "TopOfBook",
+      "group": "233.84.178.23",
+      "emit_trades": true,
+      "arbitration": "Sticky",
+      "source_id": 6,
+      "publishers": {
+        "explicit": [
+          {
+            "mktdata": 30001,
+            "refdata": 30002
+          }
+        ]
+      }
+    },
+    {
+      "venue": "BINANCE",
+      "category": "spot",
+      "code": "edge-binance-spot-tob",
+      "kind": "TopOfBook",
+      "group": "233.84.178.31",
+      "emit_trades": true,
+      "arbitration": "Sticky",
+      "source_id": 8,
+      "publishers": {
+        "explicit": [
+          {
+            "mktdata": 30001,
+            "refdata": 30002
+          }
+        ]
+      }
+    }
+  ]
+}

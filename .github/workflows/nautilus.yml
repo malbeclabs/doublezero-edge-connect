@@ -1,0 +1,48 @@
+name: nautilus
+
+# NautilusTrader's stock Binance data client must read quotes and trades from the Binance-compatible
+# sink, on both engines. Each supported release runs against the built bridge and a stub publisher;
+# the weekly run catches a release whose unpinned dependencies have moved.
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "integrations/nautilus/**"
+      - ".github/workflows/nautilus.yml"
+  schedule:
+    - cron: "17 7 * * 1" # Mondays 07:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nautilus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The supported NautilusTrader releases. Add one here to cover another.
+        nautilus:
+          - "1.231.0"
+    env:
+      NAUTILUS: ${{ matrix.nautilus }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked --bin doublezero-edge-connect
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install NautilusTrader
+        run: python3 -m pip install "nautilus_trader==$NAUTILUS"
+      - name: End to end
+        run: integrations/nautilus/run.sh target/debug/doublezero-edge-connect
