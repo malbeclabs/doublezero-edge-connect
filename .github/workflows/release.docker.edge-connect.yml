@@ -1,7 +1,8 @@
 name: release.docker.edge-connect
 
-# Builds and publishes the three doublezero-edge-connect variants to GHCR.
-# See docs/superpowers/specs/2026-06-12-edge-connect-image-variants-design.md.
+# Builds and publishes the three doublezero-edge-connect variants to GHCR, each
+# through release.docker.edge-connect.publish.yml (read-only build, then a separate
+# push job).
 #   push to main      -> moving tags (:testnet, :mainnet-beta = :latest, devnet :latest) + :sha-
 #   workflow_dispatch -> the same, on main only; with a version X.Y.Z, plus pinned
 #                        :<env>-X.Y.Z (devnet :X.Y.Z)
@@ -58,6 +59,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   # Push to main, or a dispatch on main: build and push all three variants.
+  # packages:write reaches only publish.yml's push job; its build job asks for read.
   publish:
     needs: version
     if: github.event_name != 'pull_request'
@@ -67,12 +69,10 @@ jobs:
     strategy:
       matrix:
         env: [testnet, mainnet-beta, devnet]
-    uses: $/.github/workflows/release.docker.edge-connect.build.yml
+    uses: $/.github/workflows/release.docker.edge-connect.publish.yml
     with:
       env: ${{ matrix.env }}
-      push: true
       version: ${{ needs.version.outputs.version }}
-      ref: ${{ github.sha }}
 
   # PR smoke test: build mainnet-beta only, no push. All variants share the same
   # Rust source and differ only in base image, so one no-push build catches
@@ -85,5 +85,5 @@ jobs:
     uses: $/.github/workflows/release.docker.edge-connect.build.yml
     with:
       env: mainnet-beta
-      push: false
+      export: false
       ref: ${{ github.sha }}

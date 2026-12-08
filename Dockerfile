@@ -42,6 +42,10 @@ COPY src ./src
 # test suites bind-mount the whole tree rather than exercising this selective copy.
 COPY shred-proxy/Cargo.toml ./shred-proxy/Cargo.toml
 COPY doublezero-edge/Cargo.toml ./doublezero-edge/Cargo.toml
+# Cargo.toml declares this [[test]] target explicitly, and cargo refuses to parse a manifest whose
+# declared target file is missing. A new explicit [[test]], [[bench]] or [[example]] needs its file
+# copied here too.
+COPY tests/market_data_load.rs ./tests/market_data_load.rs
 # Cache the cargo registry and the target dir across builds (BuildKit cache mounts) for fast
 # rebuilds. The target dir lives in the cache mount (not in the image layer), so the binary
 # must be copied out within this same RUN before the mount goes away.

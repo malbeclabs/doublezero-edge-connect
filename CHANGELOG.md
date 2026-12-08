@@ -15,6 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old way. PROTOCOL.md records the same note beside the deprecation.
 
 ### Security
+- **The image workflows build without a write token.** The Dockerfile used to run in the same job
+  that pushed to GHCR with `packages: write`. A read-only job now builds each variant and uploads
+  it as an OCI archive, and a separate push job checks that the commit is on `main`, verifies the
+  archive and pushes it unchanged. Image names, tags and the manifest format are unchanged, and
+  each tag points at exactly the digest the build produced. Every publishing path now builds the
+  commit its event named rather than re-resolving `main`, and only a commit that is still `main`'s
+  head moves the moving tags.
+- **The image builds again.** Since the `market_data_load` test target was declared in
+  `Cargo.toml`, `cargo` refused the manifest inside the Docker build, which does not copy `tests/`.
 - **`pin-project-lite 0.2.17 -> 0.2.19`: 0.2.17 was yanked.** Lockfile only. `cargo-deny` is a required check and refuses a yanked crate.
 - **Seven RustSec advisories against the lockfile cleared, each at its minimum patched version.**
   `rustls 0.23.45 -> 0.23.46` (RUSTSEC-2026-0346/0347/0348/0349), `rustls-webpki 0.103.15 ->

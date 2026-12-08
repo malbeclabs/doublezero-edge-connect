@@ -1,0 +1,223 @@
+name: release.docker.edge-connect.publish
+
+# Builds ONE doublezero-edge-connect variant and pushes it to GHCR. Called by every
+# publishing path: release.docker.edge-connect.yml (push to main, manual dispatch,
+# versioned release), release.docker.edge-connect.dispatch.yml (base published) and
+# release.docker.edge-connect.poll.yml (base poll), through `$/`, which actionlint
+# does not resolve, so check them by hand when an input changes.
+#
+# The build and the push are separate jobs so that the repo's code never runs beside
+# a write token. `build` (release.docker.edge-connect.build.yml) runs the Dockerfile
+# with read access only and uploads the image as an OCI archive. `push` is the only
+# job that holds packages:write: it checks out nothing, restores no cache and
+# installs nothing; it checks that the commit is on main, verifies the archive and
+# pushes it unchanged. It computes the tags itself rather than taking them from the
+# build, so a compromised build can at worst publish its own variant's image.
+#
+# Every path builds `github.sha`: the pushed commit, or main's head when the event
+# fired for a dispatch, a schedule or a repository_dispatch. None of them takes a ref
+# from an input or a payload.
+on:
+  workflow_call:
+    inputs:
+      env:
+        description: "Variant: testnet | mainnet-beta | devnet"
+        required: true
+        type: string
+      version:
+        description: "edge-connect release version (e.g. 0.1.0); blank = moving tags only"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  build:
+    permissions:
+      contents: read
+      packages: read
+    uses: $/.github/workflows/release.docker.edge-connect.build.yml
+    with:
+      env: ${{ inputs.env }}
+      export: true
+      version: ${{ inputs.version }}
+      ref: ${{ github.sha }}
+
+  push:
+    needs: build
+    # Only main publishes, whichever workflow called us.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    # The build's lane (see build.yml): this job reaches it when its own build ends,
+    # so it queues behind every build that got there first, and pushes land in the
+    # order the builds did.
+    concurrency:
+      group: edge-connect-publish-${{ inputs.env }}
+      cancel-in-progress: false
+      # Ignored by .github/actionlint.yaml until actionlint knows the key.
+      queue: max
+    steps:
+      - name: Check the commit is on main
+        id: main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::only main publishes"; exit 1
+          fi
+          if ! [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::not a commit sha: $GITHUB_SHA"; exit 1
+          fi
+          # `ahead` or `identical`: main contains the commit. Only main's head may
+          # move the moving tags: a poll or dispatch fixes its sha when it fires and
+          # can reach the lane after a newer commit's build, and moving the tags then
+          # would put them back on older code. main's own publish moves them.
+          status="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${GITHUB_SHA}...main" --jq .status)"
+          case "$status" in
+            identical) echo "head=true" >> "$GITHUB_OUTPUT" ;;
+            ahead)
+              echo "head=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::main has moved past $GITHUB_SHA; its moving tags are left to main's own publish" ;;
+            *) echo "::error::$GITHUB_SHA is not an ancestor of main ($status)"; exit 1 ;;
+          esac
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/artifact
+
+      # The archive must be the one the build recorded and hold exactly one image
+      # with the manifest shape a direct push produced (Docker v2), labelled with the
+      # commit being published. The build wrote every value checked here, so this
+      # catches a mix-up or a corrupt transfer, not a malicious build.
+      - name: Verify the archive
+        id: verify
+        shell: bash
+        env:
+          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          digest_re='^sha256:[0-9a-f]{64}$'
+          archive="$RUNNER_TEMP/artifact/image.tar"
+          echo "${ARCHIVE_SHA256}  ${archive}" | sha256sum -c -
+          [[ "$DIGEST" =~ $digest_re ]] || { echo "::error::bad recorded digest"; exit 1; }
+          layout="$RUNNER_TEMP/layout"
+          mkdir "$layout"
+          tar -xf "$archive" -C "$layout"
+          blob() {
+            [[ "$1" =~ $digest_re ]] || { echo "::error::bad digest in archive: $1" >&2; exit 1; }
+            local f="$layout/blobs/sha256/${1#sha256:}"
+            [ "sha256:$(sha256sum "$f" | cut -d' ' -f1)" = "$1" ] || { echo "::error::blob $1 does not match its digest" >&2; exit 1; }
+            printf '%s' "$f"
+          }
+          if [ "$(jq -c '[.manifests[].digest]' "$layout/index.json")" != "[\"$DIGEST\"]" ]; then
+            echo "::error::index.json does not list exactly the recorded manifest $DIGEST"; exit 1
+          fi
+          manifest="$(blob "$DIGEST")"
+          media="$(jq -r .mediaType "$manifest")"
+          if [ "$media" != application/vnd.docker.distribution.manifest.v2+json ]; then
+            echo "::error::unexpected manifest media type: $media"; exit 1
+          fi
+          config="$(blob "$(jq -r .config.digest "$manifest")")"
+          revision="$(jq -r '.config.Labels["org.opencontainers.image.revision"] // ""' "$config")"
+          if [ "$revision" != "$GITHUB_SHA" ]; then
+            echo "::error::image revision '$revision' is not $GITHUB_SHA"; exit 1
+          fi
+          echo "layout=$layout" >> "$GITHUB_OUTPUT"
+          echo "Verified $DIGEST built from $GITHUB_SHA"
+
+      # docker/login-action is not on the org's action allowlist. skopeo reads the
+      # same credentials.
+      - name: Log in to GHCR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+
+      # Tag list, in push order: sha-<short>, the pinned version tag on a release,
+      # then, when the commit is still main's head, the moving tag and :latest for
+      # the variant that owns it — on every such build, not only a release, because :latest is documented as the same image as
+      # :mainnet-beta. Moved only on a release, it sat on a June build that rejects
+      # the hosted feed registry (#186). devnet's pinned tag is a bare :<version> (its
+      # moving tag is already :latest). A new variant also goes in build.yml's `cfg`,
+      # poll.yml's scan, dispatch.yml's `validate` and release.docker.edge-connect.yml's
+      # publish matrix.
+      - name: Compute tags
+        id: tags
+        shell: bash
+        env:
+          VARIANT: ${{ inputs.env }}
+          VERSION: ${{ inputs.version }}
+          HEAD: ${{ steps.main.outputs.head }}
+        run: |
+          owner="$GITHUB_REPOSITORY_OWNER"
+          case "$VARIANT" in
+            testnet)
+              image="ghcr.io/${owner}/doublezero-edge-connect"; moving="testnet"; latest="false" ;;
+            mainnet-beta)
+              image="ghcr.io/${owner}/doublezero-edge-connect"; moving="mainnet-beta"; latest="true" ;;
+            devnet)
+              image="ghcr.io/${owner}/doublezero-edge-connect-devnet"; moving="latest"; latest="false" ;;
+            *)
+              echo "unknown env '$VARIANT'"; exit 1 ;;
+          esac
+          tags="${image}:sha-${GITHUB_SHA:0:12}"
+          if [ -n "$VERSION" ]; then
+            safe="$(printf '%s' "$VERSION" | tr '~:' '--')"
+            if [ "$VARIANT" = 'devnet' ]; then
+              pinned="${image}:${safe}"
+            else
+              pinned="${image}:${moving}-${safe}"
+            fi
+            # A version names one commit: refuse to move it, but let a re-run of that commit through.
+            # Only the registry's "not found" means unpublished; any other failure refuses.
+            err="$(mktemp)"
+            if published="$(docker buildx imagetools inspect --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}' "$pinned" 2>"$err")"; then
+              if [ "$published" != "$GITHUB_SHA" ]; then
+                echo "::error::$pinned is already published from ${published:-another commit}"
+                exit 1
+              fi
+            elif ! grep -qF -- "$pinned: not found" "$err"; then
+              cat "$err" >&2
+              echo "::error::cannot tell whether $pinned is already published"
+              exit 1
+            fi
+            tags="${tags}"$'\n'"${pinned}"
+          fi
+          if [ "$HEAD" = 'true' ]; then
+            tags="${tags}"$'\n'"${image}:${moving}"
+            if [ "$latest" = 'true' ]; then
+              tags="${tags}"$'\n'"${image}:latest"
+            fi
+          fi
+          {
+            echo 'tags<<EOF'
+            printf '%s\n' "$tags"
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+          echo "Tags:"; printf '%s\n' "$tags"
+
+      # --preserve-digests refuses any conversion, so each tag gets the verified
+      # manifest byte for byte; reading it back proves the registry holds it.
+      - name: Push
+        shell: bash
+        env:
+          LAYOUT: ${{ steps.verify.outputs.layout }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            skopeo copy --preserve-digests --retry-times 3 "oci:${LAYOUT}" "docker://${tag}"
+            got="sha256:$(skopeo inspect --raw "docker://${tag}" | sha256sum | cut -d' ' -f1)"
+            if [ "$got" != "$DIGEST" ]; then
+              echo "::error::${tag} resolves to ${got}, not ${DIGEST}"; exit 1
+            fi
+            echo "${tag} -> ${DIGEST}"
+          done <<< "$TAGS"

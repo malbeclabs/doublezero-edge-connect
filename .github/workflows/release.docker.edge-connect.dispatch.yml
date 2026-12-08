@@ -7,6 +7,13 @@ name: release.docker.edge-connect.dispatch
 # poll stays in place as a safety net: it re-detects base-digest drift regardless
 # of cause, so it backstops both a missed dispatch and one whose rebuild fails.
 #
+# Who can send it: repository_dispatch needs a token with Contents write on this
+# repo. The upstream doublezero image workflow sends it with a release-bot App token
+# scoped to exactly that; anyone with write access to this repo can send one too.
+# The payload chooses nothing that is built or executed: `env` must be one of the
+# three variants, `version` is only logged, and the build is always `github.sha`,
+# main's head when the event fired (repository_dispatch runs on the default branch).
+#
 # Payload (client_payload):
 #   env:     testnet | mainnet-beta | devnet  (which base moved)
 #   version: doublezero release version (informational; not tagged here — a base
@@ -17,14 +24,14 @@ on:
     types: [doublezero-base-published]
 
 # No concurrency group here. Serializing same-variant pushes is the reusable
-# builder's job (release.docker.edge-connect.build.yml), which is the one job that
-# pushes, so a dispatch, the poll's rebuild and a main publish all share one lane
-# per variant — the group this workflow used to declare only serialized dispatches
+# publisher's job (release.docker.edge-connect.build.yml and .publish.yml share one
+# lane per variant), so a dispatch, the poll's rebuild and a main publish all share
+# it — the group this workflow used to declare only serialized dispatches
 # against each other. Do not restore it: a run holding a group at workflow level
 # while a job inside that run requests the same group would queue behind itself.
 
-# Least-privilege default; the rebuild job (via the reusable builder) inherits the
-# packages:write it grants below.
+# Least-privilege default; the rebuild job grants packages:write, which only
+# publish.yml's push job uses.
 permissions:
   contents: read
 
@@ -46,12 +53,12 @@ jobs:
         env:
           PAYLOAD_ENV: ${{ github.event.client_payload.env }}
           # Informational only: logged below, deliberately never validated, tagged,
-          # or passed to the builder (a base move is not an edge-connect release).
+          # or passed to the publisher (a base move is not an edge-connect release).
           PAYLOAD_VERSION: ${{ github.event.client_payload.version }}
         run: |
-          # Keep this variant list in sync with the sibling case blocks:
-          # poll.yml's scan `case` and build.yml's `cfg` case (the single source
-          # of truth — its default branch hard-fails). Adding a variant means all three.
+          # Keep this variant list in sync with the sibling case blocks: poll.yml's
+          # scan, build.yml's `cfg` and publish.yml's `tags` (the last two hard-fail
+          # on an unknown variant). Adding a variant means all four.
           case "$PAYLOAD_ENV" in
             testnet|mainnet-beta|devnet)
               echo "env=$PAYLOAD_ENV" >> "$GITHUB_OUTPUT"
@@ -73,11 +80,8 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: $/.github/workflows/release.docker.edge-connect.build.yml
+    # publish.yml builds github.sha, main's head when the event fired; the payload
+    # cannot choose the ref.
+    uses: $/.github/workflows/release.docker.edge-connect.publish.yml
     with:
       env: ${{ needs.validate.outputs.env }}
-      push: true
-      # repository_dispatch always runs on the default branch and the payload
-      # cannot override the ref, so this always builds main's HEAD (matches
-      # poll.yml). The payload never influences which ref is built/pushed.
-      ref: ${{ github.ref_name }}

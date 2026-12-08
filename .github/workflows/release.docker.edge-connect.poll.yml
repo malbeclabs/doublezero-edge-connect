@@ -16,6 +16,7 @@ on:
   workflow_dispatch: {}
 
 # Least-privilege default; the check/rebuild jobs set their own per-job permissions.
+# Only publish.yml's push job uses the rebuild's packages:write.
 permissions:
   contents: read
 
@@ -46,7 +47,7 @@ jobs:
       - id: scan
         shell: bash
         run: |
-          owner='${{ github.repository_owner }}'
+          owner="$GITHUB_REPOSITORY_OWNER"
           stale=()
           for envname in testnet mainnet-beta devnet; do
             client_repo=""
@@ -106,8 +107,7 @@ jobs:
     strategy:
       matrix:
         env: ${{ fromJSON(needs.check.outputs.stale) }}
-    uses: $/.github/workflows/release.docker.edge-connect.build.yml
+    # publish.yml builds github.sha, main's head when the schedule fired.
+    uses: $/.github/workflows/release.docker.edge-connect.publish.yml
     with:
       env: ${{ matrix.env }}
-      push: true
-      ref: ${{ github.ref_name }}

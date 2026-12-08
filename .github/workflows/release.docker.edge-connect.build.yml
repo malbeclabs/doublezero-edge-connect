@@ -1,13 +1,15 @@
 name: release.docker.edge-connect.build
 
-# Reusable build of ONE doublezero-edge-connect environment variant. Called by
-# release.docker.edge-connect.yml (releases / main / dispatch),
-# release.docker.edge-connect.dispatch.yml (base published) and
-# release.docker.edge-connect.poll.yml (base poll). They call it through `$/`,
-# which actionlint does not resolve, so check them by hand when an input changes.
+# Reusable build of ONE doublezero-edge-connect environment variant. It never
+# pushes and never holds a write token: with `export` it saves the image as an OCI
+# archive artifact, and release.docker.edge-connect.publish.yml's push job (the only
+# job that writes to GHCR) verifies and pushes that archive. Called by
+# release.docker.edge-connect.publish.yml (every publishing path) and by
+# release.docker.edge-connect.yml's PR smoke job. They call it through `$/`, which
+# actionlint does not resolve, so check them by hand when an input or output changes.
 # Each variant layers the same edge-connect binary on the matching doublezero base
-# image; only the base differs across testnet / mainnet-beta / devnet. Keeping the
-# base/tag logic here is what keeps publish and poll from drifting.
+# image; only the base differs across testnet / mainnet-beta / devnet. The base and
+# client config lives here; the image name and tags live in publish.yml.
 on:
   workflow_call:
     inputs:
@@ -15,8 +17,8 @@ on:
         description: "Variant: testnet | mainnet-beta | devnet"
         required: true
         type: string
-      push:
-        description: "Push to GHCR (false = build-only smoke test)"
+      export:
+        description: "Upload the image as an OCI archive artifact for publish.yml (false = build-only smoke test)"
         required: false
         default: false
         type: boolean
@@ -26,57 +28,65 @@ on:
         default: ""
         type: string
       ref:
-        description: "Git ref/sha to build from"
+        description: "Git sha to build from"
         required: false
         default: ""
         type: string
+    outputs:
+      artifact:
+        description: "Name of the uploaded image artifact (export only)"
+        value: ${{ jobs.build.outputs.artifact }}
+      archive_sha256:
+        description: "sha256 of the uploaded OCI archive (export only)"
+        value: ${{ jobs.build.outputs.archive_sha256 }}
+      digest:
+        description: "Manifest digest of the built image (export only)"
+        value: ${{ jobs.build.outputs.digest }}
 
-# No top-level permissions: this is a workflow_call-only workflow, so it inherits the
-# GITHUB_TOKEN permissions the caller job grants (publish/rebuild -> packages:write,
-# smoke -> packages:read). Declaring a block here would INTERSECT with the caller and
-# can only narrow it: `contents: read` silently stripped the packages:write the push
-# needs (GHCR denied), and adding packages:write made smoke request more than its
-# caller grants, failing the run at startup. Inheriting is the only correct option.
 jobs:
   build:
     runs-on: ubuntu-latest
+    # Read-only: the build runs the repo's Dockerfile, so it must never hold a write
+    # token. packages:read pulls and inspects the GHCR bases (devnet's is private).
+    permissions:
+      contents: read
+      packages: read
     # Only main publishes, whichever workflow called us.
-    if: ${{ !inputs.push || github.ref == 'refs/heads/main' }}
-    # Serialize everything that pushes one variant's tags, whichever workflow called
-    # us: the publish matrix (push to main, manual dispatch, versioned release), the
-    # base-published dispatch and the poll's rebuild all write the same moving tag
-    # (:testnet, :mainnet-beta, devnet :latest), which ends up wherever the LAST push
-    # points rather than at the newest commit. On 2026-09-11 two main pushes three
-    # minutes apart inverted exactly that way: the older commit's testnet build
-    # finished ten minutes after the newer one and left :testnet on the older image.
-    # The lane belongs here, in the one job that pushes — a group per calling
-    # workflow only serializes that workflow against itself, which is what the
-    # dispatch's own group used to do.
+    if: ${{ !inputs.export || github.ref == 'refs/heads/main' }}
+    outputs:
+      artifact: ${{ steps.archive.outputs.artifact }}
+      archive_sha256: ${{ steps.archive.outputs.sha256 }}
+      digest: ${{ steps.archive.outputs.digest }}
+    # Serialize everything that publishes one variant's tags, whichever workflow
+    # called us: the publish matrix (push to main, manual dispatch, versioned
+    # release), the base-published dispatch and the poll's rebuild all write the same
+    # moving tag (:testnet, :mainnet-beta, devnet :latest), which ends up wherever
+    # the LAST push points rather than at the newest commit. On 2026-09-11 two main
+    # pushes three minutes apart inverted exactly that way: the older commit's
+    # testnet build finished ten minutes after the newer one and left :testnet on the
+    # older image. publish.yml's push job joins the same lane, so a push queues
+    # behind every build that reached the lane before its own build finished, and
+    # pushes land in build order.
     #
-    # Two lanes, and the dividing line is whether the build pushes at all:
-    #   push=true   -> one lane per variant. EVERY publisher of a variant shares it,
-    #                  versioned releases included, because a release build writes the
-    #                  moving tag beside its pinned :<env>-X.Y.Z. A lane it did not
-    #                  share would let it run alongside a main push and leave the
-    #                  moving tag on whichever finished last — which is the bug this
-    #                  whole change exists to remove, reintroduced one lane over.
-    #   push=false  -> per-run lane. A PR smoke build pushes nothing, so it must
-    #                  neither wait behind a publish nor sit in a publisher's queue.
+    # Two lanes, and the dividing line is whether the build is published at all:
+    #   export=true  -> one lane per variant. EVERY publisher of a variant shares it,
+    #                   versioned releases included, because a release writes the
+    #                   moving tag beside its pinned :<env>-X.Y.Z.
+    #   export=false -> per-run lane. A PR smoke build publishes nothing, so it must
+    #                   neither wait behind a publish nor sit in a publisher's queue.
     #
-    # `queue: max` is what makes the single lane safe, and is the reason a release
-    # does not need a lane of its own: by default a group holds one run in progress
-    # and ONE pending, and a newly queued run cancels that pending one — so a release
-    # publish waiting behind a build could be evicted by a later push to main and
-    # silently never publish its pinned tags. With queue: max up to 100 runs wait,
+    # `queue: max` is what makes the single lane safe: by default a group holds one
+    # run in progress and ONE pending, and a newly queued run cancels that pending
+    # one — so a release waiting in the lane could be evicted by a later push to main
+    # and silently never publish its pinned tags. With queue: max up to 100 wait,
     # first-in-first-out by when each reached the lane, so nothing is dropped and the
     # moving tag ends up wherever the last arrival points. It is incompatible with
     # cancel-in-progress: true, which is not wanted here anyway.
     concurrency:
       group: >-
-        ${{ inputs.push
+        ${{ inputs.export
         && format('edge-connect-publish-{0}', inputs.env)
         || format('edge-connect-smoke-{0}-{1}', inputs.env, github.run_id) }}
-      # Let an in-flight build finish rather than abort a push mid-flight.
       cancel-in-progress: false
       # Not known to actionlint v1.7.12 (March 2026) — the key shipped in May 2026 —
       # so .github/actionlint.yaml ignores that one message until a release knows it.
@@ -87,52 +97,43 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
-      # The actually-built commit (inputs.ref may be a branch name); used for the
-      # :sha- tag and BUILD_COMMIT so they match what was compiled.
+      # The actually-built commit; BUILD_COMMIT becomes the image's revision label,
+      # which the push job checks against the sha it publishes.
       - name: Resolve build sha
         id: sha
         shell: bash
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      # Map the variant to target image, base image, moving tag, whether it
-      # owns :latest, and the Cloudsmith repo its doublezero client is installed
-      # from (empty = keep the base image's client). Single source of truth,
-      # shared with the poll workflow.
+      # Map the variant to its base image and the Cloudsmith repo its doublezero
+      # client is installed from (empty = keep the base image's client). A new
+      # variant also goes in publish.yml's `tags`, poll.yml's scan, dispatch.yml's
+      # `validate` and release.docker.edge-connect.yml's publish matrix.
       - name: Resolve variant config
         id: cfg
         shell: bash
         env:
           VARIANT: ${{ inputs.env }}
         run: |
-          owner='${{ github.repository_owner }}'
+          owner="$GITHUB_REPOSITORY_OWNER"
           case "$VARIANT" in
             testnet)
-              image="ghcr.io/${owner}/doublezero-edge-connect"
               base="ghcr.io/${owner}/doublezero:testnet"
-              client_repo="doublezero-testnet"
-              moving="testnet"; latest="false" ;;
+              client_repo="doublezero-testnet" ;;
             mainnet-beta)
-              image="ghcr.io/${owner}/doublezero-edge-connect"
               base="ghcr.io/${owner}/doublezero:mainnet-beta"
-              client_repo=""
-              moving="mainnet-beta"; latest="true" ;;
+              client_repo="" ;;
             devnet)
-              image="ghcr.io/${owner}/doublezero-edge-connect-devnet"
               base="ghcr.io/${owner}/doublezero-devnet:latest"
-              client_repo=""
-              moving="latest"; latest="false" ;;
+              client_repo="" ;;
             *)
               echo "unknown env '$VARIANT'"; exit 1 ;;
           esac
           {
-            echo "image=$image"
             echo "base=$base"
-            echo "moving=$moving"
-            echo "latest=$latest"
             echo "client_repo=$client_repo"
           } >> "$GITHUB_OUTPUT"
 
-      # BuildKit pinned by digest: buildx runs it privileged, beside the GHCR token.
+      # BuildKit pinned by digest: buildx runs it privileged, beside the GHCR read token.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
@@ -179,66 +180,17 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Client $CLIENT_REPO -> doublezero=$version"
 
-      # Tag list: always moving + sha-<short>, plus :latest for the variant that
-      # owns it — on every build, not only a release, because :latest is
-      # documented as the same image as :mainnet-beta. Moved only on a release, it
-      # sat on a June build that rejects the hosted feed registry (#186). On a
-      # release (version set) add the pinned tag too. devnet uses a bare
-      # :<version> (its moving tag is already :latest).
-      - name: Compute tags
-        id: tags
-        shell: bash
-        env:
-          IMAGE: ${{ steps.cfg.outputs.image }}
-          MOVING: ${{ steps.cfg.outputs.moving }}
-          LATEST: ${{ steps.cfg.outputs.latest }}
-          SHA: ${{ steps.sha.outputs.sha }}
-          VERSION: ${{ inputs.version }}
-          VARIANT: ${{ inputs.env }}
-        run: |
-          short="${SHA:0:12}"
-          tags="${IMAGE}:${MOVING}"$'\n'"${IMAGE}:sha-${short}"
-          if [ "$LATEST" = 'true' ]; then
-            tags="${tags}"$'\n'"${IMAGE}:latest"
-          fi
-          if [ -n "$VERSION" ]; then
-            safe="$(printf '%s' "$VERSION" | tr '~:' '--')"
-            if [ "$VARIANT" = 'devnet' ]; then
-              pinned="${IMAGE}:${safe}"
-            else
-              pinned="${IMAGE}:${MOVING}-${safe}"
-            fi
-            # A version names one commit: refuse to move it, but let a re-run of that commit through.
-            # Only the registry's "not found" means unpublished; any other failure refuses.
-            err="$(mktemp)"
-            if published="$(docker buildx imagetools inspect --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}' "$pinned" 2>"$err")"; then
-              if [ "$published" != "$SHA" ]; then
-                echo "::error::$pinned is already published from ${published:-another commit}"
-                exit 1
-              fi
-            elif ! grep -qF -- "$pinned: not found" "$err"; then
-              cat "$err" >&2
-              echo "::error::cannot tell whether $pinned is already published"
-              exit 1
-            fi
-            tags="${tags}"$'\n'"${pinned}"
-          fi
-          {
-            echo 'tags<<EOF'
-            printf '%s\n' "$tags"
-            echo 'EOF'
-          } >> "$GITHUB_OUTPUT"
-          echo "Tags:"; printf '%s\n' "$tags"
-
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build
         with:
           context: .
-          push: ${{ inputs.push }}
           platforms: linux/amd64
           provenance: false
-          tags: ${{ steps.tags.outputs.tags }}
-          # A pushed image never restores layers from the Actions cache.
-          no-cache: ${{ inputs.push }}
+          # A single-manifest OCI archive with Docker media types: the same manifest
+          # shape a direct push produced, so publish.yml pushes it byte for byte.
+          outputs: ${{ inputs.export && format('type=oci,dest={0}/image.tar,oci-mediatypes=false', runner.temp) || '' }}
+          # A published image never restores layers from the Actions cache.
+          no-cache: ${{ inputs.export }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           build-args: |
@@ -248,3 +200,34 @@ jobs:
             BUILD_COMMIT=${{ steps.sha.outputs.sha }}
             DZ_CLIENT_REPO=${{ steps.cfg.outputs.client_repo }}
             DZ_CLIENT_VERSION=${{ steps.client.outputs.version }}
+
+      # Record what the push job must find in the artifact. The run attempt is in the
+      # name so a re-run never collides with an earlier attempt's upload.
+      - name: Record archive
+        id: archive
+        if: inputs.export
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VARIANT: ${{ inputs.env }}
+        run: |
+          case "$DIGEST" in sha256:????????????????????????????????????????????????????????????????) ;;
+            *) echo "::error::the build reported no manifest digest"; exit 1 ;;
+          esac
+          sum="$(sha256sum "$RUNNER_TEMP/image.tar" | cut -d' ' -f1)"
+          {
+            echo "artifact=edge-connect-image-${VARIANT}-${GITHUB_RUN_ATTEMPT}"
+            echo "sha256=$sum"
+            echo "digest=$DIGEST"
+          } >> "$GITHUB_OUTPUT"
+          echo "Archive sha256 $sum, manifest $DIGEST"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.export
+        with:
+          name: ${{ steps.archive.outputs.artifact }}
+          path: ${{ runner.temp }}/image.tar
+          if-no-files-found: error
+          retention-days: 1
+          # Layers are already compressed.
+          compression-level: 0
