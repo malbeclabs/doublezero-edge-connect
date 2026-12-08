@@ -50,6 +50,8 @@ pub enum Outcome<'a> {
     Ambiguous(Problem),
     /// A parameter or venue rule refused the request.
     Refused(ParamError),
+    /// A cursor the venue does not list, and the venue's markets list to start again from.
+    UnlistedCursor(ParamError, String),
     /// A valid request sent with a percent-encoded value: the canonical URL to redirect to.
     Redirect(String),
     /// Nothing by that symbol or id, and the venue's lists are complete.
@@ -171,11 +173,10 @@ pub fn markets<'a>(req: &Request, ctx: &'a RequestCtx) -> Outcome<'a> {
             }) {
                 Ok(i) => i + 1,
                 Err(_) => {
-                    return Outcome::Refused(ParamError::invalid(
-                        "cursor",
-                        Invalid::NotListed,
-                        MARKETS_KEYS,
-                    ))
+                    return Outcome::UnlistedCursor(
+                        ParamError::invalid("cursor", Invalid::NotListed, MARKETS_KEYS),
+                        ctx.config.links.markets(&p.venue, None),
+                    )
                 }
             }
         }
@@ -313,28 +314,16 @@ pub fn render(outcome: Outcome, links: &Links) -> FtResponse {
         // Cached like any answer fixed by the key and the snapshot: one per encoded spelling, each
         // naming the one canonical URL. The location is built from the configured base and the
         // decoded values, which `params` has limited to characters a URL carries as they are.
+        // The body names the location too, for a client that does not follow redirects.
         Outcome::Redirect(location) => {
-            let mut r = response(308, TEXT_PLAIN, Vec::new(), CachePolicy::Negative, None);
+            let body = format!("Moved to {location}\n").into_bytes();
+            let mut r = response(308, TEXT_PLAIN, body, CachePolicy::Negative, None);
             r.headers.push(("Location", location));
             return r;
         }
         Outcome::Ambiguous(p) | Outcome::Unknown(p) => (p, None),
-        Outcome::Refused(e) => {
-            let mut extensions = Vec::new();
-            if let Some(key) = &e.parameter {
-                extensions.push(("parameter", json!(key)));
-            }
-            if !e.allowed.is_empty() {
-                extensions.push(("allowed", json!(e.allowed)));
-            }
-            if matches!(
-                e.kind,
-                ProblemKind::InvalidVenue | ProblemKind::UnknownVenue
-            ) {
-                extensions.push(("venues", json!(e.venues)));
-            }
-            (problem(e.kind, refusal_detail(&e), extensions), None)
-        }
+        Outcome::Refused(e) => (refusal(&e, None), None),
+        Outcome::UnlistedCursor(e, markets) => (refusal(&e, Some(markets)), None),
         Outcome::Filling => retry(
             ProblemKind::NotWarm,
             "The venue's instrument list is still loading; retry after the given seconds.",
@@ -369,6 +358,31 @@ pub fn render(outcome: Outcome, links: &Links) -> FtResponse {
         policy,
         retry_after,
     )
+}
+
+/// The problem for a refused request, with `links.markets` when there is a list to start from.
+fn refusal(e: &ParamError, markets: Option<String>) -> Problem {
+    let mut extensions = Vec::new();
+    if let Some(key) = &e.parameter {
+        extensions.push(("parameter", json!(key)));
+    }
+    if !e.allowed.is_empty() {
+        extensions.push(("allowed", json!(e.allowed)));
+    }
+    if matches!(
+        e.kind,
+        ProblemKind::InvalidVenue | ProblemKind::UnknownVenue
+    ) {
+        extensions.push(("venues", json!(e.venues)));
+    }
+    if let Some(markets) = markets {
+        extensions.push(("links", json!({ "markets": markets })));
+    }
+    Problem {
+        kind: e.kind,
+        detail: refusal_detail(e).to_owned(),
+        extensions,
+    }
 }
 
 fn ok(body: &Value, policy: CachePolicy) -> FtResponse {
@@ -1011,6 +1025,9 @@ mod tests {
             let r = route(&get(&format!("{MARKETS}?venue={BULK}&cursor={cursor}")), &c);
             let b = problem(&r, 400, "invalid-parameter");
             assert_eq!(b["parameter"], "cursor", "{cursor}");
+            let markets = b["links"]["markets"].as_str().unwrap();
+            assert_eq!(markets, format!("{BASE}{MARKETS}?venue={BULK}"), "{cursor}");
+            assert_eq!(follow(&c, markets).status, 200);
             assert_eq!(header(&r, "cache-control"), Some("no-store"), "{cursor}");
         }
         // Another venue's entry is not this venue's cursor.
@@ -1148,7 +1165,11 @@ mod tests {
                 header(&r, "cache-control"),
                 Some(cache_control(CachePolicy::Negative))
             );
-            assert!(r.body.is_empty());
+            assert_eq!(
+                std::str::from_utf8(&r.body).unwrap(),
+                format!("Moved to {want}\n"),
+                "{target}"
+            );
             // The location answers directly.
             assert_ne!(follow(&c, &want).status, 308);
         }

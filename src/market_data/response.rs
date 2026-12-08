@@ -243,17 +243,20 @@ impl ProblemKind {
     }
 }
 
-const BASE: [(&str, &str); 3] = [
+// A cross-origin script reads only the headers named here, and `Link` (the terms) and
+// `Retry-After` are the two it needs.
+const BASE: [(&str, &str); 4] = [
     ("X-Content-Type-Options", "nosniff"),
     ("Vary", "Accept-Encoding"),
     ("Access-Control-Allow-Origin", "*"),
+    ("Access-Control-Expose-Headers", "Link, Retry-After"),
 ];
 const NOINDEX: (&str, &str) = ("X-Robots-Tag", "noindex");
 const ALLOW: (&str, &str) = ("Allow", "GET, HEAD");
 
-static INDEXABLE: [(&str, &str); 3] = BASE;
-static NOT_INDEXABLE: [(&str, &str); 4] = [BASE[0], BASE[1], BASE[2], NOINDEX];
-static NOT_ALLOWED: [(&str, &str); 5] = [BASE[0], BASE[1], BASE[2], NOINDEX, ALLOW];
+static INDEXABLE: [(&str, &str); 4] = BASE;
+static NOT_INDEXABLE: [(&str, &str); 5] = [BASE[0], BASE[1], BASE[2], BASE[3], NOINDEX];
+static NOT_ALLOWED: [(&str, &str); 6] = [BASE[0], BASE[1], BASE[2], BASE[3], NOINDEX, ALLOW];
 
 /// The headers every response carries. Only a `200` from `/`, `/openapi.json` or `/llms.txt` may
 /// be indexed, so a new route is `noindex` until it is added here.
@@ -521,10 +524,11 @@ mod tests {
         h.iter().map(|(n, _)| n.to_string()).collect()
     }
 
-    fn has_the_three(h: &[(&str, &str)]) {
+    fn has_the_base(h: &[(&str, &str)]) {
         assert!(h.contains(&("X-Content-Type-Options", "nosniff")));
         assert!(h.contains(&("Vary", "Accept-Encoding")));
         assert!(h.contains(&("Access-Control-Allow-Origin", "*")));
+        assert!(h.contains(&("Access-Control-Expose-Headers", "Link, Retry-After")));
     }
 
     const CASES: [(&str, u16, bool); 7] = [
@@ -546,10 +550,10 @@ mod tests {
     }
 
     #[test]
-    fn common_headers_always_has_the_three() {
+    fn common_headers_always_has_the_base() {
         for (path, status, _) in CASES {
             let h = common_headers(path, status);
-            has_the_three(h);
+            has_the_base(h);
             let mut n = names(h);
             n.sort();
             n.dedup();

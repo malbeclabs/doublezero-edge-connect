@@ -792,6 +792,7 @@ mod tests {
             for (name, r) in every_case(server()) {
                 let mut want = vec![
                     "access-control-allow-origin",
+                    "access-control-expose-headers",
                     "cache-control",
                     "connection",
                     "content-length",
@@ -861,6 +862,17 @@ mod tests {
         }
 
         #[test]
+        fn a_cross_origin_script_can_read_the_terms_and_retry_after() {
+            for (name, r) in every_case(server()) {
+                assert_eq!(
+                    r.header("access-control-expose-headers"),
+                    Some("Link, Retry-After"),
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
         fn head_gets_the_same_headers_as_get() {
             let addr = server();
             for target in [
@@ -904,6 +916,7 @@ mod tests {
                 names,
                 [
                     "access-control-allow-origin",
+                    "access-control-expose-headers",
                     "cache-control",
                     "connection",
                     "content-length",
@@ -928,7 +941,8 @@ mod tests {
         #[test]
         fn no_detail_contains_a_symbol() {
             let addr = server();
-            let mut symbols: Vec<&str> = vec![
+            let symbols = [
+                "NOPE",
                 testing::FRESH,
                 testing::QUIET,
                 testing::STALE,
@@ -945,7 +959,6 @@ mod tests {
                     continue;
                 }
                 let detail = r.json()["detail"].as_str().unwrap().to_owned();
-                symbols.push("NOPE");
                 for s in &symbols {
                     assert!(!detail.contains(s), "{s:?} in {detail:?} on {name}");
                 }
