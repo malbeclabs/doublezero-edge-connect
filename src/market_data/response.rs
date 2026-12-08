@@ -96,11 +96,12 @@ pub enum ProblemKind {
     MethodNotAllowed,
     RequestTimeout,
     BodyNotAllowed,
+    MalformedRequest,
     InternalError,
 }
 
 impl ProblemKind {
-    pub const ALL: [ProblemKind; 17] = [
+    pub const ALL: [ProblemKind; 18] = [
         ProblemKind::UnknownParameter,
         ProblemKind::RepeatedParameter,
         ProblemKind::InvalidParameter,
@@ -117,6 +118,7 @@ impl ProblemKind {
         ProblemKind::MethodNotAllowed,
         ProblemKind::RequestTimeout,
         ProblemKind::BodyNotAllowed,
+        ProblemKind::MalformedRequest,
         ProblemKind::InternalError,
     ];
 
@@ -138,6 +140,7 @@ impl ProblemKind {
             ProblemKind::MethodNotAllowed => "method-not-allowed",
             ProblemKind::RequestTimeout => "request-timeout",
             ProblemKind::BodyNotAllowed => "body-not-allowed",
+            ProblemKind::MalformedRequest => "malformed-request",
             ProblemKind::InternalError => "internal-error",
         }
     }
@@ -160,6 +163,7 @@ impl ProblemKind {
             ProblemKind::MethodNotAllowed => "Method not allowed",
             ProblemKind::RequestTimeout => "Request timeout",
             ProblemKind::BodyNotAllowed => "Request body not allowed",
+            ProblemKind::MalformedRequest => "Malformed request",
             ProblemKind::InternalError => "Internal error",
         }
     }
@@ -171,7 +175,8 @@ impl ProblemKind {
             | ProblemKind::InvalidParameter
             | ProblemKind::InstrumentRequired
             | ProblemKind::InvalidVenue
-            | ProblemKind::BodyNotAllowed => 400,
+            | ProblemKind::BodyNotAllowed
+            | ProblemKind::MalformedRequest => 400,
             ProblemKind::UnknownVenue
             | ProblemKind::UnknownInstrument
             | ProblemKind::UnknownRoute => 404,
@@ -193,7 +198,8 @@ impl ProblemKind {
             | ProblemKind::InvalidParameter
             | ProblemKind::InstrumentRequired
             | ProblemKind::InvalidVenue
-            | ProblemKind::BodyNotAllowed => "Bad Request",
+            | ProblemKind::BodyNotAllowed
+            | ProblemKind::MalformedRequest => "Bad Request",
             ProblemKind::UnknownVenue
             | ProblemKind::UnknownInstrument
             | ProblemKind::UnknownRoute => "Not Found",
@@ -231,6 +237,7 @@ impl ProblemKind {
             | ProblemKind::MethodNotAllowed
             | ProblemKind::RequestTimeout
             | ProblemKind::BodyNotAllowed
+            | ProblemKind::MalformedRequest
             | ProblemKind::InternalError => CachePolicy::NoStore,
         }
     }
@@ -369,7 +376,8 @@ mod tests {
             ProblemKind::MethodNotAllowed => 13,
             ProblemKind::RequestTimeout => 14,
             ProblemKind::BodyNotAllowed => 15,
-            ProblemKind::InternalError => 16,
+            ProblemKind::MalformedRequest => 16,
+            ProblemKind::InternalError => 17,
         };
         for (i, k) in ProblemKind::ALL.into_iter().enumerate() {
             assert_eq!(index(k), i);

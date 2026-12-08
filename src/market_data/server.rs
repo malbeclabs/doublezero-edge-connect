@@ -51,6 +51,7 @@ use tracing::{debug, warn};
 use crate::{
     market_data::{
         build::SnapshotReader,
+        response::ProblemKind,
         routes::{self, RouteConfig},
         snapshot::MarketDataSnapshot,
     },
@@ -75,8 +76,8 @@ pub struct Request {
     pub method: String,
     /// The target's path as sent, not percent-decoded: routes match it exactly.
     pub path: String,
-    /// Every query pair, percent-decoded, in wire order. Repeats and empty values are kept; empty
-    /// segments (`a=1&&b=2`) are skipped.
+    /// Every query pair, percent-decoded, in wire order. Repeats and empty values are kept; a query
+    /// with an empty segment (`a=1&&b=2`) is refused before this is built.
     pub params: Vec<(String, String)>,
     /// `key_encoded[i]` is true when `params[i]`'s key held a `%` on the wire, so a route can refuse
     /// a key that only matches its name once decoded (`%76enue`).
@@ -147,10 +148,18 @@ impl ServerConfig {
 }
 
 /// A server error answer: [`routes::server_problem`]'s body, never cached.
-pub(crate) fn own_error(status: u16) -> FtResponse {
-    let mut resp = routes::server_problem(status);
+pub(crate) fn own_error(kind: ProblemKind, cfg: &RouteConfig) -> FtResponse {
+    let mut resp = routes::server_problem(kind, cfg);
     no_store(&mut resp);
     resp
+}
+
+/// The problem for a framing refusal: a body is its own case, the rest is a malformed head.
+fn refusal_kind(reason: &str) -> ProblemKind {
+    match reason {
+        "content_length" | "transfer_encoding" => ProblemKind::BodyNotAllowed,
+        _ => ProblemKind::MalformedRequest,
+    }
 }
 
 fn no_store(resp: &mut FtResponse) {
@@ -232,6 +241,10 @@ fn parse_head(head: &[u8]) -> Result<Request, &'static str> {
     }
 
     let (path, raw_query) = target.split_once('?').unwrap_or((target, ""));
+    // `?&venue=x&` and `?venue=x` would be two spellings, so two cache keys, of one request.
+    if !raw_query.is_empty() && raw_query.split('&').any(str::is_empty) {
+        return Err("empty_param");
+    }
     let (mut params, mut key_encoded) = (Vec::new(), Vec::new());
     for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -492,30 +505,34 @@ async fn serve(mut stream: TcpStream, slot: Slot, mut shed: bool) {
         let bodyless = buf.starts_with(b"HEAD ");
         let parsed = match outcome {
             ReadHead::Closed => return,
-            ReadHead::TimedOut => Err((408, "timeout")),
-            ReadHead::Refused(why) => Err((400, why)),
+            ReadHead::TimedOut => Err((ProblemKind::RequestTimeout, "timeout")),
+            ReadHead::Refused(why) => Err((refusal_kind(why), why)),
             ReadHead::Head(len) => {
                 let trailing = buf.len() > len || waiting(&stream).await;
                 parse_head(&buf[..len])
                     .map(|req| (req, trailing))
-                    .map_err(|why| (400, why))
+                    .map_err(|why| (refusal_kind(why), why))
             }
         };
         let (req, mut resp, mut keep) = match parsed {
             _ if shed => {
                 metrics().market_data_shed.inc();
                 let req = parsed.map(|(r, _)| r).unwrap_or_default();
-                let mut resp = routes::shed_response();
+                let mut resp = routes::shed_response(&cfg.routes);
                 no_store(&mut resp);
                 (req, resp, false)
             }
-            Err((status, why)) => {
-                debug!(reason = why, status, "market data: request refused");
+            Err((kind, why)) => {
+                debug!(
+                    reason = why,
+                    status = kind.status(),
+                    "market data: request refused"
+                );
                 metrics()
                     .market_data_framing_refused
                     .with_label_values(&[why])
                     .inc();
-                (Request::default(), own_error(status), false)
+                (Request::default(), own_error(kind, &cfg.routes), false)
             }
             Ok((req, trailing)) => {
                 served += 1;
@@ -528,9 +545,8 @@ async fn serve(mut stream: TcpStream, slot: Slot, mut shed: bool) {
                     };
                     routes::route(&req, &ctx)
                 } else {
-                    let mut resp = own_error(405);
-                    resp.headers.push(("Allow", "GET, HEAD".to_string()));
-                    resp
+                    // `finish` adds `Allow`.
+                    own_error(ProblemKind::MethodNotAllowed, &cfg.routes)
                 };
                 (req, resp, keep)
             }
@@ -586,7 +602,7 @@ fn headers_ok(resp: &mut FtResponse, req: &Request, cfg: &RouteConfig) -> bool {
         status = resp.status,
         "market data: a header value holds a line break; answering 500"
     );
-    *resp = own_error(500);
+    *resp = own_error(ProblemKind::InternalError, cfg);
     routes::finish(resp, req, cfg);
     false
 }
@@ -709,12 +725,25 @@ mod tests {
         })
     }
 
+    /// The server's defaults, with the routes [`testing::spawn`] serves.
+    fn base() -> ServerConfig {
+        ServerConfig {
+            routes: Arc::new(testing::route_config()),
+            ..ServerConfig::new("127.0.0.1:0".parse().unwrap())
+        }
+    }
+
     fn short() -> ServerConfig {
         ServerConfig {
             idle_timeout: Duration::from_millis(300),
             head_timeout: Duration::from_millis(300),
-            ..ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            ..base()
         }
+    }
+
+    /// The server's own answer for `kind`, as the test servers render it.
+    fn own(kind: ProblemKind) -> FtResponse {
+        routes::server_problem(kind, &testing::route_config())
     }
 
     fn spawn_with(cfg: ServerConfig) -> SocketAddr {
@@ -824,11 +853,11 @@ mod tests {
     #[test]
     fn params_are_decoded_in_wire_order_beside_the_raw_query() {
         let r = parse_head(
-            b"GET /v1/quote?venue=%68l&%76enue=x&&symbol=A%2FB&venue= HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET /v1/quote?venue=%68l&%76enue=x&symbol=A%2FB&venue= HTTP/1.1\r\nHost: x\r\n\r\n",
         )
         .unwrap();
         assert_eq!(r.path, "/v1/quote");
-        assert_eq!(r.raw_query, "venue=%68l&%76enue=x&&symbol=A%2FB&venue=");
+        assert_eq!(r.raw_query, "venue=%68l&%76enue=x&symbol=A%2FB&venue=");
         let p: Vec<(&str, &str)> = r
             .params
             .iter()
@@ -882,15 +911,15 @@ mod tests {
 
     #[test]
     fn a_header_value_with_a_line_break_becomes_a_500() {
-        let cfg = RouteConfig::default();
+        let cfg = testing::route_config();
         for bad in ["a\r\nSet-Cookie: x", "a\nb", "a\rb", "a\0b"] {
-            let mut resp = routes::server_problem(404);
+            let mut resp = own(ProblemKind::UnknownRoute);
             resp.headers
                 .push(("Cache-Control", "max-age=1".to_string()));
             resp.headers.push(("X-Bad", bad.to_string()));
             assert!(!headers_ok(&mut resp, &Request::default(), &cfg), "{bad:?}");
             assert_eq!(resp.status, 500);
-            assert_eq!(resp.body, routes::server_problem(500).body);
+            assert_eq!(resp.body, own(ProblemKind::InternalError).body);
             assert_eq!(
                 resp.headers.iter().filter(|(n, _)| *n == "X-Bad").count(),
                 0
@@ -901,15 +930,9 @@ mod tests {
                 .filter(|(n, _)| *n == "Cache-Control")
                 .collect();
             assert_eq!(cc, [&("Cache-Control", "no-store".to_string())]);
-            assert_eq!(
-                resp.headers
-                    .iter()
-                    .filter(|(n, _)| *n == "X-Test-Finished")
-                    .count(),
-                1
-            );
+            assert_eq!(resp.headers.iter().filter(|(n, _)| *n == "Link").count(), 1);
         }
-        let mut ok = routes::server_problem(404);
+        let mut ok = own(ProblemKind::UnknownRoute);
         ok.headers.push(("X-Fine", "a, b\tc".to_string()));
         assert!(headers_ok(&mut ok, &Request::default(), &cfg));
         assert_eq!(ok.status, 404);
@@ -917,7 +940,7 @@ mod tests {
 
     #[test]
     fn encode_never_writes_a_line_break_from_a_header_value() {
-        let mut resp = routes::server_problem(404);
+        let mut resp = own(ProblemKind::UnknownRoute);
         resp.headers
             .push(("X-Bad", "a\r\nSet-Cookie: x".to_string()));
         let bytes = encode(&resp, false, true);
@@ -952,7 +975,7 @@ mod tests {
         assert!(r.header("date").unwrap().ends_with(" GMT"));
         assert_eq!(
             r.header("content-type"),
-            Some(routes::server_problem(404).content_type)
+            Some(own(ProblemKind::UnknownRoute).content_type)
         );
     }
 
@@ -1121,7 +1144,7 @@ mod tests {
     fn a_shed_head_request_gets_no_body() {
         let addr = spawn_with(ServerConfig {
             max_conns: 1,
-            ..ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            ..base()
         });
         let mut held = Client::new(addr);
         held.busy(b"GET /nope HT");
@@ -1150,7 +1173,7 @@ mod tests {
         c.send(b"HEAD /nope HTTP/1.1\r\nHost: x\r\n\r\n");
         let r = c.read(true);
         assert_eq!(r.status, 404);
-        let len = routes::server_problem(404).body.len().to_string();
+        let len = own(ProblemKind::UnknownRoute).body.len().to_string();
         assert_eq!(r.header("content-length"), Some(len.as_str()));
         // The next response starts right after the head: no body was written.
         assert_eq!(c.get("/nope").status, 404);
@@ -1179,7 +1202,7 @@ mod tests {
     fn a_connection_over_the_cap_gets_429_and_closes() {
         let addr = spawn_with(ServerConfig {
             max_conns: 1,
-            ..ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            ..base()
         });
         let mut held = Client::new(addr);
         assert_eq!(held.get("/nope").status, 404);
@@ -1191,7 +1214,7 @@ mod tests {
         assert!(r.closes());
         assert_eq!(r.header("retry-after"), Some("1"));
         assert_eq!(r.header("cache-control"), Some("no-store"));
-        assert_eq!(r.body, routes::shed_response().body);
+        assert_eq!(r.body, routes::shed_response(&testing::route_config()).body);
         over.assert_closed();
 
         // The held connection is still served.
@@ -1203,7 +1226,7 @@ mod tests {
     fn an_idle_connection_is_closed_for_one_over_the_cap() {
         let addr = spawn_with(ServerConfig {
             max_conns: 1,
-            ..ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            ..base()
         });
         let mut held = Client::new(addr);
         assert_eq!(held.get("/nope").status, 404);
@@ -1223,7 +1246,7 @@ mod tests {
     fn above_twice_the_cap_connections_close_unread() {
         let addr = spawn_with(ServerConfig {
             max_conns: 1,
-            ..ServerConfig::new("127.0.0.1:0".parse().unwrap())
+            ..base()
         });
         let mut held = Client::new(addr);
         held.busy(b"GET /nope HT");
@@ -1267,7 +1290,9 @@ mod tests {
         let statuses: Vec<u16> = seen.iter().map(|r| r.status).collect();
         assert_eq!(statuses, [404, 404, 405, 429, 400, 408]);
         for r in &seen {
-            assert_eq!(r.count("x-test-finished"), 1, "{}", r.status);
+            for name in ["x-content-type-options", "vary", "link", "cache-control"] {
+                assert_eq!(r.count(name), 1, "{name} on {}", r.status);
+            }
         }
     }
 
@@ -1284,17 +1309,45 @@ mod tests {
             addr,
             b"GET /nope HTTP/1.1\r\nContent-Length: 1\r\n\r\nx",
         ));
-        for r in &seen {
-            assert_eq!(
-                r.body,
-                routes::server_problem(r.status).body,
-                "{}",
-                r.status
-            );
+        seen.push(refused(addr, b"GET /nope HTTP/1.1\nHost: x\n\n"));
+        let kinds = [
+            ProblemKind::UnknownRoute,
+            ProblemKind::MethodNotAllowed,
+            ProblemKind::RequestTimeout,
+            ProblemKind::BodyNotAllowed,
+            ProblemKind::MalformedRequest,
+        ];
+        assert_eq!(seen.len(), kinds.len());
+        for (r, kind) in seen.iter().zip(kinds) {
+            assert_eq!(r.status, kind.status());
+            assert_eq!(r.body, own(kind).body, "{}", kind.slug());
+            assert_eq!(r.header("content-type"), Some("application/problem+json"));
             assert_eq!(r.header("cache-control"), Some("no-store"), "{}", r.status);
         }
-        let statuses: Vec<u16> = seen.iter().map(|r| r.status).collect();
-        assert_eq!(statuses, [404, 405, 408, 400]);
+    }
+
+    #[test]
+    fn a_query_with_an_empty_segment_is_refused() {
+        let addr = testing::spawn(snapshot());
+        for target in [
+            "/v1/quote?&venue=x",
+            "/v1/quote?venue=x&",
+            "/v1/quote?a=1&&b=2",
+            "/?&",
+        ] {
+            let r = refused(
+                addr,
+                format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
+            );
+            let b: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(b["code"], "malformed-request", "{target}");
+        }
+        // A bare `?` is no query at all, and an empty value is the route's to judge.
+        for target in ["/nope?", "/nope?a=&b"] {
+            assert!(
+                parse_head(format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).is_ok()
+            );
+        }
     }
 
     #[test]

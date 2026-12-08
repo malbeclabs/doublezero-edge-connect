@@ -423,6 +423,16 @@ struct Args {
     )]
     market_data_attribution_url: String,
 
+    /// The terms of service every market-data response links to, in a
+    /// `Link: <url>; rel="terms-of-service"` header. Required with `--market-data-bind`; an
+    /// absolute `https` URL with no query.
+    #[arg(
+        long = "market-data-terms-url",
+        env = "DZ_MARKET_DATA_TERMS_URL",
+        default_value = ""
+    )]
+    market_data_terms_url: String,
+
     /// Seconds between path re-election samples for `Sticky` venues. Longer holds a slower path
     /// longer; shorter risks flapping authority, which re-baselines every consumer's book.
     #[arg(
@@ -585,6 +595,7 @@ fn profile_settings(args: &Args) -> profile::Settings<'_> {
         feed_registry: &args.feed_registry,
         market_data_bind: &args.market_data_bind,
         market_data_base_url: &args.market_data_base_url,
+        market_data_terms_url: &args.market_data_terms_url,
     }
 }
 
@@ -624,6 +635,7 @@ fn check_market_data_server(args: &Args, active: profile::Profile) -> Result<()>
             "--market-data-attribution-url",
             &args.market_data_attribution_url,
         ),
+        ("--market-data-terms-url", &args.market_data_terms_url),
     ] {
         // Only the docs URL may be empty, meaning none is published yet.
         if url.is_empty() && flag == "--market-data-docs-url" {
@@ -643,8 +655,8 @@ fn check_market_data_server(args: &Args, active: profile::Profile) -> Result<()>
     )
 }
 
-/// The links every market-data response is built with, from the URLs `check_market_data_server`
-/// has already checked.
+/// The links and terms every market-data response is built with, from the URLs
+/// `check_market_data_server` has already checked.
 fn market_data_routes(args: &Args) -> market_data::routes::RouteConfig {
     let docs = &args.market_data_docs_url;
     market_data::routes::RouteConfig {
@@ -653,7 +665,7 @@ fn market_data_routes(args: &Args) -> market_data::routes::RouteConfig {
             docs: (!docs.is_empty()).then(|| docs.as_str().into()),
             attribution: args.market_data_attribution_url.as_str().into(),
         },
-        ..Default::default()
+        terms_link: market_data::routes::terms_link(&args.market_data_terms_url),
     }
 }
 
@@ -1355,6 +1367,7 @@ mod tests {
             ("--metrics-bind", Some("127.0.0.1:9090")),
             ("--feed-registry", Some("/r.json")),
             ("--market-data-base-url", Some("https://md.example")),
+            ("--market-data-terms-url", Some("https://md.example/terms")),
         ]
     }
 
@@ -1499,6 +1512,10 @@ mod tests {
                 set(v, "--market-data-bind", "127.0.0.1:9100");
                 v.retain(|(f, _)| *f != "--market-data-base-url");
             }),
+            ("market_data_terms_url", "DZ_MARKET_DATA_TERMS_URL", |v| {
+                set(v, "--market-data-bind", "127.0.0.1:9100");
+                v.retain(|(f, _)| *f != "--market-data-terms-url");
+            }),
         ];
         let mut checked: Vec<&str> = REVIEWED_ARGS
             .iter()
@@ -1527,6 +1544,8 @@ mod tests {
             "/a.json",
             "--market-data-base-url",
             "https://md.example",
+            "--market-data-terms-url",
+            "https://md.example/terms",
         ])
     }
 
@@ -1600,11 +1619,14 @@ mod tests {
             ("--market-data-docs-url", "https://docs.example/?x=1"),
             ("--market-data-attribution-url", "doublezero.xyz"),
             ("--market-data-attribution-url", ""),
+            ("--market-data-terms-url", ""),
+            ("--market-data-terms-url", "https://md.example/terms?v=1"),
         ] {
             let mut args = market_data_server();
             match flag {
                 "--market-data-base-url" => args.market_data_base_url = bad.into(),
                 "--market-data-docs-url" => args.market_data_docs_url = bad.into(),
+                "--market-data-terms-url" => args.market_data_terms_url = bad.into(),
                 _ => args.market_data_attribution_url = bad.into(),
             }
             let why = server_refusal(&args, profile::Profile::MarketData);
@@ -1620,8 +1642,15 @@ mod tests {
             "https://md.example",
             "--market-data-docs-url",
             "",
+            "--market-data-terms-url",
+            "https://md.example/terms",
         ]);
-        let links = market_data_routes(&args).links;
+        let routes = market_data_routes(&args);
+        assert_eq!(
+            routes.terms_link,
+            "<https://md.example/terms>; rel=\"terms-of-service\""
+        );
+        let links = routes.links;
         assert_eq!(&*links.base, "https://md.example");
         // An empty docs URL is no docs URL, the one representation the bodies read.
         assert_eq!(links.docs, None);

@@ -24,7 +24,7 @@ use crate::{
             MarketView, NativeId,
         },
         params::{check_venue, parse_markets, parse_quote, ParamError, Target},
-        response::{Problem, ProblemKind},
+        response::{cache_control, CachePolicy, Problem, ProblemKind},
         server::{FtResponse, Request, RequestCtx},
         snapshot::{InstrumentEntry, Lookup, MarketDataSnapshot, Retired},
     },
@@ -128,14 +128,27 @@ pub fn markets<'a>(req: &Request, ctx: &'a RequestCtx) -> Outcome<'a> {
         return Outcome::Retired(r);
     }
     let ids = snap.venue_entries(&p.venue);
-    // A cursor no longer listed still pages from where it would sort.
-    let start = p.cursor.as_ref().map_or(0, |c| {
-        let at = (c.source_id, &*c.category, c.channel, c.instrument_id);
-        ids.partition_point(|&id| {
-            let k = &snap.entry(id).key;
-            (k.0.id(), &*k.1, k.2, k.3) <= at
-        })
-    });
+    // Only a cursor the venue lists pages: any other well-formed one would be its own cache key
+    // holding a full page, so a caller could mint them without end.
+    let start = match &p.cursor {
+        None => 0,
+        Some(c) => {
+            let at = (c.source_id, &*c.category, c.channel, c.instrument_id);
+            match ids.binary_search_by(|&id| {
+                let k = &snap.entry(id).key;
+                (k.0.id(), &*k.1, k.2, k.3).cmp(&at)
+            }) {
+                Ok(i) => i + 1,
+                Err(_) => {
+                    return Outcome::Refused(ParamError {
+                        kind: ProblemKind::InvalidParameter,
+                        parameter: Some("cursor".into()),
+                        venues: Vec::new(),
+                    })
+                }
+            }
+        }
+    };
     let page = &ids[start..ids.len().min(start + PAGE_SIZE)];
     let next = page
         .last()
@@ -236,8 +249,10 @@ fn freshness(
     )
 }
 
-/// The response for an outcome. Every header value is a constant or a number, so no feed or
-/// request text reaches a header. Nothing is cached until the cache policy is set per outcome.
+/// The response for an outcome, with its cache policy: a quote by its freshness, a markets page for
+/// [`NEGATIVE_TTL_S`](crate::market_data::response::NEGATIVE_TTL_S) once the venue's lists are
+/// complete and as a stale body until then, a problem by its kind. Every header value is a constant
+/// or a number, so no feed or request text reaches a header.
 pub fn render(outcome: Outcome, links: &Links) -> FtResponse {
     let problem = |kind, detail: &str, extensions| Problem {
         kind,
@@ -251,10 +266,17 @@ pub fn render(outcome: Outcome, links: &Links) -> FtResponse {
         )
     };
     let (problem, retry_after) = match outcome {
-        Outcome::Quote(body, _) | Outcome::Markets(body, _) => {
-            let mut body = serde_json::to_vec(&body).unwrap_or_default();
-            body.push(b'\n');
-            return response(200, JSON, body, None);
+        Outcome::Quote(body, freshness) => {
+            return ok(&body, CachePolicy::from(freshness.status()));
+        }
+        // A short list is refetched within a second, not held for a minute.
+        Outcome::Markets(body, complete) => {
+            let policy = if complete {
+                CachePolicy::Negative
+            } else {
+                CachePolicy::Stale
+            };
+            return ok(&body, policy);
         }
         Outcome::Ambiguous(p) => (p, None),
         Outcome::Refused(e) => {
@@ -308,16 +330,30 @@ pub fn render(outcome: Outcome, links: &Links) -> FtResponse {
     };
     let mut body = problem.to_json(links.docs.as_deref());
     body.push(b'\n');
-    response(problem.kind.status(), PROBLEM_JSON, body, retry_after)
+    let policy = problem.kind.cache_policy();
+    response(
+        problem.kind.status(),
+        PROBLEM_JSON,
+        body,
+        policy,
+        retry_after,
+    )
+}
+
+fn ok(body: &Value, policy: CachePolicy) -> FtResponse {
+    let mut body = serde_json::to_vec(body).unwrap_or_default();
+    body.push(b'\n');
+    response(200, JSON, body, policy, None)
 }
 
 fn response(
     status: u16,
     content_type: &'static str,
     body: Vec<u8>,
+    policy: CachePolicy,
     retry_after: Option<u32>,
 ) -> FtResponse {
-    let mut headers = vec![("Cache-Control", "no-store".to_string())];
+    let mut headers = vec![("Cache-Control", cache_control(policy).to_string())];
     if let Some(s) = retry_after {
         headers.push(("Retry-After", s.to_string()));
     }
@@ -563,7 +599,10 @@ mod tests {
             "https://md.example/v1/markets?venue=hyperliquid"
         );
         assert_eq!(b["links"]["docs"], "https://docs.example/md");
-        assert_eq!(header(&r, "cache-control"), Some("no-store"));
+        assert_eq!(
+            header(&r, "cache-control"),
+            Some(cache_control(CachePolicy::Fresh))
+        );
     }
 
     #[test]
@@ -899,11 +938,39 @@ mod tests {
         assert_eq!(ids.len(), 100);
         assert_eq!(ids[0], "1:hl-perps:0:1500");
         assert_eq!(page2["total"], 601);
-        let gone = markets_page(
-            &second,
+    }
+
+    /// Each well-formed cursor would be its own cache key holding a full page, so only one the venue
+    /// lists pages, and any other is refused uncached.
+    #[test]
+    fn only_a_listed_cursor_pages() {
+        let c = ctx(MarketDataSnapshot::from_parts(parts(600)));
+        let listed = markets_page(
+            &c,
             &format!("{MARKETS}?venue={BULK}&cursor=1:hl-perps:0:1499"),
         );
-        assert_eq!(page_ids(&gone), ids);
+        assert_eq!(page_ids(&listed)[0], "1:hl-perps:0:1500");
+        for cursor in [
+            "1:hl-perps:0:999999",
+            "1:hl-perps:0:1",
+            "1:hl-perps:7:1499",
+            "1:hl-spot:0:1499",
+            "2:hl-perps:0:1499",
+        ] {
+            let r = route(&get(&format!("{MARKETS}?venue={BULK}&cursor={cursor}")), &c);
+            let b = problem(&r, 400, "invalid-parameter");
+            assert_eq!(b["parameter"], "cursor", "{cursor}");
+            assert_eq!(header(&r, "cache-control"), Some("no-store"), "{cursor}");
+        }
+        // Another venue's entry is not this venue's cursor.
+        let r = route(
+            &get(&format!(
+                "{MARKETS}?venue={}&cursor=1:hl-perps:0:1000",
+                testing::VENUE
+            )),
+            &c,
+        );
+        problem(&r, 400, "invalid-parameter");
     }
 
     #[test]
