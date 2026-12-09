@@ -57,12 +57,13 @@ jobs:
           # or passed to the publisher (a base move is not an edge-connect release).
           PAYLOAD_VERSION: ${{ github.event.client_payload.version }}
         run: |
-          # Keep this variant list in sync with the sibling case blocks: poll.yml's
-          # scan, build.yml's `cfg` and publish.yml's `tags` (the last two hard-fail
-          # on an unknown variant). Adding a variant means all four.
+          # Keep this variant list in sync with poll.yml's scan, build.yml's `cfg`,
+          # publish.yml's `tags` (the last two hard-fail on an unknown variant) and
+          # release.docker.edge-connect.yml's publish matrix. Adding a variant means
+          # all five.
           case "$PAYLOAD_ENV" in
-            # Frozen until a main-only push credential and the release model are
-            # settled: skip it without failing the upstream sender's dispatch.
+            # Publishing is paused: skip it without failing the upstream sender's
+            # dispatch.
             mainnet-beta)
               echo "ok=false" >> "$GITHUB_OUTPUT"
               echo "::notice::mainnet-beta publishing is frozen; not rebuilding" ;;

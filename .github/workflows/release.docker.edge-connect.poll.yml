@@ -49,8 +49,7 @@ jobs:
         run: |
           owner="$GITHUB_REPOSITORY_OWNER"
           stale=()
-          # mainnet-beta is frozen until a main-only push credential and the release
-          # model are settled.
+          # mainnet-beta publishing is paused.
           for envname in testnet devnet; do
             client_repo=""
             case "$envname" in

@@ -68,8 +68,8 @@ jobs:
       packages: write
     strategy:
       matrix:
-        # mainnet-beta is frozen until a main-only push credential and the release
-        # model are settled; re-add it here, in dispatch.yml and in poll.yml.
+        # mainnet-beta publishing is paused; re-add it here, in dispatch.yml and in
+        # poll.yml.
         env: [testnet, devnet]
     uses: $/.github/workflows/release.docker.edge-connect.publish.yml
     with:

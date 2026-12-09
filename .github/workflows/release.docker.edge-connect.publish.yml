@@ -34,6 +34,9 @@ jobs:
       version: ${{ inputs.version }}
       ref: ${{ github.sha }}
 
+  # Re-run all jobs, not failed jobs: re-running only this job reuses the earlier
+  # attempt's archive, and if a newer build of this commit has been pushed since,
+  # it moves the tags back to that older image.
   push:
     needs: build
     # Only main publishes, whichever workflow called us.
@@ -180,11 +183,14 @@ jobs:
             fi
             tags="${tags}"$'\n'"${pinned}"
           fi
+          moving_tags=("${image}:${moving}")
+          if [ "$latest" = 'true' ]; then
+            moving_tags+=("${image}:latest")
+          fi
           if [ "$HEAD" = 'true' ]; then
-            tags="${tags}"$'\n'"${image}:${moving}"
-            if [ "$latest" = 'true' ]; then
-              tags="${tags}"$'\n'"${image}:latest"
-            fi
+            for t in "${moving_tags[@]}"; do tags="${tags}"$'\n'"${t}"; done
+          else
+            echo "main has moved past \`${GITHUB_SHA}\`; skipped moving tags: ${moving_tags[*]}" >> "$GITHUB_STEP_SUMMARY"
           fi
           {
             echo 'tags<<EOF'

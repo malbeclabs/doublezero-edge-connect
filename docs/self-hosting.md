@@ -67,6 +67,11 @@ matching `doublezero` base image:
 Versioned releases additionally publish pinned `:<env>-X.Y.Z` tags; every build also gets
 a `:sha-<commit>` tag for precise pinning.
 
+mainnet-beta image updates are paused for now: `:mainnet-beta` and `:latest` stay at their
+current image.
+
+If an image publish fails, re-run all jobs, not failed jobs.
+
 The testnet image replaces the base's `doublezero` client with the latest one in the
 `doublezero-testnet` Cloudsmith repo at build time, because the `doublezero:testnet` base is not
 republished with every client release. A local build does the same with
