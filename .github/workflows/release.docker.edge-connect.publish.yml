@@ -1,22 +1,14 @@
 name: release.docker.edge-connect.publish
 
-# Builds ONE doublezero-edge-connect variant and pushes it to GHCR. Called by every
-# publishing path: release.docker.edge-connect.yml (push to main, manual dispatch,
-# versioned release), release.docker.edge-connect.dispatch.yml (base published) and
-# release.docker.edge-connect.poll.yml (base poll), through `$/`, which actionlint
-# does not resolve, so check them by hand when an input changes.
+# Builds ONE doublezero-edge-connect variant and pushes it to GHCR; every publishing
+# workflow calls it through `$/`, which actionlint does not resolve, so check them by
+# hand when an input changes.
 #
-# The build and the push are separate jobs so that the repo's code never runs beside
-# a write token. `build` (release.docker.edge-connect.build.yml) runs the Dockerfile
-# with read access only and uploads the image as an OCI archive. `push` is the only
-# job that holds packages:write: it checks out nothing, restores no cache and
-# installs nothing; it checks that the commit is on main, verifies the archive and
-# pushes it unchanged. It computes the tags itself rather than taking them from the
-# build, so a compromised build can at worst publish its own variant's image.
-#
-# Every path builds `github.sha`: the pushed commit, or main's head when the event
-# fired for a dispatch, a schedule or a repository_dispatch. None of them takes a ref
-# from an input or a payload.
+# Build and push are separate jobs so the repo's code never runs beside a write
+# token. `push` alone holds packages:write and checks out, restores and installs
+# nothing. It computes the tags itself rather than taking them from the build, so a
+# compromised build can at worst publish its own variant's image. The commit is
+# always `github.sha`, never a ref from an input or a payload.
 on:
   workflow_call:
     inputs:
@@ -139,14 +131,13 @@ jobs:
           GH_ACTOR: ${{ github.actor }}
         run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
 
-      # Tag list, in push order: sha-<short>, the pinned version tag on a release,
-      # then, when the commit is still main's head, the moving tag and :latest for
-      # the variant that owns it — on every such build, not only a release, because :latest is documented as the same image as
-      # :mainnet-beta. Moved only on a release, it sat on a June build that rejects
-      # the hosted feed registry (#186). devnet's pinned tag is a bare :<version> (its
-      # moving tag is already :latest). A new variant also goes in build.yml's `cfg`,
-      # poll.yml's scan, dispatch.yml's `validate` and release.docker.edge-connect.yml's
-      # publish matrix.
+      # Push order: sha-<short>, the pinned tag on a release, then (only while the
+      # commit is main's head) the moving tag and :latest. :latest moves on every
+      # build, not only a release, because it is documented as the same image as
+      # :mainnet-beta; moved only on a release, it sat on a June build that rejects
+      # the hosted feed registry (#186). devnet's pinned tag is a bare :<version>
+      # (its moving tag is already :latest). A new variant also goes in build.yml's
+      # `cfg`, poll.yml's scan, dispatch.yml's `validate` and the publish matrix.
       - name: Compute tags
         id: tags
         shell: bash

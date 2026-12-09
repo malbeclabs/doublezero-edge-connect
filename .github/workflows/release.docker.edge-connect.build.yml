@@ -1,12 +1,10 @@
 name: release.docker.edge-connect.build
 
-# Reusable build of ONE doublezero-edge-connect environment variant. It never
-# pushes and never holds a write token: with `export` it saves the image as an OCI
-# archive artifact, and release.docker.edge-connect.publish.yml's push job (the only
-# job that writes to GHCR) verifies and pushes that archive. Called by
-# release.docker.edge-connect.publish.yml (every publishing path) and by
-# release.docker.edge-connect.yml's PR smoke job. They call it through `$/`, which
-# actionlint does not resolve, so check them by hand when an input or output changes.
+# Reusable build of ONE doublezero-edge-connect environment variant. It never holds a
+# write token: with `export` it uploads the image as an OCI archive, which
+# release.docker.edge-connect.publish.yml's push job verifies and pushes. Callers use
+# `$/`, which actionlint does not resolve, so check them by hand when an input or
+# output changes.
 # Each variant layers the same edge-connect binary on the matching doublezero base
 # image; only the base differs across testnet / mainnet-beta / devnet. The base and
 # client config lives here; the image name and tags live in publish.yml.
