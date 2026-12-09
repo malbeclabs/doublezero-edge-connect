@@ -18,7 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The image workflows build without a write token.** The Dockerfile ran in the job that pushed
   to GHCR with `packages: write`. A read-only job now builds each variant, and a separate job
   pushes it after checking the commit is on `main`. Image names and tags are unchanged, and only a
-  commit still at `main`'s head moves the moving tags.
+  commit still at `main`'s head moves the moving tags. mainnet-beta is not published
+  (`:mainnet-beta`, `:latest` and `:mainnet-beta-X.Y.Z` stay where they are) until a main-only push
+  credential and the release model are settled.
 - **The image builds again.** Since the `market_data_load` test target was declared in
   `Cargo.toml`, `cargo` refused the manifest inside the Docker build, which does not copy `tests/`.
 - **`pin-project-lite 0.2.17 -> 0.2.19`: 0.2.17 was yanked.** Lockfile only. `cargo-deny` is a required check and refuses a yanked crate.

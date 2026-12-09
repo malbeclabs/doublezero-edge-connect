@@ -10,9 +10,10 @@ name: release.docker.edge-connect.dispatch
 # Who can send it: repository_dispatch needs a token with Contents write on this
 # repo. The upstream doublezero image workflow sends it with a release-bot App token
 # scoped to exactly that; anyone with write access to this repo can send one too.
-# The payload chooses nothing that is built or executed: `env` must be one of the
-# three variants, `version` is only logged, and the build is always `github.sha`,
-# main's head when the event fired (repository_dispatch runs on the default branch).
+# The payload chooses nothing that is built or executed: `env` must be a published
+# variant (mainnet-beta is frozen and skipped), `version` is only logged, and the
+# build is always `github.sha`, main's head when the event fired
+# (repository_dispatch runs on the default branch).
 #
 # Payload (client_payload):
 #   env:     testnet | mainnet-beta | devnet  (which base moved)
@@ -60,7 +61,12 @@ jobs:
           # scan, build.yml's `cfg` and publish.yml's `tags` (the last two hard-fail
           # on an unknown variant). Adding a variant means all four.
           case "$PAYLOAD_ENV" in
-            testnet|mainnet-beta|devnet)
+            # Frozen until a main-only push credential and the release model are
+            # settled: skip it without failing the upstream sender's dispatch.
+            mainnet-beta)
+              echo "ok=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::mainnet-beta publishing is frozen; not rebuilding" ;;
+            testnet|devnet)
               echo "env=$PAYLOAD_ENV" >> "$GITHUB_OUTPUT"
               echo "ok=true" >> "$GITHUB_OUTPUT"
               echo "Rebuilding edge-connect variant: $PAYLOAD_ENV (doublezero '$PAYLOAD_VERSION')" ;;
