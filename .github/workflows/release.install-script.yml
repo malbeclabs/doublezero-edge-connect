@@ -32,6 +32,8 @@ env:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # The role trusts only main, so a dispatch from a branch or tag is skipped rather than denied.
+    if: github.ref == 'refs/heads/main'
     timeout-minutes: 10
     permissions:
       id-token: write # assume the AWS deploy role via OIDC
