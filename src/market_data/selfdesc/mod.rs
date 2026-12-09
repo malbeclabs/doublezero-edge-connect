@@ -456,8 +456,6 @@ mod tests {
         }
     }
 
-    /// The bodies the builders produce, the index, every data route outcome and every problem
-    /// code, match the document's schemas.
     #[test]
     fn every_body_matches_its_schema() {
         use crate::{
