@@ -397,8 +397,8 @@ struct Args {
     market_data_warm_timeout: u64,
 
     /// The public base URL the market-data responses link from, such as `https://host`. Required
-    /// with `--market-data-bind`; an absolute `https` URL with no query. Links are built from it,
-    /// never from a request's `Host`.
+    /// with `--market-data-bind`; an absolute `https` URL with no query and no path but `/`, since
+    /// the API is served from the host root. Links are built from it, never from a request's `Host`.
     #[arg(
         long = "market-data-base-url",
         env = "DZ_MARKET_DATA_BASE_URL",
@@ -650,7 +650,12 @@ fn check_market_data_server(args: &Args, active: profile::Profile) -> Result<()>
         if url.is_empty() && matches!(flag, "--market-data-docs-url" | "--market-data-status-url") {
             continue;
         }
-        if let Err(why) = market_data::native::check_url(url) {
+        let check = if flag == "--market-data-base-url" {
+            market_data::native::check_base_url
+        } else {
+            market_data::native::check_url
+        };
+        if let Err(why) = check(url) {
             refused.push(format!("{flag} {url:?}: {why}"));
         }
     }
@@ -1641,6 +1646,7 @@ mod tests {
     fn a_market_data_url_that_is_not_absolute_https_is_refused() {
         for (flag, bad) in [
             ("--market-data-base-url", "http://md.example"),
+            ("--market-data-base-url", "https://md.example:8443/api"),
             ("--market-data-docs-url", "https://docs.example/?x=1"),
             ("--market-data-attribution-url", "doublezero.xyz"),
             ("--market-data-attribution-url", ""),

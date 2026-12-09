@@ -292,6 +292,16 @@ pub fn check_url(url: &str) -> Result<(), &'static str> {
     }
 }
 
+/// [`check_url`], plus no path but `/`: the OpenAPI `servers` entry and the `/llms.txt` links are
+/// root-relative, so a client given a base under a path would call the host root and miss the API.
+pub fn check_base_url(url: &str) -> Result<(), &'static str> {
+    check_url(url)?;
+    match reqwest::Url::parse(url) {
+        Ok(u) if u.path() == "/" => Ok(()),
+        _ => Err("it must be the host root, with no path but `/`: the API is served from `/`"),
+    }
+}
+
 /// Every byte outside RFC 3986's unreserved set, `:` and `/` as `%XX`. `:` and `/` stay raw because
 /// the routes redirect an encoded value to this spelling, and both are legal in a query.
 ///
@@ -1148,7 +1158,7 @@ mod tests {
         for good in [
             "https://md.example",
             "https://md.example/",
-            "https://md.example:8443/api",
+            "https://docs.example:8443/api",
             "https://doublezero.xyz",
             "https://docs.example/market-data-api/",
             "https://[::1]:8443",
@@ -1181,6 +1191,25 @@ mod tests {
             "https://md.example/\t",
         ] {
             assert!(check_url(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn check_base_url_takes_the_host_root_only() {
+        for good in [
+            "https://md.example",
+            "https://md.example/",
+            "https://[::1]:8443",
+        ] {
+            assert_eq!(check_base_url(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "https://md.example:8443/api",
+            "https://md.example/api/",
+            "https://md.example//",
+            "http://md.example",
+        ] {
+            assert!(check_base_url(bad).is_err(), "{bad:?}");
         }
     }
 

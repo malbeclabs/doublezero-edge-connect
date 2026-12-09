@@ -427,6 +427,135 @@ mod tests {
         walk(&document(), "#");
     }
 
+    /// Fails where `body` holds a key its schema does not list or lacks one it requires, at every
+    /// depth. Every schema is closed, so a field added to a body breaks a client that validates.
+    fn conforms(doc: &Value, schema: &Value, body: &Value, at: &str) {
+        let schema = match schema["$ref"].as_str() {
+            Some(r) => doc.pointer(r.strip_prefix('#').unwrap()).unwrap(),
+            None => schema,
+        };
+        match body {
+            Value::Object(m) => {
+                let props = schema["properties"].as_object();
+                for (k, v) in m {
+                    let s = props.and_then(|p| p.get(k));
+                    let s = s.unwrap_or_else(|| panic!("{at}/{k} is not in the schema"));
+                    conforms(doc, s, v, &format!("{at}/{k}"));
+                }
+                for k in schema["required"].as_array().into_iter().flatten() {
+                    let k = k.as_str().unwrap();
+                    assert!(m.contains_key(k), "{at}/{k} is required but missing");
+                }
+            }
+            Value::Array(a) => {
+                for (i, v) in a.iter().enumerate() {
+                    conforms(doc, &schema["items"], v, &format!("{at}/{i}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The bodies the builders produce, the index, every data route outcome and every problem
+    /// code, match the document's schemas.
+    #[test]
+    fn every_body_matches_its_schema() {
+        use crate::{
+            market_data::{
+                routes::{route, server_problem, shed_response},
+                server::{Request, RequestCtx},
+                snapshot::MarketDataSnapshot,
+                testing::{self, AMBIGUOUS, FILLING_VENUE, FRESH, NOT_WARM, RETIRED, VENUE},
+            },
+            model::now_ns,
+        };
+        let doc = document();
+        let schema = |name: &str| json!({ "$ref": format!("#/components/schemas/{name}") });
+
+        let a = allow(vec![feed("hyperliquid", FeedStatus::Active, Some("BTC"))]);
+        let i = index(
+            &a,
+            &urls(Some("https://docs.test"), Some("https://status.test")),
+        );
+        conforms(&doc, &schema("Index"), &i, "Index");
+
+        let get = |target: &str| {
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            let params: Vec<(String, String)> = query
+                .split('&')
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                    (k.to_owned(), v.to_owned())
+                })
+                .collect();
+            Request {
+                method: "GET".into(),
+                path: path.into(),
+                key_encoded: vec![false; params.len()],
+                params,
+                raw_query: query.into(),
+                ..Request::default()
+            }
+        };
+        let ctx = |snapshot| RequestCtx {
+            snapshot: Arc::new(snapshot),
+            now_ns: now_ns(),
+            config: Arc::new(testing::route_config()),
+        };
+        let mut down = testing::fixture_parts();
+        down.host.dz_connected = false;
+        let (up, down) = (
+            ctx(testing::fixture()),
+            ctx(MarketDataSnapshot::from_parts(down)),
+        );
+        let q = |rest: &str| format!("/v1/quote?venue={VENUE}&{rest}");
+        let mut responses: Vec<_> = [
+            q(&format!("symbol={FRESH}")),
+            q(&format!("symbol={NOT_WARM}")),
+            q(&format!("symbol={AMBIGUOUS}")),
+            q(&format!("symbol={RETIRED}")),
+            q("symbol=NOPE"),
+            q("symbol=BTC&symbol=BTC"),
+            q("symbol=BTC&x=1"),
+            q("id=1:x"),
+            q(""),
+            format!("/v1/quote?venue={FILLING_VENUE}&symbol=X"),
+            "/v1/quote?venue=Hyperliquid&symbol=BTC".into(),
+            "/v1/quote?venue=nonesuch&symbol=BTC".into(),
+            format!("/v1/markets?venue={VENUE}"),
+            format!("/v1/markets?venue={VENUE}&cursor=1:hl-perps:0:999999"),
+            "/?x=1".into(),
+        ]
+        .iter()
+        .map(|t| route(&get(t), &up))
+        .collect();
+        responses.push(route(&get(&q(&format!("symbol={FRESH}"))), &down));
+        let cfg = testing::route_config();
+        for kind in ProblemKind::ALL {
+            responses.push(server_problem(kind, &cfg));
+        }
+        responses.push(shed_response(&cfg));
+
+        let mut codes = Vec::new();
+        for r in &responses {
+            let body: Value = serde_json::from_slice(&r.body).unwrap();
+            let name = match (r.content_type, r.status) {
+                ("application/problem+json", _) => "Problem",
+                (_, 200) if body.get("quote").is_some() => "Quote",
+                (_, 200) => "Markets",
+                other => panic!("{other:?}"),
+            };
+            conforms(&doc, &schema(name), &body, name);
+            if let Some(code) = body["code"].as_str() {
+                codes.push(code.to_owned());
+            }
+        }
+        for kind in ProblemKind::ALL {
+            assert!(codes.iter().any(|c| c == kind.slug()), "{}", kind.slug());
+        }
+    }
+
     /// Every `$ref` names something the document holds.
     #[test]
     fn every_ref_resolves() {
