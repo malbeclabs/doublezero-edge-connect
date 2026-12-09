@@ -96,11 +96,12 @@ pub enum ProblemKind {
     MethodNotAllowed,
     RequestTimeout,
     BodyNotAllowed,
+    MalformedRequest,
     InternalError,
 }
 
 impl ProblemKind {
-    pub const ALL: [ProblemKind; 17] = [
+    pub const ALL: [ProblemKind; 18] = [
         ProblemKind::UnknownParameter,
         ProblemKind::RepeatedParameter,
         ProblemKind::InvalidParameter,
@@ -117,6 +118,7 @@ impl ProblemKind {
         ProblemKind::MethodNotAllowed,
         ProblemKind::RequestTimeout,
         ProblemKind::BodyNotAllowed,
+        ProblemKind::MalformedRequest,
         ProblemKind::InternalError,
     ];
 
@@ -138,6 +140,7 @@ impl ProblemKind {
             ProblemKind::MethodNotAllowed => "method-not-allowed",
             ProblemKind::RequestTimeout => "request-timeout",
             ProblemKind::BodyNotAllowed => "body-not-allowed",
+            ProblemKind::MalformedRequest => "malformed-request",
             ProblemKind::InternalError => "internal-error",
         }
     }
@@ -160,6 +163,7 @@ impl ProblemKind {
             ProblemKind::MethodNotAllowed => "Method not allowed",
             ProblemKind::RequestTimeout => "Request timeout",
             ProblemKind::BodyNotAllowed => "Request body not allowed",
+            ProblemKind::MalformedRequest => "Malformed request",
             ProblemKind::InternalError => "Internal error",
         }
     }
@@ -171,7 +175,8 @@ impl ProblemKind {
             | ProblemKind::InvalidParameter
             | ProblemKind::InstrumentRequired
             | ProblemKind::InvalidVenue
-            | ProblemKind::BodyNotAllowed => 400,
+            | ProblemKind::BodyNotAllowed
+            | ProblemKind::MalformedRequest => 400,
             ProblemKind::UnknownVenue
             | ProblemKind::UnknownInstrument
             | ProblemKind::UnknownRoute => 404,
@@ -193,7 +198,8 @@ impl ProblemKind {
             | ProblemKind::InvalidParameter
             | ProblemKind::InstrumentRequired
             | ProblemKind::InvalidVenue
-            | ProblemKind::BodyNotAllowed => "Bad Request",
+            | ProblemKind::BodyNotAllowed
+            | ProblemKind::MalformedRequest => "Bad Request",
             ProblemKind::UnknownVenue
             | ProblemKind::UnknownInstrument
             | ProblemKind::UnknownRoute => "Not Found",
@@ -231,22 +237,26 @@ impl ProblemKind {
             | ProblemKind::MethodNotAllowed
             | ProblemKind::RequestTimeout
             | ProblemKind::BodyNotAllowed
+            | ProblemKind::MalformedRequest
             | ProblemKind::InternalError => CachePolicy::NoStore,
         }
     }
 }
 
-const BASE: [(&str, &str); 3] = [
+// A cross-origin script reads only the headers named here, and `Link` (the terms) and
+// `Retry-After` are the two it needs.
+const BASE: [(&str, &str); 4] = [
     ("X-Content-Type-Options", "nosniff"),
     ("Vary", "Accept-Encoding"),
     ("Access-Control-Allow-Origin", "*"),
+    ("Access-Control-Expose-Headers", "Link, Retry-After"),
 ];
 const NOINDEX: (&str, &str) = ("X-Robots-Tag", "noindex");
 const ALLOW: (&str, &str) = ("Allow", "GET, HEAD");
 
-static INDEXABLE: [(&str, &str); 3] = BASE;
-static NOT_INDEXABLE: [(&str, &str); 4] = [BASE[0], BASE[1], BASE[2], NOINDEX];
-static NOT_ALLOWED: [(&str, &str); 5] = [BASE[0], BASE[1], BASE[2], NOINDEX, ALLOW];
+static INDEXABLE: [(&str, &str); 4] = BASE;
+static NOT_INDEXABLE: [(&str, &str); 5] = [BASE[0], BASE[1], BASE[2], BASE[3], NOINDEX];
+static NOT_ALLOWED: [(&str, &str); 6] = [BASE[0], BASE[1], BASE[2], BASE[3], NOINDEX, ALLOW];
 
 /// The headers every response carries. Only a `200` from `/`, `/openapi.json` or `/llms.txt` may
 /// be indexed, so a new route is `noindex` until it is added here.
@@ -369,7 +379,8 @@ mod tests {
             ProblemKind::MethodNotAllowed => 13,
             ProblemKind::RequestTimeout => 14,
             ProblemKind::BodyNotAllowed => 15,
-            ProblemKind::InternalError => 16,
+            ProblemKind::MalformedRequest => 16,
+            ProblemKind::InternalError => 17,
         };
         for (i, k) in ProblemKind::ALL.into_iter().enumerate() {
             assert_eq!(index(k), i);
@@ -513,10 +524,11 @@ mod tests {
         h.iter().map(|(n, _)| n.to_string()).collect()
     }
 
-    fn has_the_three(h: &[(&str, &str)]) {
+    fn has_the_base(h: &[(&str, &str)]) {
         assert!(h.contains(&("X-Content-Type-Options", "nosniff")));
         assert!(h.contains(&("Vary", "Accept-Encoding")));
         assert!(h.contains(&("Access-Control-Allow-Origin", "*")));
+        assert!(h.contains(&("Access-Control-Expose-Headers", "Link, Retry-After")));
     }
 
     const CASES: [(&str, u16, bool); 7] = [
@@ -538,10 +550,10 @@ mod tests {
     }
 
     #[test]
-    fn common_headers_always_has_the_three() {
+    fn common_headers_always_has_the_base() {
         for (path, status, _) in CASES {
             let h = common_headers(path, status);
-            has_the_three(h);
+            has_the_base(h);
             let mut n = names(h);
             n.sort();
             n.dedup();

@@ -66,6 +66,7 @@ pub struct Settings<'a> {
     pub feed_registry: &'a str,
     pub market_data_bind: &'a str,
     pub market_data_base_url: &'a str,
+    pub market_data_terms_url: &'a str,
 }
 
 /// One setting the market-data profile refuses: its env name, the value found, and what passes.
@@ -81,7 +82,7 @@ pub fn check_market_data(s: &Settings) -> Vec<Violation> {
     let q = |v: &str| format!("{v:?}");
     let list = |v: &[String]| format!("{:?}", v.join(","));
     // (refused, env, found, fix)
-    let rules: [(bool, &'static str, String, &'static str); 15] = [
+    let rules: [(bool, &'static str, String, &'static str); 16] = [
         (
             !s.ws_bind.is_empty(),
             "WS_BIND",
@@ -178,6 +179,13 @@ pub fn check_market_data(s: &Settings) -> Vec<Violation> {
             "DZ_MARKET_DATA_BASE_URL",
             q(s.market_data_base_url),
             "set DZ_MARKET_DATA_BASE_URL to the public https:// URL the server is reached at",
+        ),
+        // Every response links the terms a caller accepts; a public server may not omit them.
+        (
+            !s.market_data_bind.is_empty() && s.market_data_terms_url.is_empty(),
+            "DZ_MARKET_DATA_TERMS_URL",
+            q(s.market_data_terms_url),
+            "set DZ_MARKET_DATA_TERMS_URL to the https:// URL of the terms of service",
         ),
     ];
     rules
@@ -294,6 +302,7 @@ pub const REVIEWED_ARGS: &[(&str, Coverage)] = &[
     ("market_data_max_conns", Coverage::Harmless),
     ("market_data_warm_timeout", Coverage::Harmless),
     ("market_data_base_url", Coverage::Checked),
+    ("market_data_terms_url", Coverage::Checked),
     // Where the responses link and attribute; checked as URLs when the server starts.
     ("market_data_docs_url", Coverage::Harmless),
     ("market_data_attribution_url", Coverage::Harmless),
@@ -322,6 +331,7 @@ mod tests {
             feed_registry: "/etc/doublezero-edge/registry.json",
             market_data_bind: "127.0.0.1:9100",
             market_data_base_url: "https://md.example",
+            market_data_terms_url: "https://md.example/terms",
         }
     }
 
@@ -498,6 +508,23 @@ mod tests {
         let off = Settings {
             market_data_bind: "",
             market_data_base_url: "",
+            ..market_data_ok()
+        };
+        assert_eq!(check_market_data(&off), []);
+    }
+
+    #[test]
+    fn profile_requires_the_terms_url() {
+        refused_for(
+            &Settings {
+                market_data_terms_url: "",
+                ..market_data_ok()
+            },
+            "DZ_MARKET_DATA_TERMS_URL",
+        );
+        let off = Settings {
+            market_data_bind: "",
+            market_data_terms_url: "",
             ..market_data_ok()
         };
         assert_eq!(check_market_data(&off), []);

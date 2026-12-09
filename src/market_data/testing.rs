@@ -11,6 +11,8 @@ use crate::{
     },
     market_data::{
         build::SnapshotReader,
+        native::Links,
+        routes::{terms_link, RouteConfig},
         server::{spawn_server, ServerConfig},
         snapshot::{
             ChannelId, ChannelState, ExpectedCode, HostState, InstrumentEntry, MarketDataSnapshot,
@@ -20,10 +22,31 @@ use crate::{
     model::{now_ns, BookKey, SourceKey},
 };
 
+/// The base URL [`route_config`] links from.
+pub const BASE_URL: &str = "https://md.example";
+/// The terms URL [`route_config`] links every response to.
+pub const TERMS_URL: &str = "https://md.example/terms";
+
+/// The route configuration [`spawn`] serves with: links from [`BASE_URL`], a docs page and
+/// [`TERMS_URL`].
+pub fn route_config() -> RouteConfig {
+    RouteConfig {
+        links: Links {
+            base: BASE_URL.into(),
+            docs: Some("https://docs.example/md".into()),
+            attribution: "https://doublezero.xyz".into(),
+        },
+        terms_link: terms_link(TERMS_URL),
+    }
+}
+
 /// Start the server on `127.0.0.1:0` over `snapshot`, which never changes, with the default
-/// configuration. The server runs until the process exits.
+/// configuration and [`route_config`]. The server runs until the process exits.
 pub fn spawn(snapshot: MarketDataSnapshot) -> SocketAddr {
-    let cfg = ServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let cfg = ServerConfig {
+        routes: Arc::new(route_config()),
+        ..ServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)))
+    };
     spawn_server(cfg, SnapshotReader::fixed(snapshot))
         .expect("start the market-data test server")
         .0
