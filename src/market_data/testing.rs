@@ -13,6 +13,7 @@ use crate::{
         build::SnapshotReader,
         native::Links,
         routes::{terms_link, RouteConfig},
+        selfdesc::{Files, IndexUrls},
         server::{spawn_server, ServerConfig},
         snapshot::{
             ChannelId, ChannelState, ExpectedCode, HostState, InstrumentEntry, MarketDataSnapshot,
@@ -28,14 +29,20 @@ pub const BASE_URL: &str = "https://md.example";
 pub const TERMS_URL: &str = "https://md.example/terms";
 
 /// The route configuration [`spawn`] serves with: links from [`BASE_URL`], a docs page and
-/// [`TERMS_URL`].
+/// [`TERMS_URL`], and the self-describing files built from them.
 pub fn route_config() -> RouteConfig {
-    RouteConfig {
+    let urls = IndexUrls {
         links: Links {
             base: BASE_URL.into(),
             docs: Some("https://docs.example/md".into()),
             attribution: "https://doublezero.xyz".into(),
         },
+        status: None,
+        terms: TERMS_URL.into(),
+    };
+    RouteConfig {
+        files: Files::new(&urls),
+        links: urls.links,
         terms_link: terms_link(TERMS_URL),
     }
 }

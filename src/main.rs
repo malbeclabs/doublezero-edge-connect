@@ -415,6 +415,14 @@ struct Args {
     )]
     market_data_docs_url: String,
 
+    /// The market-data status page, linked from `GET /` and `/llms.txt`. Empty leaves the links out.
+    #[arg(
+        long = "market-data-status-url",
+        env = "DZ_MARKET_DATA_STATUS_URL",
+        default_value = ""
+    )]
+    market_data_status_url: String,
+
     /// The URL in each market-data response's `attribution`.
     #[arg(
         long = "market-data-attribution-url",
@@ -631,14 +639,15 @@ fn check_market_data_server(args: &Args, active: profile::Profile) -> Result<()>
     for (flag, url) in [
         ("--market-data-base-url", &args.market_data_base_url),
         ("--market-data-docs-url", &args.market_data_docs_url),
+        ("--market-data-status-url", &args.market_data_status_url),
         (
             "--market-data-attribution-url",
             &args.market_data_attribution_url,
         ),
         ("--market-data-terms-url", &args.market_data_terms_url),
     ] {
-        // Only the docs URL may be empty, meaning none is published yet.
-        if url.is_empty() && flag == "--market-data-docs-url" {
+        // Only the docs and status URLs may be empty, meaning none is published yet.
+        if url.is_empty() && matches!(flag, "--market-data-docs-url" | "--market-data-status-url") {
             continue;
         }
         if let Err(why) = market_data::native::check_url(url) {
@@ -655,17 +664,27 @@ fn check_market_data_server(args: &Args, active: profile::Profile) -> Result<()>
     )
 }
 
-/// The links and terms every market-data response is built with, from the URLs
-/// `check_market_data_server` has already checked.
-fn market_data_routes(args: &Args) -> market_data::routes::RouteConfig {
-    let docs = &args.market_data_docs_url;
-    market_data::routes::RouteConfig {
+/// The URLs the market-data responses link to, from the ones `check_market_data_server` has
+/// already checked. An empty docs or status URL is none.
+fn market_data_urls(args: &Args) -> market_data::selfdesc::IndexUrls {
+    let set = |url: &str| (!url.is_empty()).then(|| url.into());
+    market_data::selfdesc::IndexUrls {
         links: market_data::native::Links {
             base: args.market_data_base_url.as_str().into(),
-            docs: (!docs.is_empty()).then(|| docs.as_str().into()),
+            docs: set(&args.market_data_docs_url),
             attribution: args.market_data_attribution_url.as_str().into(),
         },
-        terms_link: market_data::routes::terms_link(&args.market_data_terms_url),
+        status: set(&args.market_data_status_url),
+        terms: args.market_data_terms_url.as_str().into(),
+    }
+}
+
+/// The links, terms and files every market-data response is built with.
+fn market_data_routes(urls: &market_data::selfdesc::IndexUrls) -> market_data::routes::RouteConfig {
+    market_data::routes::RouteConfig {
+        links: urls.links.clone(),
+        terms_link: market_data::routes::terms_link(&urls.terms),
+        files: market_data::selfdesc::Files::new(urls),
     }
 }
 
@@ -1275,6 +1294,12 @@ async fn main() -> Result<()> {
         (market_data_allowlist, channel_board, host_link)
     {
         let interval = std::time::Duration::from_millis(args.market_data_snapshot_ms);
+        let urls = market_data_urls(&args);
+        let unset =
+            |url: &Option<std::sync::Arc<str>>| url.as_deref().unwrap_or("unset").to_owned();
+        info!(docs = %unset(&urls.links.docs), status = %unset(&urls.status),
+              "market-data docs and status links");
+        let routes = std::sync::Arc::new(market_data_routes(&urls));
         let stores = market_data::build::Stores {
             registry: feeds::feeds(),
             instruments,
@@ -1297,13 +1322,13 @@ async fn main() -> Result<()> {
                 warm_timeout_ns: args.market_data_warm_timeout.saturating_mul(1_000_000_000),
                 link_max_age_ns: market_data_link_max_age_ns(args.subscription_refresh_secs),
             },
-            render_index: market_data::build::no_index,
+            render_index: Box::new(move |allow| market_data::selfdesc::render_index(allow, &urls)),
         };
         let (reader, _builder) = market_data::build::spawn_builder(builder_cfg, stores)?;
         let server_cfg = market_data::server::ServerConfig {
             threads: args.market_data_threads as usize,
             max_conns: args.market_data_max_conns as usize,
-            routes: std::sync::Arc::new(market_data_routes(&args)),
+            routes,
             // Parsed by `check_market_data_server` already.
             ..market_data::server::ServerConfig::new(args.market_data_bind.parse()?)
         };
@@ -1621,12 +1646,23 @@ mod tests {
             ("--market-data-attribution-url", ""),
             ("--market-data-terms-url", ""),
             ("--market-data-terms-url", "https://md.example/terms?v=1"),
+            ("--market-data-status-url", "http://status.example"),
+            ("--market-data-status-url", "/status"),
+            ("--market-data-status-url", "https://status.example/a b"),
+            ("--market-data-status-url", "https://status.example/\n"),
+            ("--market-data-status-url", "https://status.example/\""),
+            ("--market-data-status-url", "https://status.example/'"),
+            ("--market-data-status-url", "https://status.example/<"),
+            ("--market-data-status-url", "https://status.example/>"),
+            ("--market-data-status-url", "https://status.example/`"),
+            ("--market-data-status-url", "https://status.example/(x)"),
         ] {
             let mut args = market_data_server();
             match flag {
                 "--market-data-base-url" => args.market_data_base_url = bad.into(),
                 "--market-data-docs-url" => args.market_data_docs_url = bad.into(),
                 "--market-data-terms-url" => args.market_data_terms_url = bad.into(),
+                "--market-data-status-url" => args.market_data_status_url = bad.into(),
                 _ => args.market_data_attribution_url = bad.into(),
             }
             let why = server_refusal(&args, profile::Profile::MarketData);
@@ -1645,7 +1681,7 @@ mod tests {
             "--market-data-terms-url",
             "https://md.example/terms",
         ]);
-        let routes = market_data_routes(&args);
+        let routes = market_data_routes(&market_data_urls(&args));
         assert_eq!(
             routes.terms_link,
             "<https://md.example/terms>; rel=\"terms-of-service\""
@@ -1654,6 +1690,7 @@ mod tests {
         assert_eq!(&*links.base, "https://md.example");
         // An empty docs URL is no docs URL, the one representation the bodies read.
         assert_eq!(links.docs, None);
+        assert_eq!(market_data_urls(&args).status, None);
         assert_eq!(&*links.attribution, "https://doublezero.xyz");
     }
 

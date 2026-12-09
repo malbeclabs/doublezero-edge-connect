@@ -280,7 +280,8 @@ pub fn check_url(url: &str) -> Result<(), &'static str> {
     let rest = url.strip_prefix("https://").ok_or(WHY)?;
     let host = rest.split('/').next().unwrap_or_default();
     // `?`, `#` and `@` are outside the set, which refuses a query, a fragment and credentials.
-    let uri_char = |b: u8| b.is_ascii_alphanumeric() || b"-._~:/[]!$&'()*+,;=%".contains(&b);
+    // `'`, `(` and `)` are refused too: a URL is also a Markdown link target in `/llms.txt`.
+    let uri_char = |b: u8| b.is_ascii_alphanumeric() || b"-._~:/[]!$&*+,;=%".contains(&b);
     if host.is_empty() || host.starts_with(':') || !url.bytes().all(uri_char) {
         return Err(WHY);
     }
@@ -1174,6 +1175,10 @@ mod tests {
             "https://md.example:abc",
             "https://md.example:99999",
             "https://[broken",
+            "https://md.example/'",
+            "https://md.example/(x)",
+            "https://md.example/`",
+            "https://md.example/\t",
         ] {
             assert!(check_url(bad).is_err(), "{bad:?}");
         }

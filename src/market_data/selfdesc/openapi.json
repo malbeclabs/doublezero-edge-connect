@@ -1,0 +1,569 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "DoubleZero market data API",
+    "version": "1.0.0",
+    "termsOfService": "https://terms.invalid/",
+    "description": "Free, keyless current quotes for instruments on DoubleZero Edge feeds. One named instrument per request. `GET /` links the docs page and the status page when they are published.\n\nEvery `GET` route also answers `HEAD`. Any other method is a `405` with `Allow: GET, HEAD`. A path not listed here is a `404` `unknown-route`. Every route may also answer `400` (`malformed-request`, `body-not-allowed`), `408` (`request-timeout`), `429` (`overloaded`) and `500` (`internal-error`).\n\nParameters are strict: a parameter a route does not list, a percent-encoded key, a repeated key, an empty value, an empty query segment (`?&`) and a value over 128 bytes are each a `400`. `client` is accepted on every route and ignored. A valid request whose values arrived percent-encoded is redirected with a `308` to the one canonical URL.\n\nEvery response carries `Link: <terms URL>; rel=\"terms-of-service\"` and a `Cache-Control`. Every response but a `200` from `/`, `/openapi.json` and `/llms.txt` carries `X-Robots-Tag: noindex`.\n\nErrors are RFC 9457 Problem Details. `code` names the problem. `type` is the docs page's URL with `#<code>` appended, or `about:blank` with `title` the HTTP status phrase while no docs page is published."
+  },
+  "servers": [{ "url": "/" }],
+  "tags": [
+    { "name": "meta", "description": "What the API is and how to use it." },
+    { "name": "native", "description": "Quotes and market lists in this API's own format." }
+  ],
+  "paths": {
+    "/": {
+      "get": {
+        "tags": ["meta"],
+        "operationId": "getIndex",
+        "summary": "The API index: its documents, venues and an example quote URL per venue",
+        "parameters": [{ "$ref": "#/components/parameters/client" }],
+        "responses": {
+          "200": {
+            "description": "The index. `Cache-Control` is `public, max-age=0, s-maxage=60`, or `no-store` when the query carries `client`.",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+              "Link": { "$ref": "#/components/headers/Link" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Index" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "408": { "$ref": "#/components/responses/RequestTimeout" },
+          "429": { "$ref": "#/components/responses/Overloaded" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "tags": ["meta"],
+        "operationId": "getOpenApi",
+        "summary": "This document",
+        "parameters": [{ "$ref": "#/components/parameters/client" }],
+        "responses": {
+          "200": {
+            "description": "This document. `Cache-Control` is `public, max-age=0, s-maxage=300`, or `no-store` when the query carries `client`.",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+              "Link": { "$ref": "#/components/headers/Link" }
+            },
+            "content": { "application/json": { "schema": { "type": "object" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "408": { "$ref": "#/components/responses/RequestTimeout" },
+          "429": { "$ref": "#/components/responses/Overloaded" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/llms.txt": {
+      "get": {
+        "tags": ["meta"],
+        "operationId": "getLlmsTxt",
+        "summary": "A Markdown summary of the API and its links, for agents",
+        "parameters": [{ "$ref": "#/components/parameters/client" }],
+        "responses": {
+          "200": {
+            "description": "Markdown. `Cache-Control` is `public, max-age=0, s-maxage=300`, or `no-store` when the query carries `client`.",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+              "Link": { "$ref": "#/components/headers/Link" }
+            },
+            "content": { "text/plain; charset=utf-8": { "schema": { "type": "string" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "408": { "$ref": "#/components/responses/RequestTimeout" },
+          "429": { "$ref": "#/components/responses/Overloaded" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/robots.txt": {
+      "get": {
+        "tags": ["meta"],
+        "operationId": "getRobotsTxt",
+        "summary": "Allows every path to every crawler",
+        "parameters": [{ "$ref": "#/components/parameters/client" }],
+        "responses": {
+          "200": {
+            "description": "`User-agent: *` and `Allow: /`. `Cache-Control` is `public, max-age=0, s-maxage=300`, or `no-store` when the query carries `client`.",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+              "Link": { "$ref": "#/components/headers/Link" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/X-Robots-Tag" }
+            },
+            "content": { "text/plain; charset=utf-8": { "schema": { "type": "string" } } }
+          },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "408": { "$ref": "#/components/responses/RequestTimeout" },
+          "429": { "$ref": "#/components/responses/Overloaded" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/v1/quote": {
+      "get": {
+        "tags": ["native"],
+        "operationId": "getQuote",
+        "summary": "One instrument's best bid and ask, last trade and freshness",
+        "description": "Name the instrument by `symbol` or by `id`, exactly one of them.",
+        "parameters": [
+          { "$ref": "#/components/parameters/venue" },
+          { "$ref": "#/components/parameters/symbol" },
+          { "$ref": "#/components/parameters/id" },
+          { "$ref": "#/components/parameters/client" }
+        ],
+        "responses": {
+          "200": {
+            "description": "The quote. `Cache-Control` is `public, max-age=0, s-maxage=1, stale-while-revalidate=5, stale-if-error=5` while `freshness.status` is `live`, else `public, max-age=0, s-maxage=1, stale-while-revalidate=0, stale-if-error=0`.",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+              "Link": { "$ref": "#/components/headers/Link" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/X-Robots-Tag" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Quote" } } }
+          },
+          "308": { "$ref": "#/components/responses/Redirect" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "408": { "$ref": "#/components/responses/RequestTimeout" },
+          "409": { "$ref": "#/components/responses/Ambiguous" },
+          "410": { "$ref": "#/components/responses/Retired" },
+          "429": { "$ref": "#/components/responses/Overloaded" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    },
+    "/v1/markets": {
+      "get": {
+        "tags": ["native"],
+        "operationId": "getMarkets",
+        "summary": "One page of a venue's instruments, up to 500, each linked to its quote",
+        "parameters": [
+          { "$ref": "#/components/parameters/venue" },
+          { "$ref": "#/components/parameters/cursor" },
+          { "$ref": "#/components/parameters/client" }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page. `Cache-Control` is `public, max-age=0, s-maxage=60` when `complete` is true, else `public, max-age=0, s-maxage=1, stale-while-revalidate=0, stale-if-error=0`.",
+            "headers": {
+              "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+              "Link": { "$ref": "#/components/headers/Link" },
+              "X-Robots-Tag": { "$ref": "#/components/headers/X-Robots-Tag" }
+            },
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Markets" } } }
+          },
+          "308": { "$ref": "#/components/responses/Redirect" },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "405": { "$ref": "#/components/responses/MethodNotAllowed" },
+          "408": { "$ref": "#/components/responses/RequestTimeout" },
+          "410": { "$ref": "#/components/responses/Retired" },
+          "429": { "$ref": "#/components/responses/Overloaded" },
+          "500": { "$ref": "#/components/responses/InternalError" },
+          "503": { "$ref": "#/components/responses/Unavailable" }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "venue": {
+        "name": "venue", "in": "query", "required": true,
+        "description": "A venue id `GET /` lists. Lowercase: one with an uppercase letter is a `400` `invalid-venue`.",
+        "schema": { "type": "string", "pattern": "^[a-z0-9-]{1,32}$" },
+        "examples": { "native": { "value": "hyperliquid" }, "builder_dex": { "value": "hyperliquid-xyz" } }
+      },
+      "symbol": {
+        "name": "symbol", "in": "query",
+        "description": "The instrument's symbol, as the markets list gives it. A symbol two instruments share is a `409` listing both.",
+        "schema": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "id": {
+        "name": "id", "in": "query",
+        "description": "The instrument's id, `<source_id>:<category>:<channel>:<instrument_id>`, in its one canonical spelling.",
+        "schema": { "type": "string", "pattern": "^(0|[1-9][0-9]*):[a-z0-9-]+:(0|[1-9][0-9]*):(0|[1-9][0-9]*)$", "maxLength": 128 }
+      },
+      "cursor": {
+        "name": "cursor", "in": "query",
+        "description": "The id of the last instrument on the previous page, as `links.next` gives it. One the venue does not list is a `400`.",
+        "schema": { "type": "string", "pattern": "^(0|[1-9][0-9]*):[a-z0-9-]+:(0|[1-9][0-9]*):(0|[1-9][0-9]*)$", "maxLength": 128 }
+      },
+      "client": {
+        "name": "client", "in": "query",
+        "description": "A free-form name for the caller, for measurement only. Never refused, never part of the answer.",
+        "schema": { "type": "string" }
+      }
+    },
+    "headers": {
+      "Cache-Control": {
+        "description": "How long the response may be reused. `s-maxage` binds shared caches; `max-age=0` makes a browser revalidate.",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "enum": [
+            "public, max-age=0, s-maxage=1, stale-while-revalidate=5, stale-if-error=5",
+            "public, max-age=0, s-maxage=1, stale-while-revalidate=0, stale-if-error=0",
+            "public, max-age=0, s-maxage=60",
+            "public, max-age=0, s-maxage=300",
+            "no-store"
+          ]
+        }
+      },
+      "Link": {
+        "description": "The terms of service, which calling the API accepts (RFC 6903).",
+        "required": true,
+        "schema": { "type": "string", "pattern": "^<https://[^>]+>; rel=\"terms-of-service\"$" }
+      },
+      "X-Robots-Tag": {
+        "description": "Keeps the response out of search indexes.",
+        "required": true,
+        "schema": { "const": "noindex" }
+      },
+      "Retry-After": {
+        "description": "Seconds to wait before retrying; the same value as the body's `retry_after_s`.",
+        "required": true,
+        "schema": { "type": "integer", "minimum": 0 }
+      },
+      "Allow": { "required": true, "schema": { "const": "GET, HEAD" } },
+      "Location": {
+        "description": "The canonical URL: the same request with every value unencoded.",
+        "required": true,
+        "schema": { "type": "string", "format": "uri" }
+      }
+    },
+    "responses": {
+      "Redirect": {
+        "description": "The request is valid but a value arrived percent-encoded. `Location` names the canonical URL and the body names it too. `Cache-Control` is `public, max-age=0, s-maxage=60`.",
+        "headers": {
+          "Location": { "$ref": "#/components/headers/Location" },
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+          "Link": { "$ref": "#/components/headers/Link" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/X-Robots-Tag" }
+        },
+        "content": { "text/plain; charset=utf-8": { "schema": { "type": "string", "pattern": "^Moved to \\S+\\n$" } } }
+      },
+      "BadRequest": {
+        "description": "`unknown-parameter`, `repeated-parameter`, `invalid-parameter`, `instrument-required`, `invalid-venue`, `body-not-allowed` or `malformed-request`. `Cache-Control` is `no-store`.",
+        "headers": {
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+          "Link": { "$ref": "#/components/headers/Link" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/X-Robots-Tag" }
+        },
+        "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+      },
+      "NotFound": {
+        "description": "`unknown-venue` or `unknown-instrument`, with `Cache-Control: public, max-age=0, s-maxage=60`. (`unknown-route`, on a path no route has, is `no-store`.)",
+        "headers": {
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+          "Link": { "$ref": "#/components/headers/Link" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/X-Robots-Tag" }
+        },
+        "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+      },
+      "MethodNotAllowed": {
+        "description": "`method-not-allowed`. `Cache-Control` is `no-store`.",
+        "headers": {
+          "Allow": { "$ref": "#/components/headers/Allow" },
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+          "Link": { "$ref": "#/components/headers/Link" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/X-Robots-Tag" }
+        },
+        "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+      },
+      "RequestTimeout": {
+        "description": "`request-timeout`: the request head did not arrive in time. `Cache-Control` is `no-store`.",
+        "headers": {
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+          "Link": { "$ref": "#/components/headers/Link" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/X-Robots-Tag" }
+        },
+        "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+      },
+      "Ambiguous": {
+        "description": "`ambiguous-instrument`: the symbol names more than one instrument; `candidates` links each by id. `Cache-Control` is `public, max-age=0, s-maxage=60`.",
+        "headers": {
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+          "Link": { "$ref": "#/components/headers/Link" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/X-Robots-Tag" }
+        },
+        "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+      },
+      "Retired": {
+        "description": "`retired`, with the `reason` and `date`. `Cache-Control` is `public, max-age=0, s-maxage=60`.",
+        "headers": {
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+          "Link": { "$ref": "#/components/headers/Link" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/X-Robots-Tag" }
+        },
+        "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+      },
+      "Overloaded": {
+        "description": "`overloaded`. The connection is closed after it. `Cache-Control` is `no-store`.",
+        "headers": {
+          "Retry-After": { "$ref": "#/components/headers/Retry-After" },
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+          "Link": { "$ref": "#/components/headers/Link" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/X-Robots-Tag" }
+        },
+        "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+      },
+      "InternalError": {
+        "description": "`internal-error`. `Cache-Control` is `no-store`.",
+        "headers": {
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+          "Link": { "$ref": "#/components/headers/Link" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/X-Robots-Tag" }
+        },
+        "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+      },
+      "Unavailable": {
+        "description": "`not-ready` (this server cannot answer yet; on `/`, only before its first snapshot) or `not-warm` (the venue's list or the instrument's feed is still loading). `Cache-Control` is `no-store`.",
+        "headers": {
+          "Retry-After": { "$ref": "#/components/headers/Retry-After" },
+          "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
+          "Link": { "$ref": "#/components/headers/Link" },
+          "X-Robots-Tag": { "$ref": "#/components/headers/X-Robots-Tag" }
+        },
+        "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
+      }
+    },
+    "schemas": {
+      "Index": {
+        "type": "object",
+        "required": ["name", "description", "openapi", "llms_txt", "terms", "venues", "attribution"],
+        "properties": {
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "docs": { "type": "string", "format": "uri", "description": "The docs page. Present once it is published." },
+          "openapi": { "type": "string", "format": "uri" },
+          "llms_txt": { "type": "string", "format": "uri" },
+          "status": { "type": "string", "format": "uri", "description": "The status page. Present once it is published." },
+          "terms": { "type": "string", "format": "uri" },
+          "venues": {
+            "type": "array",
+            "description": "The venues served, in the operator's order.",
+            "items": {
+              "type": "object",
+              "required": ["venue", "markets"],
+              "properties": {
+                "venue": { "type": "string" },
+                "markets": { "type": "string", "format": "uri" },
+                "example_quote": { "type": "string", "format": "uri" }
+              },
+              "unevaluatedProperties": false
+            }
+          },
+          "attribution": {
+            "type": "object",
+            "required": ["source", "url"],
+            "properties": { "source": { "type": "string" }, "url": { "type": "string", "format": "uri" } },
+            "unevaluatedProperties": false
+          }
+        },
+        "unevaluatedProperties": false
+      },
+      "Instrument": {
+        "type": "object",
+        "required": ["id", "symbol", "category", "quote_currency"],
+        "properties": {
+          "id": { "type": "string" },
+          "symbol": { "type": "string" },
+          "category": { "type": "string" },
+          "asset_class": { "type": "string" },
+          "quote_currency": { "type": "string" }
+        },
+        "unevaluatedProperties": false
+      },
+      "Level": {
+        "type": ["object", "null"],
+        "required": ["price", "size"],
+        "properties": {
+          "price": { "type": "string", "description": "A decimal at the instrument's precision." },
+          "size": { "type": "string" }
+        },
+        "unevaluatedProperties": false
+      },
+      "Attribution": {
+        "type": "object",
+        "required": ["venue", "source", "url"],
+        "properties": { "venue": { "type": "string" }, "source": { "type": "string" }, "url": { "type": "string", "format": "uri" } },
+        "unevaluatedProperties": false
+      },
+      "QuoteLink": {
+        "type": "object",
+        "required": ["quote"],
+        "properties": { "quote": { "type": "string", "format": "uri" } },
+        "unevaluatedProperties": false
+      },
+      "Quote": {
+        "type": "object",
+        "required": ["venue", "instrument", "quote", "last_trade", "freshness", "attribution", "links"],
+        "properties": {
+          "venue": { "type": "string" },
+          "instrument": { "$ref": "#/components/schemas/Instrument" },
+          "quote": {
+            "type": "object",
+            "required": ["bid", "ask", "as_of", "source_time", "source", "empty_reason"],
+            "properties": {
+              "bid": { "$ref": "#/components/schemas/Level" },
+              "ask": { "$ref": "#/components/schemas/Level" },
+              "as_of": { "type": ["string", "null"], "format": "date-time" },
+              "source_time": { "type": ["string", "null"], "format": "date-time" },
+              "source": { "enum": ["top_of_book", "market_by_price", "market_by_order", null] },
+              "empty_reason": { "enum": ["one_sided", "halted", "no_quote_yet", null] }
+            },
+            "unevaluatedProperties": false
+          },
+          "last_trade": {
+            "type": ["object", "null"],
+            "required": ["price", "size", "side", "as_of", "source_time"],
+            "properties": {
+              "price": { "type": "string" },
+              "size": { "type": "string" },
+              "side": { "enum": ["buy", "sell", null] },
+              "as_of": { "type": ["string", "null"], "format": "date-time" },
+              "source_time": { "type": ["string", "null"], "format": "date-time" }
+            },
+            "unevaluatedProperties": false
+          },
+          "freshness": {
+            "type": "object",
+            "required": ["status", "live_at", "threshold_ms", "built_at"],
+            "properties": {
+              "status": { "enum": ["live", "stale", "feed_down", "halted"] },
+              "live_at": { "type": ["string", "null"], "format": "date-time" },
+              "threshold_ms": { "type": "integer", "minimum": 0 },
+              "built_at": { "type": "string", "format": "date-time" }
+            },
+            "unevaluatedProperties": false
+          },
+          "attribution": { "$ref": "#/components/schemas/Attribution" },
+          "links": {
+            "type": "object",
+            "required": ["self", "markets"],
+            "properties": {
+              "self": { "type": "string", "format": "uri" },
+              "markets": { "type": "string", "format": "uri" },
+              "docs": { "type": "string", "format": "uri" }
+            },
+            "unevaluatedProperties": false
+          }
+        },
+        "unevaluatedProperties": false
+      },
+      "Markets": {
+        "type": "object",
+        "required": ["venue", "markets", "complete", "total", "attribution", "links"],
+        "properties": {
+          "venue": { "type": "string" },
+          "markets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["instrument", "links"],
+              "properties": {
+                "instrument": { "$ref": "#/components/schemas/Instrument" },
+                "links": { "$ref": "#/components/schemas/QuoteLink" },
+                "retiring_on": { "type": "string", "format": "date" }
+              },
+              "unevaluatedProperties": false
+            }
+          },
+          "complete": { "type": "boolean", "description": "Whether every feed of the venue has listed its instruments." },
+          "total": { "type": "integer", "minimum": 0 },
+          "attribution": { "$ref": "#/components/schemas/Attribution" },
+          "links": {
+            "type": "object",
+            "required": ["self"],
+            "properties": {
+              "self": { "type": "string", "format": "uri" },
+              "next": { "type": "string", "format": "uri", "description": "The next page; absent on the last." },
+              "docs": { "type": "string", "format": "uri" }
+            },
+            "unevaluatedProperties": false
+          }
+        },
+        "unevaluatedProperties": false
+      },
+      "Problem": {
+        "type": "object",
+        "required": ["type", "title", "status", "detail", "code"],
+        "properties": {
+          "type": { "type": "string", "description": "`<docs URL>#<code>`, or `about:blank` while no docs page is published." },
+          "title": { "type": "string", "description": "The problem's title, or the HTTP status phrase when `type` is `about:blank`." },
+          "status": { "type": "integer" },
+          "detail": { "type": "string" },
+          "code": {
+            "description": "The problem, and its anchor on the docs page.",
+            "oneOf": [
+              { "const": "unknown-parameter", "description": "400. The route does not take this parameter, or its key was percent-encoded." },
+              { "const": "repeated-parameter", "description": "400. A parameter appeared more than once." },
+              { "const": "invalid-parameter", "description": "400. A value is missing, empty, over 128 bytes, not a canonical id, an unlisted cursor, decodes from percent-encoding to a character no name or id has, or the query has an empty segment." },
+              { "const": "instrument-required", "description": "400. Neither or both of `symbol` and `id` were given." },
+              { "const": "invalid-venue", "description": "400. The venue is not a lowercase venue id." },
+              { "const": "body-not-allowed", "description": "400. The request carried a body." },
+              { "const": "malformed-request", "description": "400. The request head is not one this server accepts." },
+              { "const": "unknown-venue", "description": "404. No venue by that id is served." },
+              { "const": "unknown-instrument", "description": "404. No instrument of the venue matches; `hints` lists the nearest names." },
+              { "const": "unknown-route", "description": "404. No route has this path." },
+              { "const": "method-not-allowed", "description": "405. Only GET and HEAD are served." },
+              { "const": "request-timeout", "description": "408. The request head did not arrive in time." },
+              { "const": "ambiguous-instrument", "description": "409. The symbol names more than one instrument." },
+              { "const": "retired", "description": "410. The feed that served this has been retired." },
+              { "const": "overloaded", "description": "429. The server is at its connection limit." },
+              { "const": "internal-error", "description": "500. The server could not answer." },
+              { "const": "not-warm", "description": "503. The venue's list or the instrument's feed is still loading." },
+              { "const": "not-ready", "description": "503. This server is not ready to answer." }
+            ]
+          },
+          "parameter": { "type": "string", "description": "The parameter a parameter problem is about, as sent." },
+          "allowed": { "type": "array", "items": { "type": "string" }, "description": "The parameters the route takes besides `client`, on a parameter problem." },
+          "venues": { "type": "array", "items": { "type": "string" }, "description": "The venue ids served, on a venue problem." },
+          "hints": {
+            "type": "array",
+            "description": "Up to five nearest names, each linked to its quote.",
+            "items": {
+              "type": "object",
+              "required": ["symbol", "links"],
+              "properties": { "symbol": { "type": "string" }, "links": { "$ref": "#/components/schemas/QuoteLink" } },
+              "unevaluatedProperties": false
+            }
+          },
+          "candidates": {
+            "type": "array",
+            "description": "Every instrument the symbol names, each linked to its quote by id.",
+            "items": {
+              "type": "object",
+              "required": ["instrument", "links"],
+              "properties": {
+                "instrument": { "$ref": "#/components/schemas/Instrument" },
+                "links": { "$ref": "#/components/schemas/QuoteLink" }
+              },
+              "unevaluatedProperties": false
+            }
+          },
+          "attribution": { "$ref": "#/components/schemas/Attribution" },
+          "links": {
+            "type": "object",
+            "required": ["markets"],
+            "properties": { "markets": { "type": "string", "format": "uri" } },
+            "unevaluatedProperties": false
+          },
+          "retry_after_s": { "type": "integer", "minimum": 0 },
+          "reason": { "type": "string" },
+          "date": { "type": "string", "format": "date" }
+        },
+        "unevaluatedProperties": false
+      }
+    }
+  }
+}

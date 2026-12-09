@@ -47,6 +47,8 @@ pub enum CachePolicy {
     Stale,
     /// An answer fixed by the cache key and the snapshot alone.
     Negative,
+    /// A file that changes only when the process restarts.
+    Static,
     /// Anything else, including any response that names no policy.
     #[default]
     NoStore,
@@ -72,6 +74,7 @@ pub fn cache_control(p: CachePolicy) -> &'static str {
             "public, max-age=0, s-maxage=1, stale-while-revalidate=0, stale-if-error=0"
         }
         CachePolicy::Negative => "public, max-age=0, s-maxage=60",
+        CachePolicy::Static => "public, max-age=0, s-maxage=300",
         CachePolicy::NoStore => "no-store",
     }
 }
