@@ -46,16 +46,15 @@ pub struct InstanceCell {
     /// Our receive time of the last datagram that confirms the channel is live: market data, a
     /// heartbeat, a snapshot message or a `ManifestSummary`. `0` = never.
     live_at_ns: AtomicU64,
-    /// Every instrument the latest `ManifestSummary` announced has been defined.
-    list_complete: AtomicBool,
     /// Market-by-order only: a snapshot cycle has left every book on the channel synced.
     books_ready: AtomicBool,
     /// Our receive time of the last `EndOfSession`. `0` = never. A publisher sends one when it shuts
     /// down, while its peers may still be live, so it is recorded and never read as a halt.
     ended_at_ns: AtomicU64,
-    /// The instruments the current manifest listed, frozen when the list completed; `None` while it
-    /// is not complete. What a reader serves from this instance: a catalog entry no live instance
-    /// lists is one this instance's publisher no longer names, or never did.
+    /// The instruments the current manifest listed, once every one it announced has been defined;
+    /// `None` while the list is not complete, so it is also the completeness flag. What a reader
+    /// serves from this instance: a catalog entry no live instance lists is one this instance's
+    /// publisher no longer names, or never did.
     listed: Mutex<Option<Arc<HashSet<u32>>>>,
 }
 
@@ -63,6 +62,7 @@ pub struct InstanceCell {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CellView {
     pub live_at_ns: u64,
+    /// `listed.is_some()`.
     pub list_complete: bool,
     pub books_ready: bool,
     pub ended_at_ns: u64,
@@ -75,13 +75,17 @@ impl InstanceCell {
         self.live_at_ns.store(now_ns, Ordering::Relaxed);
     }
 
-    pub fn set_list_complete(&self, complete: bool) {
-        self.list_complete.store(complete, Ordering::Relaxed);
-    }
-
     /// Record `ids` as the completed list, or clear it with `None`.
     pub fn set_listed(&self, ids: Option<Arc<HashSet<u32>>>) {
         *lock(&self.listed) = ids;
+    }
+
+    /// Add `id` to a completed list: a definition under the current manifest that arrived after
+    /// the list reached its count. In place unless a reader holds the current copy.
+    fn add_listed(&self, id: u32) {
+        if let Some(ids) = lock(&self.listed).as_mut() {
+            Arc::make_mut(ids).insert(id);
+        }
     }
 
     pub fn set_books_ready(&self, ready: bool) {
@@ -96,18 +100,18 @@ impl InstanceCell {
     /// its list and books again. `live_at_ns` stays, since the datagram that carried the reset was
     /// itself traffic.
     pub fn reset(&self) {
-        self.list_complete.store(false, Ordering::Relaxed);
         self.books_ready.store(false, Ordering::Relaxed);
         self.set_listed(None);
     }
 
     pub fn read(&self) -> CellView {
+        let listed = lock(&self.listed).clone();
         CellView {
             live_at_ns: self.live_at_ns.load(Ordering::Relaxed),
-            list_complete: self.list_complete.load(Ordering::Relaxed),
+            list_complete: listed.is_some(),
             books_ready: self.books_ready.load(Ordering::Relaxed),
             ended_at_ns: self.ended_at_ns.load(Ordering::Relaxed),
-            listed: lock(&self.listed).clone(),
+            listed,
         }
     }
 }
@@ -213,10 +217,11 @@ impl ManifestCount {
 
     /// An `InstrumentDefinition` carrying `manifest_seq`. Counted only under the current manifest:
     /// one from an older list is refused by the subscriber, so it must not complete this one.
-    pub fn on_definition(&mut self, manifest_seq: u16, instrument_id: u32) {
-        if self.seq == Some(manifest_seq) && self.ids.len() < MAX_COUNTED_IDS {
-            self.ids.insert(instrument_id);
-        }
+    /// Returns whether it added an id.
+    pub fn on_definition(&mut self, manifest_seq: u16, instrument_id: u32) -> bool {
+        self.seq == Some(manifest_seq)
+            && self.ids.len() < MAX_COUNTED_IDS
+            && self.ids.insert(instrument_id)
     }
 
     /// True once a valid manifest has been seen and as many distinct instruments defined under it
@@ -249,19 +254,25 @@ struct Instance {
 }
 
 impl Instance {
-    /// Publish the list's completeness, and the ids it listed when it has just completed. Frozen at
-    /// that moment, so a reader holding the copy never sees it change, and copied only on the
-    /// transition rather than per definition.
-    fn update_list(&mut self) {
+    /// Publish the list once complete, and `added` (an id this definition added) to a list already
+    /// published: a stray definition under the current manifest can complete the count early, and
+    /// the real id that follows must still be listed. Copied whole only on completion, and a
+    /// reader's copy never changes under it.
+    fn update_list(&mut self, added: Option<u32>) {
         let complete = self.manifest.complete();
-        if complete && !self.listed {
-            self.cell
-                .set_listed(Some(Arc::new(self.manifest.ids().clone())));
-        } else if !complete && self.listed {
-            self.cell.set_listed(None);
+        match (complete, self.listed) {
+            (true, false) => self
+                .cell
+                .set_listed(Some(Arc::new(self.manifest.ids().clone()))),
+            (true, true) => {
+                if let Some(id) = added {
+                    self.cell.add_listed(id);
+                }
+            }
+            (false, true) => self.cell.set_listed(None),
+            (false, false) => {}
         }
         self.listed = complete;
-        self.cell.set_list_complete(complete);
     }
 }
 
@@ -369,7 +380,7 @@ impl InstanceTracker {
             if i.manifest.on_manifest(valid, seq, count) {
                 i.cell.set_books_ready(false);
             }
-            i.update_list();
+            i.update_list(None);
         }
     }
 
@@ -381,8 +392,8 @@ impl InstanceTracker {
         instrument_id: u32,
     ) {
         if let Some(i) = self.get(ctx, wire_channel) {
-            i.manifest.on_definition(manifest_seq, instrument_id);
-            i.update_list();
+            let added = i.manifest.on_definition(manifest_seq, instrument_id);
+            i.update_list(added.then_some(instrument_id));
         }
     }
 
@@ -492,7 +503,7 @@ mod tests {
     #[test]
     fn views_copy_every_cell() {
         let board = ChannelBoard::new();
-        board.cell(key(2, 1)).set_list_complete(true);
+        board.cell(key(2, 1)).set_listed(Some(Arc::default()));
         let c = board.cell(key(1, 1));
         c.mark_live(7);
         c.set_books_ready(true);

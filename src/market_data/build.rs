@@ -394,9 +394,8 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
                 // An empty list completes only on a channel the registry says the row publishes:
                 // a Kalshi league out of season announces zero instruments, but a flat row's
                 // channel ids are not declared, so a zero there is no evidence of anything.
-                let completes = |v: &&CellView| {
-                    v.list_complete && v.listed.as_ref().is_some_and(|l| derived || !l.is_empty())
-                };
+                let completes =
+                    |v: &&CellView| v.listed.as_ref().is_some_and(|l| derived || !l.is_empty());
                 let complete: Vec<&CellView> = listing.iter().copied().filter(completes).collect();
                 // A flat row's channel that no listing instance completes, and that nothing keeps
                 // live, describes nothing: left out, it holds no list open.
@@ -534,26 +533,26 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
         let key = key_of(inst);
         let channel = (&*inst.venue, &*inst.category, inst.channel);
         let carrying = carriers.get(&channel).cloned().unwrap_or_default();
-        // Served only while a listing instance lists it. Before any has completed a list the
-        // channel is warming up, and its entries answer as not warm without being served, so one
-        // no publisher lists can neither make a symbol ambiguous nor be found.
-        match listed_by.get(&channel) {
-            Some(lists) if lists.iter().any(|l| l.contains(&inst.instrument_id)) => {}
-            Some(_) => continue,
-            None => {
-                let retry_after_s = carrying
-                    .iter()
-                    .map(|&i| channels[usize::from(i)].retry_after_s)
-                    .min()
-                    .unwrap_or(allowlist::DEFAULT_RETRY_AFTER_S);
-                cold.push(ColdEntry {
-                    venue: f.venue.clone(),
-                    symbol: inst.symbol.clone(),
-                    key,
-                    retry_after_s,
-                });
-                continue;
-            }
+        // Served only while a listing instance lists it. Anything else answers as not warm, never
+        // cached: before any instance has completed a list the channel is warming up, and an entry
+        // the current lists leave out may be one a forged list displaced, so it must not mint a
+        // cacheable `404`. Either way it is neither found nor counted toward an ambiguity.
+        if !listed_by
+            .get(&channel)
+            .is_some_and(|lists| lists.iter().any(|l| l.contains(&inst.instrument_id)))
+        {
+            let retry_after_s = carrying
+                .iter()
+                .map(|&i| channels[usize::from(i)].retry_after_s)
+                .min()
+                .unwrap_or(allowlist::DEFAULT_RETRY_AFTER_S);
+            cold.push(ColdEntry {
+                venue: f.venue.clone(),
+                symbol: inst.symbol.clone(),
+                key,
+                retry_after_s,
+            });
+            continue;
         }
         let values = c.quotes.get(&key);
         let book = c.books.get(&key);
@@ -1214,7 +1213,6 @@ mod tests {
             .board
             .cell(instance("edge-hyper-hl-tob", 0, 1, warm_at(T0)).0);
         cell.mark_live(T0);
-        cell.set_list_complete(true);
         cell.set_listed(Some(Arc::new([1].into())));
         let a = allow(ALLOW);
         let c = copy_stores(&s, &a);
@@ -1947,7 +1945,6 @@ mod tests {
             .board
             .cell(instance("edge-hyper-hl-tob", 0, 1, warm_at(T0)).0);
         cell.mark_live(T0);
-        cell.set_list_complete(true);
         cell.set_listed(Some(Arc::new((0..100_000).collect())));
         let a = allow(ALLOW);
         let mut st = state();
@@ -2037,6 +2034,22 @@ mod tests {
         }
         let s = build(c, &mut state(), later);
         assert_eq!(found(&s, "hyperliquid", "BTC").key, key_of(&btc()));
+    }
+
+    /// A complete list that leaves out a catalog entry, as a forged manifest displacing the real
+    /// one would, makes that entry answer as not warm, never as a cacheable `404`.
+    #[test]
+    fn an_entry_the_lists_leave_out_answers_not_warm() {
+        let c = hl_listing(vec![btc()], &[9]);
+        let s = build(c, &mut state(), T0);
+        assert!(matches!(
+            s.lookup("hyperliquid", "BTC"),
+            Lookup::NotWarm { .. }
+        ));
+        assert!(matches!(
+            s.lookup_key("hyperliquid", &key_of(&btc())),
+            Lookup::NotWarm { .. }
+        ));
     }
 
     /// Until an instance completes a list, an instrument answers as not warm with its channel's

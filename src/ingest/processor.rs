@@ -12935,7 +12935,13 @@ mod tests {
         send(&mut tob, 2, &[enc_manifest_summary(2, 1)]);
         assert_eq!(cell(&board, 1, PUB_A).listed, None, "a newer manifest");
         send(&mut tob, 3, &[enc_instrument_def(2, "B", 2)]);
-        assert_eq!(*cell(&board, 1, PUB_A).listed.unwrap(), [2].into());
+        let early = cell(&board, 1, PUB_A).listed.unwrap();
+        assert_eq!(*early, [2].into());
+        // A definition under the current manifest after its count was reached is listed too, and
+        // a copy already read does not change.
+        send(&mut tob, 4, &[enc_instrument_def(3, "C", 2)]);
+        assert_eq!(*cell(&board, 1, PUB_A).listed.unwrap(), [2, 3].into());
+        assert_eq!(*early, [2].into());
     }
 
     /// A complete list for `publisher` on `channel` from a top-of-book processor.

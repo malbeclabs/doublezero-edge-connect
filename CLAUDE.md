@@ -163,9 +163,14 @@ Modules are grouped by role under `src/`:
   catalog entries are served and so which count toward a `409`, all come from those alone, because
   the catalog only inserts and every definition is unauthenticated: judged over the whole catalog,
   one stale or forged entry held a channel cold or a real symbol ambiguous until restart. A forged
-  instance still counts while it is live, which the unauthenticated wire cannot rule out. A
-  channel no instance has completed is warming up: its entries are not served but answer
-  `not-warm` with the channel's `Retry-After` (`snapshot::ColdEntry`). A zero-count manifest
+  instance still counts while it is live, which the unauthenticated wire cannot rule out; that
+  includes one heartbeating on an unused channel id of a flat row, which keeps the row live and so
+  keeps its silent channels from serving their last lists. A channel no instance has completed is
+  warming up: its entries are not served but answer `not-warm` with the channel's `Retry-After`
+  (`snapshot::ColdEntry`). ⚠️ So does an entry the listing instances leave out, **never a `404`**:
+  a forged complete list can displace the real one, and a `404` is cached. The published list also
+  grows when a definition under its manifest arrives after the count was reached, or one stray
+  definition completing it early would hide the real id that follows. A zero-count manifest
   completes only a **derived** row's published channel: Kalshi announces zero for a league out of
   season (and the processors force `Valid=1`), while a flat row declares no channel ids, so a zero
   there proves nothing and would let a cold host answer a cacheable `404`. A derived row ignores
