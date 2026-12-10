@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocked every unrelated pull request until now.
 
 ### Fixed
+- **One publisher's reset no longer blanks the top-of-book quotes its mirrors still serve.** With `--quote-map`, a `ChannelReset`, `EndOfSession` or `Reset Count` change from one publisher dropped every quote on its channel, whichever mirror had supplied it, so a quiet instrument showed no quote until its market moved. The drop now waits until no other publisher on the same port block has quoted the channel for 5 s, and runs at most once a second per publisher and channel.
 - **Log lines escape venue-supplied symbols.** A symbol holding a line break or control character could split or garble a warning.
 - **The image builds again.** Since the `market_data_load` test target was declared in
   `Cargo.toml`, `cargo` refused the manifest inside the Docker build, which does not copy `tests/`.
