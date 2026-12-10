@@ -1455,7 +1455,6 @@ mod tests {
         assert!(newly_broken(&mut known, &broken).is_empty());
         assert!(newly_broken(&mut known, &[("v", "X", ExampleCheck::Resolves)]).is_empty());
         assert_eq!(newly_broken(&mut known, &broken), vec![("v", "X", "why")]);
-        // An example taken off the allowlist is forgotten too.
         assert!(newly_broken(&mut known, &[]).is_empty());
         assert!(known.is_empty());
     }
