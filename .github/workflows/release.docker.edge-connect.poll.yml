@@ -49,27 +49,23 @@ jobs:
         run: |
           owner="$GITHUB_REPOSITORY_OWNER"
           stale=()
-          # mainnet-beta publishing is paused.
+          # The variants publish.yml publishes; mainnet-beta is not one of them.
           for envname in testnet devnet; do
             client_repo=""
+            image="ghcr.io/${owner}/doublezero-edge-connect-${envname}:latest"
             case "$envname" in
               testnet)
-                image="ghcr.io/${owner}/doublezero-edge-connect"
-                base="ghcr.io/${owner}/doublezero:testnet"; moving="testnet"
+                base="ghcr.io/${owner}/doublezero:testnet"
                 client_repo="doublezero-testnet" ;;
-              mainnet-beta)
-                image="ghcr.io/${owner}/doublezero-edge-connect"
-                base="ghcr.io/${owner}/doublezero:mainnet-beta"; moving="mainnet-beta" ;;
               devnet)
-                image="ghcr.io/${owner}/doublezero-edge-connect-devnet"
-                base="ghcr.io/${owner}/doublezero-devnet:latest"; moving="latest" ;;
+                base="ghcr.io/${owner}/doublezero-devnet:latest" ;;
             esac
             current="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$base" 2>/dev/null || true)"
             if [ -z "$current" ]; then
               echo "WARN: cannot inspect base $base; skipping $envname"
               continue
             fi
-            recorded="$(docker buildx imagetools inspect --format '{{ index .Image.Config.Labels "org.opencontainers.image.base.digest" }}' "${image}:${moving}" 2>/dev/null || true)"
+            recorded="$(docker buildx imagetools inspect --format '{{ index .Image.Config.Labels "org.opencontainers.image.base.digest" }}' "$image" 2>/dev/null || true)"
             echo "$envname: base=$current recorded=${recorded:-<none>}"
             if [ "$current" != "$recorded" ]; then
               stale+=("$envname")
@@ -80,7 +76,7 @@ jobs:
                 set -e
                 apt-get update -qq >/dev/null
                 apt-cache policy doublezero | awk "/Candidate:/ {print \$2}"' || true)"
-              recorded_client="$(docker buildx imagetools inspect --format '{{ index .Image.Config.Labels "io.doublezero.client.version" }}' "${image}:${moving}" 2>/dev/null || true)"
+              recorded_client="$(docker buildx imagetools inspect --format '{{ index .Image.Config.Labels "io.doublezero.client.version" }}' "$image" 2>/dev/null || true)"
               echo "$envname: client latest=${latest_client:-<unresolved>} recorded=${recorded_client:-<none>}"
               case "$latest_client" in
                 ""|"(none)") echo "WARN: cannot resolve doublezero in $client_repo; skipping client check" ;;

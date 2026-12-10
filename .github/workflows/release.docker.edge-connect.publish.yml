@@ -13,7 +13,7 @@ on:
   workflow_call:
     inputs:
       env:
-        description: "Variant: testnet | mainnet-beta | devnet"
+        description: "Variant: testnet | devnet (mainnet-beta is not published here)"
         required: true
         type: string
       version:
@@ -143,13 +143,12 @@ jobs:
           GH_ACTOR: ${{ github.actor }}
         run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
 
-      # Push order: sha-<short>, the pinned tag on a release, then (only while the
-      # commit is main's head) the moving tag and :latest. :latest moves on every
-      # build, not only a release, because it is documented as the same image as
-      # :mainnet-beta; moved only on a release, it sat on a June build that rejects
-      # the hosted feed registry (#186). devnet's pinned tag is a bare :<version>
-      # (its moving tag is already :latest). A new variant also goes in build.yml's
-      # `cfg`, poll.yml's scan, dispatch.yml's `validate` and the publish matrix.
+      # Push order: sha-<short>, the pinned :<version> on a release, then (only while
+      # the commit is main's head) :latest. Each published variant has its own package,
+      # ghcr.io/<owner>/doublezero-edge-connect-<env>; mainnet-beta's package is not
+      # published by these workflows. A new variant also goes in build.yml's `cfg`,
+      # poll.yml's scan, dispatch.yml's `validate`, the publish matrix and Push's
+      # target check.
       - name: Compute tags
         id: tags
         shell: bash
@@ -160,23 +159,13 @@ jobs:
         run: |
           owner="$GITHUB_REPOSITORY_OWNER"
           case "$VARIANT" in
-            testnet)
-              image="ghcr.io/${owner}/doublezero-edge-connect"; moving="testnet"; latest="false" ;;
-            mainnet-beta)
-              image="ghcr.io/${owner}/doublezero-edge-connect"; moving="mainnet-beta"; latest="true" ;;
-            devnet)
-              image="ghcr.io/${owner}/doublezero-edge-connect-devnet"; moving="latest"; latest="false" ;;
-            *)
-              echo "unknown env '$VARIANT'"; exit 1 ;;
+            testnet|devnet) image="ghcr.io/${owner}/doublezero-edge-connect-${VARIANT}" ;;
+            *) echo "::error::env '$VARIANT' is not published by this workflow"; exit 1 ;;
           esac
           tags="${image}:sha-${GITHUB_SHA:0:12}"
           if [ -n "$VERSION" ]; then
             safe="$(printf '%s' "$VERSION" | tr '~:' '--')"
-            if [ "$VARIANT" = 'devnet' ]; then
-              pinned="${image}:${safe}"
-            else
-              pinned="${image}:${moving}-${safe}"
-            fi
+            pinned="${image}:${safe}"
             # A version names one commit: refuse to move it, but let a re-run of that commit through.
             # Only the registry's "not found" means unpublished; any other failure refuses.
             err="$(mktemp)"
@@ -192,14 +181,10 @@ jobs:
             fi
             tags="${tags}"$'\n'"${pinned}"
           fi
-          moving_tags=("${image}:${moving}")
-          if [ "$latest" = 'true' ]; then
-            moving_tags+=("${image}:latest")
-          fi
           if [ "$HEAD" = 'true' ]; then
-            for t in "${moving_tags[@]}"; do tags="${tags}"$'\n'"${t}"; done
+            tags="${tags}"$'\n'"${image}:latest"
           else
-            echo "main has moved past \`${GITHUB_SHA}\`; skipped moving tags: ${moving_tags[*]}" >> "$GITHUB_STEP_SUMMARY"
+            echo "main has moved past \`${GITHUB_SHA}\`; skipped moving tag: ${image}:latest" >> "$GITHUB_STEP_SUMMARY"
           fi
           {
             echo 'tags<<EOF'
@@ -210,14 +195,31 @@ jobs:
 
       # --preserve-digests refuses any conversion, so each tag gets the verified
       # manifest byte for byte; reading it back proves the registry holds it.
+      # Every tag is checked against the variant's own package, derived here rather
+      # than taken from the tags step, before anything is pushed.
       - name: Push
         shell: bash
         env:
           LAYOUT: ${{ steps.verify.outputs.layout }}
           TAGS: ${{ steps.tags.outputs.tags }}
           DIGEST: ${{ needs.build.outputs.digest }}
+          VARIANT: ${{ inputs.env }}
         run: |
           set -euo pipefail
+          case "$VARIANT" in
+            testnet|devnet) allowed="ghcr.io/${GITHUB_REPOSITORY_OWNER}/doublezero-edge-connect-${VARIANT}" ;;
+            *) echo "::error::env '$VARIANT' is not published by this workflow"; exit 1 ;;
+          esac
+          tag_re='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
+          n=0
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            if [ "${tag%:*}" != "$allowed" ] || ! [[ "${tag##*:}" =~ $tag_re ]]; then
+              echo "::error::refusing to push: '${tag}' is not ${allowed}:<tag>"; exit 1
+            fi
+            n=$((n + 1))
+          done <<< "$TAGS"
+          [ "$n" -gt 0 ] || { echo "::error::no tags to push"; exit 1; }
           while IFS= read -r tag; do
             [ -n "$tag" ] || continue
             skopeo copy --preserve-digests --retry-times 3 "oci:${LAYOUT}" "docker://${tag}"
