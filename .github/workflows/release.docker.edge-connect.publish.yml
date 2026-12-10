@@ -196,7 +196,6 @@ jobs:
 
       # --preserve-digests refuses any conversion, so each tag gets the verified
       # manifest byte for byte; reading it back proves the registry holds it.
-      # Every tag is checked against the variant's package before anything is pushed.
       - name: Push
         shell: bash
         env:
