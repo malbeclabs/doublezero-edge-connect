@@ -145,11 +145,15 @@ pub fn render_index(allow: &Allowlist, urls: &IndexUrls) -> Arc<[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::market_data::{
-        allowlist::{AllowedFeed, FeedStatus},
-        params::{MARKETS_KEYS, QUOTE_KEYS},
-        response::ProblemKind,
-        routes::ROUTES,
+    use crate::{
+        market_data::{
+            allowlist::{AllowedFeed, FeedStatus},
+            params::{MARKETS_KEYS, QUOTE_KEYS},
+            response::ProblemKind,
+            routes::ROUTES,
+            testing::Resp,
+        },
+        sinks::http::percent_decode,
     };
 
     fn urls(docs: Option<&str>, status: Option<&str>) -> IndexUrls {
@@ -479,70 +483,280 @@ mod tests {
         walk(&document(), "#");
     }
 
-    /// Fails where `body` holds a key its schema does not list or lacks one it requires, at every
-    /// depth. Every schema is closed, so a field added to a body breaks a client that validates.
-    fn conforms(doc: &Value, schema: &Value, body: &Value, at: &str) {
-        let schema = match schema["$ref"].as_str() {
-            Some(r) => doc.pointer(r.strip_prefix('#').unwrap()).unwrap(),
-            None => schema,
-        };
-        match body {
-            Value::Object(m) => {
-                let props = schema["properties"].as_object();
-                for (k, v) in m {
-                    let s = props.and_then(|p| p.get(k));
-                    let s = s.unwrap_or_else(|| panic!("{at}/{k} is not in the schema"));
-                    conforms(doc, s, v, &format!("{at}/{k}"));
-                }
-                for k in schema["required"].as_array().into_iter().flatten() {
-                    let k = k.as_str().unwrap();
-                    assert!(m.contains_key(k), "{at}/{k} is required but missing");
-                }
-            }
-            Value::Array(a) => {
-                for (i, v) in a.iter().enumerate() {
-                    conforms(doc, &schema["items"], v, &format!("{at}/{i}"));
-                }
-            }
-            _ => {}
+    /// The OpenAPI 3.1 meta-schema, entry point first: `$id` and text of each document, vendored
+    /// so no test reaches the network (`tests/fixtures/PROVENANCE.md`).
+    const OAS_31: [(&str, &str); 4] = [
+        (
+            "https://spec.openapis.org/oas/3.1/schema-base/2026-11-05",
+            include_str!("../../../tests/fixtures/openapi-3.1/schema-base-2026-11-05.json"),
+        ),
+        (
+            "https://spec.openapis.org/oas/3.1/schema/2026-11-05",
+            include_str!("../../../tests/fixtures/openapi-3.1/schema-2026-11-05.json"),
+        ),
+        (
+            "https://spec.openapis.org/oas/3.1/dialect/2024-11-10",
+            include_str!("../../../tests/fixtures/openapi-3.1/dialect-2024-11-10.json"),
+        ),
+        (
+            "https://spec.openapis.org/oas/3.1/meta/2024-11-10",
+            include_str!("../../../tests/fixtures/openapi-3.1/meta-2024-11-10.json"),
+        ),
+    ];
+
+    /// A compiler that loads no URL, so every schema it compiles was added to it, with formats
+    /// asserted rather than annotated.
+    fn compiler() -> boon::Compiler {
+        let mut c = boon::Compiler::new();
+        c.use_loader(Box::new(boon::SchemeUrlLoader::new()));
+        c.enable_format_assertions();
+        c
+    }
+
+    /// What schema `at` reports against `instance`; empty when it is valid.
+    fn errors(schemas: &boon::Schemas, at: boon::SchemaIndex, instance: &Value) -> String {
+        match schemas.validate(instance, at) {
+            Ok(()) => String::new(),
+            Err(e) => format!("{e:#}"),
         }
     }
 
     #[test]
-    fn every_body_matches_its_schema() {
+    fn openapi_is_a_valid_openapi_3_1_document() {
+        let mut c = compiler();
+        for (uri, text) in OAS_31 {
+            c.add_resource(uri, serde_json::from_str(text).unwrap())
+                .unwrap();
+        }
+        let mut schemas = boon::Schemas::new();
+        let oas = c.compile(OAS_31[0].0, &mut schemas).unwrap();
+        let served = Files::new(&urls(Some("https://docs.test/"), Some("https://s.test/")));
+        for doc in [document(), serde_json::from_slice(&served.openapi).unwrap()] {
+            let errors = errors(&schemas, oas, &doc);
+            assert!(errors.is_empty(), "{errors}");
+        }
+        // The meta-schema checks the operations and, through the dialect, every Schema Object.
+        let mut broken = document();
+        broken["paths"]["/"]["get"]["responses"]["200"]
+            .as_object_mut()
+            .unwrap()
+            .remove("description");
+        assert!(schemas.validate(&broken, oas).is_err());
+        let mut broken = document();
+        broken["components"]["schemas"]["Level"]["required"] = json!("price");
+        assert!(schemas.validate(&broken, oas).is_err());
+    }
+
+    /// The document as a schema resource, so a schema taken from it resolves its `$ref`s.
+    struct Doc {
+        doc: Value,
+        /// Behind a `RefCell` because the schemas compiled are borrowed from `doc`.
+        compiled: std::cell::RefCell<Compiled>,
+    }
+
+    struct Compiled {
+        compiler: boon::Compiler,
+        schemas: boon::Schemas,
+        /// Schemas added so far, which names the next one's URI.
+        added: usize,
+    }
+
+    impl Doc {
+        const URI: &'static str = "https://md.test/openapi.json";
+
+        fn new() -> Self {
+            let doc = document();
+            let mut c = compiler();
+            c.add_resource(Self::URI, doc.clone()).unwrap();
+            Doc {
+                doc,
+                compiled: Compiled {
+                    compiler: c,
+                    schemas: boon::Schemas::new(),
+                    added: 0,
+                }
+                .into(),
+            }
+        }
+
+        /// `v` with its Reference Object followed, if it is one.
+        fn deref<'a>(&'a self, v: &'a Value) -> &'a Value {
+            match v["$ref"].as_str() {
+                Some(r) => self.doc.pointer(r.strip_prefix('#').unwrap()).unwrap(),
+                None => v,
+            }
+        }
+
+        /// What `schema`, a Schema Object in the document, reports against `instance`; empty
+        /// when it is valid.
+        fn errors(&self, schema: &Value, instance: &Value) -> String {
+            fn absolute(v: &mut Value) {
+                match v {
+                    Value::Object(m) => {
+                        if let Some(Value::String(r)) = m.get_mut("$ref") {
+                            *r = format!("{}{r}", Doc::URI);
+                        }
+                        m.values_mut().for_each(absolute);
+                    }
+                    Value::Array(a) => a.iter_mut().for_each(absolute),
+                    _ => {}
+                }
+            }
+            let mut schema = schema.clone();
+            absolute(&mut schema);
+            let c = &mut *self.compiled.borrow_mut();
+            c.added += 1;
+            let uri = format!("https://md.test/schema/{}", c.added);
+            c.compiler.add_resource(&uri, schema).unwrap();
+            let at = c.compiler.compile(&uri, &mut c.schemas).unwrap();
+            errors(&c.schemas, at, instance)
+        }
+
+        /// The operation's Parameter Objects, by name.
+        fn parameters(&self, method: &str, path: &str) -> Vec<(&str, &Value)> {
+            self.doc["paths"][path][method.to_ascii_lowercase()]["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    let p = self.deref(p);
+                    (p["name"].as_str().unwrap(), p)
+                })
+                .collect()
+        }
+
+        /// Fails unless the document describes `resp` as an answer to `method target`: every
+        /// parameter of a request answered `200` or `308` is one the operation lists, with a
+        /// value its schema accepts; the status is listed for the operation; the content type
+        /// is listed for that status; every header it requires is sent and matches its schema;
+        /// and the body matches the content's schema.
+        fn check(&self, method: &str, target: &str, resp: &Resp) {
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            let at = format!("{method} {target} -> {}", resp.status);
+            if matches!(resp.status, 200 | 308) {
+                let params = self.parameters(method, path);
+                for pair in query.split('&').filter(|p| !p.is_empty()) {
+                    let (k, v) = pair.split_once('=').unwrap();
+                    let (_, p) = params
+                        .iter()
+                        .find(|(name, _)| *name == k)
+                        .unwrap_or_else(|| panic!("{at}: {k} is not a parameter"));
+                    let errors = self.errors(&p["schema"], &json!(percent_decode(v)));
+                    assert!(errors.is_empty(), "{at}: {k}: {errors}");
+                }
+            }
+            let op = &self.doc["paths"][path][method.to_ascii_lowercase()];
+            let documented = op["responses"]
+                .get(resp.status.to_string())
+                .unwrap_or_else(|| panic!("{at}: the status is not listed"));
+            let documented = self.deref(documented);
+            for (name, header) in documented["headers"].as_object().unwrap() {
+                let header = self.deref(header);
+                let Some(value) = resp.header(name) else {
+                    assert_ne!(header["required"], true, "{at}: {name} is required");
+                    continue;
+                };
+                let value = match header["schema"]["type"].as_str() {
+                    Some("integer") => json!(value.parse::<i64>().unwrap()),
+                    _ => json!(value),
+                };
+                let errors = self.errors(&header["schema"], &value);
+                assert!(errors.is_empty(), "{at}: {name}: {errors}");
+            }
+            let content_type = resp.header("content-type").unwrap();
+            let media = documented["content"]
+                .get(content_type)
+                .unwrap_or_else(|| panic!("{at}: {content_type} is not listed"));
+            let body = if content_type.ends_with("json") {
+                serde_json::from_slice(&resp.body).unwrap()
+            } else {
+                json!(std::str::from_utf8(&resp.body).unwrap())
+            };
+            let errors = self.errors(&media["schema"], &body);
+            assert!(errors.is_empty(), "{at}: {errors}");
+        }
+    }
+
+    /// The test snapshot: the fixture, current for an hour, plus `hyperliquid-xyz` listing
+    /// `xyz:TSLA` for the `builder_dex` examples, and the index rendered from an allowlist of the
+    /// served venues.
+    fn served_snapshot() -> crate::market_data::snapshot::MarketDataSnapshot {
+        use crate::market_data::{
+            snapshot::{
+                ChannelState, ExpectedCode, InstrumentEntry, MarketDataSnapshot, VenueParts,
+            },
+            testing::{self, fixture_parts, route_config, VENUE},
+        };
+        const XYZ: &str = "hyperliquid-xyz";
+        let mut p = fixture_parts();
+        p.host.interval_ns = 3_600_000_000_000;
+        let xyz_channel = p.channels.len() as u16;
+        p.channels.push(ChannelState {
+            code: "edge-hyper-xyz-tob".into(),
+            venue: XYZ.into(),
+            category: "xyz-perps".into(),
+            ..p.channels[0].clone()
+        });
+        let mut key = testing::key(0, 1);
+        key.0 = crate::model::SourceKey::new(7, "HYPERLIQUID".into());
+        key.1 = "xyz-perps".into();
+        p.entries.push(InstrumentEntry {
+            key,
+            venue: XYZ.into(),
+            symbol: "xyz:TSLA".into(),
+            channels: vec![xyz_channel],
+            ..p.entries[0].clone()
+        });
+        p.venues.push(VenueParts {
+            venue: XYZ.into(),
+            codes: vec![ExpectedCode {
+                code: "edge-hyper-xyz-tob".into(),
+                registered: true,
+                channels: Vec::new(),
+            }],
+        });
+        let cfg = route_config();
+        let urls = IndexUrls {
+            links: cfg.links,
+            status: Some("https://status.example".into()),
+            terms: testing::TERMS_URL.into(),
+        };
+        let allow = allow(vec![
+            feed(VENUE, active(), Some(testing::FRESH)),
+            feed(XYZ, active(), Some("xyz:TSLA")),
+        ]);
+        p.index = render_index(&allow, &urls);
+        MarketDataSnapshot::from_parts(p)
+    }
+
+    /// A route's answers, built in process so the server's own (`408`, `429`, `500`) are among
+    /// them, each passed through `finish` as the server does, and checked against the document.
+    #[test]
+    fn every_response_matches_the_document() {
         use crate::{
             market_data::{
-                routes::{route, server_problem, shed_response},
+                routes::{finish, route, server_problem, shed_response},
                 server::{Request, RequestCtx},
                 snapshot::MarketDataSnapshot,
                 testing::{self, AMBIGUOUS, FILLING_VENUE, FRESH, NOT_WARM, RETIRED, VENUE},
             },
             model::now_ns,
         };
-        let doc = document();
-        let schema = |name: &str| json!({ "$ref": format!("#/components/schemas/{name}") });
-
-        let a = allow(vec![feed("hyperliquid", active(), Some("BTC"))]);
-        let i = index(
-            &a,
-            &urls(Some("https://docs.test"), Some("https://status.test")),
-        );
-        conforms(&doc, &schema("Index"), &i, "Index");
+        let doc = Doc::new();
+        let cfg = testing::route_config();
 
         let get = |target: &str| {
             let (path, query) = target.split_once('?').unwrap_or((target, ""));
-            let params: Vec<(String, String)> = query
-                .split('&')
-                .filter(|p| !p.is_empty())
-                .map(|p| {
-                    let (k, v) = p.split_once('=').unwrap_or((p, ""));
-                    (k.to_owned(), v.to_owned())
-                })
-                .collect();
+            let (mut params, mut key_encoded) = (Vec::new(), Vec::new());
+            for pair in query.split('&').filter(|p| !p.is_empty()) {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                key_encoded.push(k.contains('%'));
+                params.push((percent_decode(k), percent_decode(v)));
+            }
             Request {
                 method: "GET".into(),
                 path: path.into(),
-                key_encoded: vec![false; params.len()],
+                key_encoded,
                 params,
                 raw_query: query.into(),
                 ..Request::default()
@@ -551,17 +765,34 @@ mod tests {
         let ctx = |snapshot| RequestCtx {
             snapshot: Arc::new(snapshot),
             now_ns: now_ns(),
-            config: Arc::new(testing::route_config()),
+            config: Arc::new(cfg.clone()),
+        };
+        let resp = |mut r: crate::market_data::server::FtResponse, req: &Request| {
+            finish(&mut r, req, &cfg);
+            let mut headers: Vec<(String, String)> = r
+                .headers
+                .into_iter()
+                .map(|(n, v)| (n.to_owned(), v))
+                .collect();
+            headers.push(("Content-Type".into(), r.content_type.into()));
+            Resp {
+                status: r.status,
+                headers,
+                body: r.body,
+            }
         };
         let mut down = testing::fixture_parts();
         down.host.dz_connected = false;
         let (up, down) = (
-            ctx(testing::fixture()),
+            ctx(served_snapshot()),
             ctx(MarketDataSnapshot::from_parts(down)),
         );
         let q = |rest: &str| format!("/v1/quote?venue={VENUE}&{rest}");
-        let mut responses: Vec<_> = [
+        let mut targets: Vec<String> = vec![
             q(&format!("symbol={FRESH}")),
+            q(&format!("symbol={FRESH}&client=docs")),
+            q("symbol=%42TC"),
+            q("id=1:hl-perps:0:1"),
             q(&format!("symbol={NOT_WARM}")),
             q(&format!("symbol={AMBIGUOUS}")),
             q(&format!("symbol={RETIRED}")),
@@ -569,40 +800,122 @@ mod tests {
             q("symbol=BTC&symbol=BTC"),
             q("symbol=BTC&x=1"),
             q("id=1:x"),
-            q(""),
+            format!("/v1/quote?venue={VENUE}"),
             format!("/v1/quote?venue={FILLING_VENUE}&symbol=X"),
             "/v1/quote?venue=Hyperliquid&symbol=BTC".into(),
             "/v1/quote?venue=nonesuch&symbol=BTC".into(),
             format!("/v1/markets?venue={VENUE}"),
+            format!("/v1/markets?venue={VENUE}&cursor=1:hl-perps:0:1"),
             format!("/v1/markets?venue={VENUE}&cursor=1:hl-perps:0:999999"),
-            "/?x=1".into(),
-        ]
-        .iter()
-        .map(|t| route(&get(t), &up))
-        .collect();
-        responses.push(route(&get(&q(&format!("symbol={FRESH}"))), &down));
-        let cfg = testing::route_config();
-        for kind in ProblemKind::ALL {
-            responses.push(server_problem(kind, &cfg));
+        ];
+        for (_, path, ..) in ROUTES.iter().filter(|r| r.2.is_empty()) {
+            targets.push((*path).into());
+            targets.push(format!("{path}?client=docs"));
+            targets.push(format!("{path}?x=1"));
         }
-        responses.push(shed_response(&cfg));
-
         let mut codes = Vec::new();
-        for r in &responses {
-            let body: Value = serde_json::from_slice(&r.body).unwrap();
-            let name = match (r.content_type, r.status) {
-                ("application/problem+json", _) => "Problem",
-                (_, 200) if body.get("quote").is_some() => "Quote",
-                (_, 200) => "Markets",
-                other => panic!("{other:?}"),
-            };
-            conforms(&doc, &schema(name), &body, name);
-            if let Some(code) = body["code"].as_str() {
-                codes.push(code.to_owned());
+        let mut check = |target: &str, r: Resp| {
+            doc.check("GET", target, &r);
+            if r.header("content-type") == Some("application/problem+json") {
+                codes.push(r.json()["code"].as_str().unwrap().to_owned());
             }
+        };
+        for t in &targets {
+            let req = get(t);
+            check(t, resp(route(&req, &up), &req));
         }
+        let t = q(&format!("symbol={FRESH}"));
+        let req = get(&t);
+        check(&t, resp(route(&req, &down), &req));
+        // What the server answers itself, on any route.
+        for kind in [
+            ProblemKind::BodyNotAllowed,
+            ProblemKind::MalformedRequest,
+            ProblemKind::MethodNotAllowed,
+            ProblemKind::RequestTimeout,
+            ProblemKind::InternalError,
+        ] {
+            check(
+                "/v1/quote",
+                resp(server_problem(kind, &cfg), &Request::default()),
+            );
+        }
+        check("/v1/quote", resp(shed_response(&cfg), &Request::default()));
+        // `unknown-route` is the one answer on a path the document cannot list.
+        let req = get("/nope");
+        let r = resp(route(&req, &up), &req);
+        assert_eq!(r.json()["code"], "unknown-route");
+        doc.check("GET", "/v1/quote", &r);
+        codes.push("unknown-route".into());
+
         for kind in ProblemKind::ALL {
             assert!(codes.iter().any(|c| c == kind.slug()), "{}", kind.slug());
+        }
+    }
+
+    /// Each operation's named examples, `(name, target)`: the parameters carrying an example of
+    /// that name make one request. A required parameter must carry every name its operation uses,
+    /// and each example must match its parameter's schema.
+    fn named_examples(doc: &Doc) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (method, path, ..) in ROUTES {
+            let params = doc.parameters(method, path);
+            let mut names: Vec<&str> = params
+                .iter()
+                .filter_map(|(_, p)| p["examples"].as_object())
+                .flat_map(|e| e.keys().map(String::as_str))
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            let required = params.iter().any(|(_, p)| p["required"] == true);
+            assert!(!required || !names.is_empty(), "{path} has no example");
+            for name in names {
+                let mut query = Vec::new();
+                for (key, p) in &params {
+                    match p["examples"].get(name) {
+                        Some(example) => {
+                            let value = &doc.deref(example)["value"];
+                            let errors = doc.errors(&p["schema"], value);
+                            assert!(errors.is_empty(), "{path} {name} {key}: {errors}");
+                            query.push(format!("{key}={}", value.as_str().unwrap()));
+                        }
+                        None => assert_ne!(p["required"], true, "{path} {name} lacks {key}"),
+                    }
+                }
+                out.push((name.to_owned(), format!("{path}?{}", query.join("&"))));
+            }
+        }
+        out
+    }
+
+    /// Every named example, sent to a server over the test snapshot, is a `200` the document
+    /// describes.
+    #[test]
+    fn named_examples_answer_200_from_a_test_server() {
+        let doc = Doc::new();
+        let examples = named_examples(&doc);
+        // The document's description names the first.
+        for want in [
+            ("native", "/v1/quote?venue=hyperliquid&symbol=BTC"),
+            ("builder_dex", "/v1/markets?venue=hyperliquid-xyz"),
+        ] {
+            assert!(
+                examples
+                    .iter()
+                    .any(|(n, t)| (n.as_str(), t.as_str()) == want),
+                "{examples:?}"
+            );
+        }
+        let addr = crate::market_data::testing::spawn(served_snapshot());
+        for (name, target) in &examples {
+            let r = crate::market_data::testing::request(addr, "GET", target);
+            assert_eq!(
+                r.status,
+                200,
+                "{name}: {target}: {}",
+                String::from_utf8_lossy(&r.body)
+            );
+            doc.check("GET", target, &r);
         }
     }
 

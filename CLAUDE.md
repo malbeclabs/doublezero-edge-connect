@@ -153,7 +153,14 @@ Modules are grouped by role under `src/`:
   allowlist load, never from the catalog.
   ⚠️ `openapi.json` must describe `routes::ROUTES` exactly — paths, each route's parameters (the
   table's third column, plus `client`) and every `ProblemKind` slug — and `selfdesc`'s tests fail
-  on any drift, so a route or parameter change edits the document in the same PR.
+  on any drift, so a route or parameter change edits the document in the same PR. Those tests
+  also validate the document against the OpenAPI 3.1 meta-schema (vendored in
+  `tests/fixtures/openapi-3.1/`), every response the routes give against the document (status,
+  content type, required headers, body, and the parameters of a `200`/`308`), and run each
+  **named example** against a test server, which must answer `200`. Parameter examples that share
+  a name form one request, so a required parameter must carry every example name its operation
+  uses. The validator is `boon`, not `jsonschema`: from 0.48 `jsonschema` turns on `serde_json`'s
+  `float_roundtrip`, so every test build would parse floats unlike the release.
 - **root** — `model` (shared wire types/clocks/snapshots) and `main`.
 - **`integrations/hummingbot/`** — a Python adapter outside the crate, a consumer of PROTOCOL.md like any other. `use_doublezero` replaces a Hummingbot connector class's private `_create_order_book_data_source` when a V2 script is imported, which Hummingbot does before it builds connectors, so that connector's books and trades come from the normalized WebSocket. ⚠️ Only a pair's first book may reach Hummingbot as a `SNAPSHOT`: its tracker replays its last 32 diffs over every later snapshot whatever their update ids (`OrderBookMessage.__lt__` makes the `bisect` return 0), so re-baselines go out as diffs and the hourly REST snapshot is never requested. Because it depends on a private method, `.github/workflows/hummingbot.yml` runs its tests and an end-to-end script in each supported Hummingbot release's image.
 - **`integrations/nautilus/`** — no adapter, only an end-to-end test: `.github/workflows/nautilus.yml` runs each supported NautilusTrader release's stock Python Binance data client against the built bridge's `sinks::binance`, fed by a stub publisher, so a change anywhere on that path is checked against a real consumer.
