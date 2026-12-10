@@ -11,7 +11,42 @@
 //! `(source_ip, group, port)`. The per-publisher map lives in the processors
 //! (`processor::PerPublisher`), which keeps this state machine single-publisher and unit-testable.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+/// Cap on the definitions one publisher's state holds. Definitions arrive on an unauthenticated
+/// wire, so without one a flood of new ids would grow memory without limit; past the cap a new id
+/// is refused and an update to a held one still applies. The largest a real publisher sends one
+/// receiver is a Kalshi sports league channel, measured at 11,488 and designed to about 15,000, so
+/// this leaves over 4x.
+pub const MAX_DEFINITIONS_PER_PUBLISHER: usize = 65_536;
+
+/// Count a definition refused at a cap (`reason`: `publisher_cap` or `catalog_cap`), and log it at
+/// `warn` at most once a minute per reason: a refused definition leaves its instrument unserved, and
+/// a flood must not flood the log.
+pub(crate) fn note_instrument_refused(reason: &'static str) {
+    static LAST: Mutex<Vec<(&'static str, Instant)>> = Mutex::new(Vec::new());
+    crate::metrics::metrics()
+        .instruments_refused
+        .with_label_values(&[reason])
+        .inc();
+    let now = Instant::now();
+    let mut last = crate::model::lock(&LAST);
+    match last.iter_mut().find(|(r, _)| *r == reason) {
+        Some((_, at)) if now.duration_since(*at) < Duration::from_secs(60) => return,
+        Some((_, at)) => *at = now,
+        None => last.push((reason, now)),
+    }
+    drop(last);
+    tracing::warn!(
+        reason,
+        "refused a new instrument definition at a cap; that instrument is not served (further \
+         refusals counted on dz_instruments_refused_total, logged at most once a minute)"
+    );
+}
 
 /// The two fields the reference-data state machine needs from any protocol's instrument
 /// definition: its numeric key, and the manifest sequence it was published under. The processors
@@ -82,6 +117,12 @@ impl<D: InstrumentDef> RefDataState<D> {
 
     pub fn on_instrument_definition(&mut self, def: D) {
         if self.valid && def.manifest_seq() == self.latest_seq {
+            if self.defs.len() >= MAX_DEFINITIONS_PER_PUBLISHER
+                && !self.defs.contains_key(&def.id())
+            {
+                note_instrument_refused("publisher_cap");
+                return;
+            }
             self.defs.insert(def.id(), def);
         }
     }
@@ -151,6 +192,27 @@ mod tests {
         assert!(s.ready());
         s.on_datagram(1);
         assert!(!s.valid);
+    }
+
+    /// Past the cap a new id is refused and a held one still updates.
+    #[test]
+    fn definitions_past_the_cap_are_refused() {
+        let mut s = RefDataState::new();
+        s.on_manifest(true, 1, u32::MAX);
+        for id in 0..MAX_DEFINITIONS_PER_PUBLISHER as u32 {
+            s.on_instrument_definition(defn(id, 1));
+        }
+        s.on_instrument_definition(defn(u32::MAX, 1));
+        assert_eq!(s.defs.len(), MAX_DEFINITIONS_PER_PUBLISHER);
+        assert!(s.definition(u32::MAX).is_none(), "a new id past the cap");
+        let mut update = defn(7, 1);
+        update.price_exponent = -6;
+        s.on_instrument_definition(update);
+        assert_eq!(
+            s.definition(7).unwrap().price_exponent,
+            -6,
+            "a held id updates"
+        );
     }
 
     #[test]

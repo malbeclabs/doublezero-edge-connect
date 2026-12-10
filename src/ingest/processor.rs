@@ -275,6 +275,17 @@ impl<D: InstrumentDef> PerPublisher<D> {
     }
 }
 
+/// Cap on the shared instrument catalog's entries. Each publisher's definitions are capped
+/// ([`crate::ingest::subscriber::MAX_DEFINITIONS_PER_PUBLISHER`]), but the catalog is shared by
+/// every publisher of every feed and entries leave it only on a purge, so a flood under many
+/// forged publisher addresses would still grow it, and every market-data build walks it whole
+/// under its mutex. Past the cap a new entry is refused and a held one still updates; a genuinely
+/// new instrument then waits for a purge or a restart, which `dz_instruments_refused_total` shows.
+/// The largest real catalog is a host on the Kalshi sports group, about 100,000 markets in
+/// November 2026, so this leaves about 5x. A market-data build over a catalog this size takes about
+/// 2.6 s (`build_100k_timing` at the cap), against about 0.35 s at 100,000.
+pub(crate) const MAX_CATALOG_ENTRIES: usize = 524_288;
+
 /// Insert or replace an instrument definition in the shared snapshot, warning if an existing
 /// entry for the same `(venue, category, channel, instrument_id)` carries different exponents.
 /// When one universe is served by multiple feeds sharing a channel/instrument id (e.g. Hyperliquid
@@ -295,6 +306,11 @@ fn upsert_instrument(instruments: &crate::model::InstrumentSnapshot, inst: &Norm
         inst.instrument_id,
     );
     let mut map = crate::model::lock(instruments);
+    if map.len() >= MAX_CATALOG_ENTRIES && !map.contains_key(&key) {
+        drop(map);
+        crate::ingest::subscriber::note_instrument_refused("catalog_cap");
+        return;
+    }
     let symbol_verdict = match map.get(&key) {
         Some(prev) if prev.symbol == inst.symbol => prev.symbol_verdict,
         _ => {
@@ -6932,6 +6948,70 @@ mod tests {
             vec![0, 1],
             "order must be stable across datagrams"
         );
+    }
+
+    /// At the cap the catalog refuses a new entry and still updates a held one.
+    #[test]
+    fn the_catalog_refuses_a_new_entry_at_its_cap() {
+        let instruments: crate::model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        let inst = |id: u32| NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
+            tick_size: 0,
+            asset_class: 0,
+            venue: "CatalogCap".into(),
+            source_name: "CatalogCap".into(),
+            source_id: 0,
+            symbol: "BTC".into(),
+            channel: 0,
+            instrument_id: id,
+            category: "default".into(),
+            price_exponent: -2,
+            qty_exponent: -4,
+        };
+        {
+            let template = inst(0);
+            let mut map = instruments.lock().unwrap();
+            for id in 0..super::MAX_CATALOG_ENTRIES as u32 {
+                map.insert(
+                    (
+                        crate::model::SourceKey::of(&template),
+                        template.category.clone(),
+                        0,
+                        id,
+                    ),
+                    inst(id),
+                );
+            }
+        }
+        let refused = || {
+            metrics()
+                .instruments_refused
+                .with_label_values(&["catalog_cap"])
+                .get()
+        };
+        let before = refused();
+        upsert_instrument(&instruments, &inst(u32::MAX));
+        assert_eq!(
+            instruments.lock().unwrap().len(),
+            super::MAX_CATALOG_ENTRIES
+        );
+        assert_eq!(refused(), before + 1);
+        upsert_instrument(
+            &instruments,
+            &NormalizedInstrument {
+                price_exponent: -6,
+                ..inst(7)
+            },
+        );
+        let map = instruments.lock().unwrap();
+        let template = inst(7);
+        let held = &map[&(
+            crate::model::SourceKey::of(&template),
+            template.category.clone(),
+            0,
+            7,
+        )];
+        assert_eq!(held.price_exponent, -6, "a held entry still updates");
     }
 
     /// `upsert_instrument` is idempotent for matching exponents and last-writer-wins for
