@@ -164,11 +164,16 @@ mod tests {
         }
     }
 
+    fn active() -> FeedStatus {
+        FeedStatus::Active {
+            quote_currency: "USDC".into(),
+        }
+    }
+
     fn feed(venue: &str, status: FeedStatus, example: Option<&str>) -> AllowedFeed {
         AllowedFeed {
             code: "edge-x".into(),
             venue: venue.into(),
-            quote_currency: Some("USDC".into()),
             threshold_ms: 5_000,
             retry_after_s: 5,
             asset_class: None,
@@ -216,10 +221,16 @@ mod tests {
     #[test]
     fn index_lists_served_venues_once_in_allowlist_order() {
         let a = allow(vec![
-            feed("hyperliquid", FeedStatus::Active, None),
+            feed("hyperliquid", active(), None),
             feed("old", retired(), Some("X")),
-            feed("hyperliquid-xyz", FeedStatus::Halted, None),
-            feed("hyperliquid", FeedStatus::Active, Some("BTC")),
+            feed(
+                "hyperliquid-xyz",
+                FeedStatus::Halted {
+                    quote_currency: "USDC".into(),
+                },
+                None,
+            ),
+            feed("hyperliquid", active(), Some("BTC")),
         ]);
         let i = index(&a, &urls(None, None));
         let venues = i["venues"].as_array().unwrap();
@@ -243,7 +254,7 @@ mod tests {
 
     #[test]
     fn index_example_is_a_canonical_quote_url() {
-        let a = allow(vec![feed("v", FeedStatus::Active, Some("xyz:TSLA/B"))]);
+        let a = allow(vec![feed("v", active(), Some("xyz:TSLA/B"))]);
         assert_eq!(
             index(&a, &urls(None, None))["venues"][0]["example_quote"],
             "https://api.test/v1/quote?venue=v&symbol=xyz:TSLA/B"
@@ -511,7 +522,7 @@ mod tests {
         let doc = document();
         let schema = |name: &str| json!({ "$ref": format!("#/components/schemas/{name}") });
 
-        let a = allow(vec![feed("hyperliquid", FeedStatus::Active, Some("BTC"))]);
+        let a = allow(vec![feed("hyperliquid", active(), Some("BTC"))]);
         let i = index(
             &a,
             &urls(Some("https://docs.test"), Some("https://status.test")),

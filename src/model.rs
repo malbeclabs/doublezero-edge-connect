@@ -846,7 +846,7 @@ impl BookAccumulator {
                     .inc();
                 tracing::warn!(
                     venue = %b.venue,
-                    symbol = %b.symbol,
+                    symbol = ?b.symbol,
                     channel = b.channel,
                     instrument_id = b.instrument_id,
                     pending = self.pending.len(),

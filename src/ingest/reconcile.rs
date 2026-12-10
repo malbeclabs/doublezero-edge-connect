@@ -261,6 +261,10 @@ pub struct ReconcilerConfig {
     /// Where each tick's verdict on this host's own DoubleZero connection is published, when
     /// something reads it. Today the outcome is otherwise only logged and reported in diagnostics.
     pub host_link: Option<HostLink>,
+    /// Whether to run `doublezero latency --json`. Off under the market-data profile: the probe
+    /// reaches the DoubleZero Ledger, which those hosts cannot, so every try only logged a refused
+    /// connection. `doublezero status`, which readiness reads, runs either way.
+    pub latency_probe: bool,
 }
 
 /// The activation target computed from the current subscriptions.
@@ -516,9 +520,7 @@ impl Reconciler {
         // every device, and what it reports (a nearer device than the one this host chose) moves
         // with network topology, not with a 30s tick. First tick always probes, so `diagnose` has
         // an answer promptly after start.
-        let probe_latency = self
-            .last_latency_probe
-            .is_none_or(|at| at.elapsed() >= LATENCY_PROBE_INTERVAL);
+        let probe_latency = latency_probe_due(self.cfg.latency_probe, self.last_latency_probe);
         if probe_latency {
             self.last_latency_probe = Some(Instant::now());
         }
@@ -1304,6 +1306,12 @@ fn session_up(sessions: &[subscriptions::Session]) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// Whether this tick runs `doublezero latency`: never when the probe is off, else on the first tick
+/// and then once per [`LATENCY_PROBE_INTERVAL`].
+fn latency_probe_due(enabled: bool, last: Option<Instant>) -> bool {
+    enabled && last.is_none_or(|at| at.elapsed() >= LATENCY_PROBE_INTERVAL)
 }
 
 /// Publish one tick's `doublezero status` outcome into `link`. A successful read stamps its time
@@ -2957,6 +2965,7 @@ mod tests {
             diagnostics: Default::default(),
             channel_board: None,
             host_link: None,
+            latency_probe: true,
         })
     }
 
@@ -3477,6 +3486,18 @@ mod tests {
             market_data_codes: vec!["edge-hyper-hl-tob".into()],
             ..Polled::default()
         }
+    }
+
+    #[test]
+    fn latency_probe_due_follows_the_switch_and_the_interval() {
+        assert!(latency_probe_due(true, None));
+        assert!(!latency_probe_due(true, Some(Instant::now())));
+        let long_ago = Instant::now().checked_sub(LATENCY_PROBE_INTERVAL);
+        if let Some(at) = long_ago {
+            assert!(latency_probe_due(true, Some(at)));
+            assert!(!latency_probe_due(false, Some(at)));
+        }
+        assert!(!latency_probe_due(false, None));
     }
 
     #[test]

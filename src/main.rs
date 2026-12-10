@@ -1289,6 +1289,7 @@ async fn main() -> Result<()> {
         diagnostics,
         channel_board: channel_board.clone(),
         host_link: host_link.clone(),
+        latency_probe: profile::active() != profile::Profile::MarketData,
     });
 
     // The market-data builder and server, started here rather than by the reconciler so `/readyz`

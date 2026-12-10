@@ -71,16 +71,25 @@ pub const DEFAULT_RETRY_AFTER_S: u32 = 5;
 /// The longest venue id accepted.
 pub const MAX_VENUE_ID_LEN: usize = 32;
 
-/// What the allowlist says about a feed.
+/// The longest quote currency accepted.
+pub const MAX_QUOTE_CURRENCY_LEN: usize = 16;
+
+/// What the allowlist says about a feed. Every served status carries its quote currency, since
+/// the wire's legs are not one and nothing on the feed can be served without it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedStatus {
-    Active,
+    Active {
+        quote_currency: Arc<str>,
+    },
     /// Served normally; `date` is when it stops, shown to callers.
     Retiring {
         date: Arc<str>,
+        quote_currency: Arc<str>,
     },
     /// Set by an operator: served with the last values, marked halted.
-    Halted,
+    Halted {
+        quote_currency: Arc<str>,
+    },
     /// No longer served. Its instruments answer as retired, with this reason and date.
     Retired {
         reason: Arc<str>,
@@ -99,6 +108,16 @@ impl FeedStatus {
     pub fn is_retired(&self) -> bool {
         matches!(self, FeedStatus::Retired { .. })
     }
+
+    /// `None` exactly when the feed is retired.
+    pub fn quote_currency(&self) -> Option<&Arc<str>> {
+        match self {
+            FeedStatus::Active { quote_currency }
+            | FeedStatus::Retiring { quote_currency, .. }
+            | FeedStatus::Halted { quote_currency } => Some(quote_currency),
+            FeedStatus::Retired { .. } => None,
+        }
+    }
 }
 
 /// One validated allowlist entry.
@@ -108,7 +127,6 @@ pub struct AllowedFeed {
     pub code: Arc<str>,
     /// The caller-facing venue id.
     pub venue: Arc<str>,
-    pub quote_currency: Option<Arc<str>>,
     /// Freshness threshold. `0` only on a retired entry that does not state one.
     pub threshold_ms: u32,
     pub retry_after_s: u32,
@@ -165,6 +183,11 @@ pub enum AllowlistError {
     BadExampleSymbol {
         code: String,
         symbol: String,
+    },
+    /// A `quote_currency` not of the form `[A-Z0-9]{1,16}`.
+    BadQuoteCurrency {
+        code: String,
+        currency: String,
     },
     MissingField {
         code: String,
@@ -236,6 +259,11 @@ impl fmt::Display for AllowlistError {
                 f,
                 "allowlist entry {code:?} has example_symbol {symbol:?}: it must be 1 to 128 \
                  characters of letters, digits and ._~:/-"
+            ),
+            Self::BadQuoteCurrency { code, currency } => write!(
+                f,
+                "allowlist entry {code:?} has quote_currency {currency:?}; expected 1 to \
+                 {MAX_QUOTE_CURRENCY_LEN} characters of [A-Z0-9]"
             ),
             Self::BadVenueId(v) => write!(
                 f,
@@ -370,8 +398,8 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
     let doc: FileDoc = serde_json::from_slice(bytes).map_err(AllowlistError::Parse)?;
 
     let mut feeds = Vec::with_capacity(doc.feeds.len());
-    // Registry scope -> the venue id, status, quote currency and code of the first entry on it.
-    type First = (Arc<str>, FeedStatus, Option<Arc<str>>, String);
+    // Registry scope -> the venue id, status and code of the first entry on it.
+    type First = (Arc<str>, FeedStatus, String);
     let mut scopes: HashMap<Scope, First> = HashMap::new();
     // Venue id -> per scope named by it, its resolved Source ID and the first entry's code.
     let mut engines: HashMap<Arc<str>, Vec<(Option<u16>, String)>> = HashMap::new();
@@ -421,30 +449,25 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
                         ids: (first_id.to_string(), id),
                     });
                 }
-                Some((_, first_state, _, first)) if *first_state != state => {
-                    return Err(AllowlistError::MixedScopeStatus {
-                        codes: (first.clone(), code),
-                    });
-                }
                 // Otherwise file order would decide the currency the scope is served with.
-                Some((_, _, currency, first))
-                    if !state.is_retired() && *currency != allowed.quote_currency =>
+                Some((_, first_state, first))
+                    if matches!(
+                        (first_state.quote_currency(), state.quote_currency()),
+                        (Some(a), Some(b)) if a != b
+                    ) =>
                 {
                     return Err(AllowlistError::MixedScopeCurrency {
                         codes: (first.clone(), code),
                     });
                 }
+                Some((_, first_state, first)) if *first_state != state => {
+                    return Err(AllowlistError::MixedScopeStatus {
+                        codes: (first.clone(), code),
+                    });
+                }
                 Some(_) => {}
                 None => {
-                    scopes.insert(
-                        scope,
-                        (
-                            venue.clone(),
-                            state,
-                            allowed.quote_currency.clone(),
-                            code.clone(),
-                        ),
-                    );
+                    scopes.insert(scope, (venue.clone(), state, code.clone()));
                     let engine = engine_id(row);
                     let named = engines.entry(venue.clone()).or_default();
                     // Checked against every scope already under the id, so order cannot matter.
@@ -511,19 +534,37 @@ fn entry(
             Some(0) => return Err(AllowlistError::ZeroThreshold(code)),
             Some(_) => {}
         }
-        // The wire's legs are not a quote currency, so without one nothing on the scope is served.
-        if e.quote_currency.is_none() {
-            return Err(missing("quote_currency"));
-        }
     }
+    if let Some(currency) = e
+        .quote_currency
+        .as_ref()
+        .filter(|c| !valid_quote_currency(c))
+    {
+        return Err(AllowlistError::BadQuoteCurrency {
+            code: code.clone(),
+            currency: currency.clone(),
+        });
+    }
+    // Checked only where the status needs it, so a retired entry may still omit it.
+    let served_currency = || -> Result<Arc<str>, AllowlistError> {
+        Ok(e.quote_currency
+            .as_deref()
+            .ok_or_else(|| missing("quote_currency"))?
+            .into())
+    };
 
     let status = match e.status {
         FileStatus::Active | FileStatus::Halted if e.date.is_some() => {
             return Err(not_allowed("date"));
         }
-        FileStatus::Active => FeedStatus::Active,
-        FileStatus::Halted => FeedStatus::Halted,
+        FileStatus::Active => FeedStatus::Active {
+            quote_currency: served_currency()?,
+        },
+        FileStatus::Halted => FeedStatus::Halted {
+            quote_currency: served_currency()?,
+        },
         FileStatus::Retiring => FeedStatus::Retiring {
+            quote_currency: served_currency()?,
             date: dated(e.date)?,
         },
         FileStatus::Retired => {
@@ -590,7 +631,6 @@ fn entry(
     Ok(AllowedFeed {
         code: code.as_str().into(),
         venue,
-        quote_currency: e.quote_currency.map(Arc::from),
         threshold_ms: e.threshold_ms.unwrap_or(0),
         retry_after_s: e.retry_after_s.unwrap_or(DEFAULT_RETRY_AFTER_S),
         asset_class: e.asset_class.map(Arc::from),
@@ -630,6 +670,13 @@ fn engine_id(row: &Feed) -> Option<u16> {
 }
 
 /// Lowercase `[a-z0-9-]`, 1 to [`MAX_VENUE_ID_LEN`] characters.
+fn valid_quote_currency(c: &str) -> bool {
+    !c.is_empty()
+        && c.len() <= MAX_QUOTE_CURRENCY_LEN
+        && c.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
 fn valid_venue_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_VENUE_ID_LEN
@@ -703,20 +750,28 @@ mod tests {
         assert_eq!(a.feeds.len(), 4);
         let tob = a.by_code("edge-hyper-hl-tob").unwrap();
         assert_eq!(&*tob.venue, "hyperliquid");
-        assert_eq!(tob.quote_currency.as_deref(), Some("USDC"));
         assert_eq!(tob.threshold_ms, 5000);
         assert_eq!(tob.example_symbol.as_deref(), Some("BTC"));
         assert_eq!(tob.asset_class, None);
-        assert_eq!(tob.status, FeedStatus::Active);
+        let usdc = || Arc::from("USDC");
+        assert_eq!(
+            tob.status,
+            FeedStatus::Active {
+                quote_currency: usdc()
+            }
+        );
         assert_eq!(
             a.by_code("edge-hyper-hl-mbo").unwrap().status,
-            FeedStatus::Active
+            FeedStatus::Active {
+                quote_currency: usdc()
+            }
         );
         let xyz = a.by_code("edge-hyper-xyz-tob").unwrap();
         assert_eq!(
             xyz.status,
             FeedStatus::Retiring {
-                date: "2026-12-15".into()
+                date: "2026-12-15".into(),
+                quote_currency: usdc()
             }
         );
         let gone = a.by_code("edge-example-tob").unwrap();
@@ -935,7 +990,9 @@ mod tests {
               "status": "halted" } ] }"#);
         assert_eq!(
             a.by_code("edge-phoenix-tob").unwrap().status,
-            FeedStatus::Halted
+            FeedStatus::Halted {
+                quote_currency: "USDC".into()
+            }
         );
     }
 
@@ -1239,6 +1296,33 @@ mod tests {
                     }
                 ),
                 "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quote_currency_must_be_1_to_16_capitals_or_digits() {
+        let doc = |currency: &str| {
+            format!(
+                r#"{{ "version": 1, "feeds": [
+                    {{ "code": "edge-phoenix-tob", "venue": "phoenix", "threshold_ms": 2000,
+                       "status": "active", "quote_currency": "{currency}" }} ] }}"#
+            )
+        };
+        for good in ["USDC", "USD", "X", "ABCDEFGHIJKLMNOP", "1INCH"] {
+            ok(&doc(good));
+        }
+        for bad in [
+            "",
+            "usdc",
+            "USD C",
+            "USD-C",
+            "ABCDEFGHIJKLMNOPQ",
+            "US\\u0000",
+        ] {
+            assert!(
+                matches!(err(&doc(bad)), AllowlistError::BadQuoteCurrency { .. }),
+                "{bad:?}"
             );
         }
     }

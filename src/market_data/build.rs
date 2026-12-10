@@ -384,7 +384,7 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
                     threshold_ms: f.threshold_ms,
                     warm,
                     list_complete: cells.iter().any(|v| v.list_complete),
-                    halted: f.status == FeedStatus::Halted,
+                    halted: matches!(f.status, FeedStatus::Halted { .. }),
                     retry_after_s: f.retry_after_s,
                 };
                 if state.is_live(now_ns) {
@@ -465,20 +465,12 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
         .iter()
         .filter(|i| i.symbol_verdict.is_clean() && admitted(i))
     {
-        let Some(f) = allow.feeds.iter().find(|f| {
-            !f.status.is_retired()
-                && f.registry_scope
-                    .is_some_and(|(v, cat)| v == &*inst.venue && cat == &*inst.category)
+        let Some((f, quote_currency)) = allow.feeds.iter().find_map(|f| {
+            let currency = f.status.quote_currency()?;
+            f.registry_scope
+                .is_some_and(|(v, cat)| v == &*inst.venue && cat == &*inst.category)
+                .then(|| (f, currency.clone()))
         }) else {
-            continue;
-        };
-        // `allowlist::parse` refuses a served entry without one.
-        let Some(quote_currency) = f.quote_currency.clone() else {
-            debug_assert!(
-                false,
-                "served allowlist entry {} has no quote_currency",
-                f.code
-            );
             continue;
         };
         let key = key_of(inst);
@@ -531,7 +523,7 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
             quote_source_ts_ns,
             channels: carrying,
             retiring: match &f.status {
-                FeedStatus::Retiring { date } => Some(date.clone()),
+                FeedStatus::Retiring { date, .. } => Some(date.clone()),
                 _ => None,
             },
             asset_class: f.asset_class.clone(),
