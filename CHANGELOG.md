@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old way. PROTOCOL.md records the same note beside the deprecation.
 
 ### Security
+- **The image workflows build without a write token.** The Dockerfile ran in the job that pushed
+  to GHCR with `packages: write`. A read-only job now builds each variant, and a separate job
+  pushes it after checking the commit is on `main`. Image names and tags are unchanged, and only a
+  commit still at `main`'s head moves the moving tags. mainnet-beta publishing is paused for now
+  (`:mainnet-beta`, `:latest` and `:mainnet-beta-X.Y.Z` stay where they are).
 - **`pin-project-lite 0.2.17 -> 0.2.19`: 0.2.17 was yanked.** Lockfile only. `cargo-deny` is a required check and refuses a yanked crate.
 - **Seven RustSec advisories against the lockfile cleared, each at its minimum patched version.**
   `rustls 0.23.45 -> 0.23.46` (RUSTSEC-2026-0346/0347/0348/0349), `rustls-webpki 0.103.15 ->
@@ -47,6 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocked every unrelated pull request until now.
 
 ### Fixed
+- **The image builds again.** Since the `market_data_load` test target was declared in
+  `Cargo.toml`, `cargo` refused the manifest inside the Docker build, which does not copy `tests/`.
 - **The Binance-compatible sink's `/spot` served nothing.** It served Source ID 8, the spot feed over SBE, which has been shut down since 2026-10-20. It now serves Source ID 10, spot read through Binance's JSON interface (`edge-binance-spotp-tob`), which also replaces the retired row in the built-in feed registry. spotp's quotes carry no venue timestamp, so the sink's `E`/`T` fall back to the time the bridge received a message rather than the time it was rendered (malbeclabs/infra#4075).
 - **A book batch the WebSocket sink's shared serializer dropped left every client's `book` and `order_book` wrong until the producer next re-baselined the market.** The serializer only counted the loss, and no client's own queue reported it, so clients kept applying deltas to a stale book. Each loss now gets every book client the paced `clear`-led repair its own lag would, with book batches withheld until it goes out, and a repair the pace holds is sent when the pace lapses instead of on the client's next frame or heartbeat (malbeclabs/infra#4092).
 - **Native quote bodies could print a wrong last digit for prices or sizes past ~15 significant digits**, because they rendered from `f64`. They now render from the wire integers, except book-sourced quotes.

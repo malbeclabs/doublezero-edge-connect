@@ -60,12 +60,17 @@ matching `doublezero` base image:
 
 | Environment | Image | Moving tag |
 |---|---|---|
-| mainnet-beta | `ghcr.io/malbeclabs/doublezero-edge-connect` | `:mainnet-beta` (= `:latest`) |
+| mainnet-beta | `ghcr.io/malbeclabs/doublezero-edge-connect` | `:mainnet-beta` (= `:latest`), paused |
 | testnet | `ghcr.io/malbeclabs/doublezero-edge-connect` | `:testnet` |
 | devnet (private) | `ghcr.io/malbeclabs/doublezero-edge-connect-devnet` | `:latest` |
 
 Versioned releases additionally publish pinned `:<env>-X.Y.Z` tags; every build also gets
 a `:sha-<commit>` tag for precise pinning.
+
+mainnet-beta image updates are paused: `:mainnet-beta` and `:latest` stay on the 2026-11-24
+image until image pushes use a main-only credential and the release model is settled.
+
+If an image publish fails, re-run all jobs: the push job refuses an archive from an earlier attempt.
 
 The testnet image replaces the base's `doublezero` client with the latest one in the
 `doublezero-testnet` Cloudsmith repo at build time, because the `doublezero:testnet` base is not
