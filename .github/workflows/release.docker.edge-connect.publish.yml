@@ -34,9 +34,6 @@ jobs:
       version: ${{ inputs.version }}
       ref: ${{ github.sha }}
 
-  # Re-run all jobs, not failed jobs: re-running only this job reuses the earlier
-  # attempt's archive, and if a newer build of this commit has been pushed since,
-  # it moves the tags back to that older image.
   push:
     needs: build
     # Only main publishes, whichever workflow called us.
@@ -78,6 +75,18 @@ jobs:
               echo "::notice::main has moved past $GITHUB_SHA; its moving tags are left to main's own publish" ;;
             *) echo "::error::$GITHUB_SHA is not an ancestor of main ($status)"; exit 1 ;;
           esac
+
+      # "Re-run failed jobs" reuses an earlier attempt's archive, which can be older
+      # than a build of this commit pushed since, and would move the tags back to it.
+      - name: Check the archive is from this attempt
+        shell: bash
+        env:
+          ARTIFACT: ${{ needs.build.outputs.artifact }}
+          VARIANT: ${{ inputs.env }}
+        run: |
+          if [ "$ARTIFACT" != "edge-connect-image-${VARIANT}-${GITHUB_RUN_ATTEMPT}" ]; then
+            echo "::error::$ARTIFACT is from an earlier run attempt; re-run all jobs, not failed jobs"; exit 1
+          fi
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
