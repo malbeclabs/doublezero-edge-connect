@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocked every unrelated pull request until now.
 
 ### Fixed
+- **The market-data API judges each channel by what its publishers currently list.** It used to judge over every instrument definition it had ever received. One entry a publisher no longer listed, or a definition no publisher sent, could hold a market-by-price channel cold or make a real symbol answer `409` until restart. An instance on a channel id the row does not publish could hold a venue's lists incomplete, and a channel could read warm on a dead publisher's state or on a manifest announcing zero instruments. Now only a channel's live publishers count, or the most recently live one when none is. A manifest announcing zero instruments completes only a channel the registry lists for a per-channel row. An instrument on a channel no publisher has finished listing still answers `not-warm`.
 - **Log lines escape venue-supplied symbols.** A symbol holding a line break or control character could split or garble a warning.
 - **The image builds again.** Since the `market_data_load` test target was declared in
   `Cargo.toml`, `cargo` refused the manifest inside the Docker build, which does not copy `tests/`.

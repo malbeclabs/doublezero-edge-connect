@@ -154,6 +154,23 @@ Modules are grouped by role under `src/`:
   ⚠️ `openapi.json` must describe `routes::ROUTES` exactly — paths, each route's parameters (the
   table's third column, plus `client`) and every `ProblemKind` slug — and `selfdesc`'s tests fail
   on any drift, so a route or parameter change edits the document in the same PR.
+  ⚠️ **The builder (`build::assemble`) serves only what a channel's *listing instances* list.**
+  Each `channel_state::InstanceCell` carries the ids of its completed manifest (`listed`, frozen at
+  completion, cleared by a reset or a newer manifest). A channel's listing instances are its live
+  ones, or, with none live, its most recently live one (on a flat row only while the whole row is
+  silent: a channel that goes quiet while its siblings stream is no longer sent, or was named once
+  by a forged datagram). Warmth, `list_complete`, the market-by-price baselined check, which
+  catalog entries are served and so which count toward a `409`, all come from those alone, because
+  the catalog only inserts and every definition is unauthenticated: judged over the whole catalog,
+  one stale or forged entry held a channel cold or a real symbol ambiguous until restart. A forged
+  instance still counts while it is live, which the unauthenticated wire cannot rule out. A
+  channel no instance has completed is warming up: its entries are not served but answer
+  `not-warm` with the channel's `Retry-After` (`snapshot::ColdEntry`). A zero-count manifest
+  completes only a **derived** row's published channel: Kalshi announces zero for a league out of
+  season (and the processors force `Valid=1`), while a flat row declares no channel ids, so a zero
+  there proves nothing and would let a cold host answer a cacheable `404`. A derived row ignores
+  instances outside its published channels; a flat row ignores a channel none of whose listing
+  instances completed once nothing on it is live.
 - **root** — `model` (shared wire types/clocks/snapshots) and `main`.
 - **`integrations/hummingbot/`** — a Python adapter outside the crate, a consumer of PROTOCOL.md like any other. `use_doublezero` replaces a Hummingbot connector class's private `_create_order_book_data_source` when a V2 script is imported, which Hummingbot does before it builds connectors, so that connector's books and trades come from the normalized WebSocket. ⚠️ Only a pair's first book may reach Hummingbot as a `SNAPSHOT`: its tracker replays its last 32 diffs over every later snapshot whatever their update ids (`OrderBookMessage.__lt__` makes the `bisect` return 0), so re-baselines go out as diffs and the hourly REST snapshot is never requested. Because it depends on a private method, `.github/workflows/hummingbot.yml` runs its tests and an end-to-end script in each supported Hummingbot release's image.
 - **`integrations/nautilus/`** — no adapter, only an end-to-end test: `.github/workflows/nautilus.yml` runs each supported NautilusTrader release's stock Python Binance data client against the built bridge's `sinks::binance`, fed by a stub publisher, so a change anywhere on that path is checked against a real consumer.

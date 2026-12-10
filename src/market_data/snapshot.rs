@@ -94,9 +94,11 @@ pub struct ChannelState {
     /// Some instance's receiver is up.
     pub receiver_up: bool,
     pub threshold_ms: u32,
-    /// Some instance has a complete list (and books, where the kind has them). Cleared only by a
-    /// reset, so a channel whose publishers fall silent keeps serving its last values as stale.
+    /// Some listing instance (a live one, or the most recently live when none is) has a complete
+    /// list (and books, where the kind has them), so a channel whose publishers fall silent keeps
+    /// serving its last values as stale. See `build::assemble`.
     pub warm: bool,
+    /// Some listing instance has a complete list.
     pub list_complete: bool,
     /// The allowlist says halted. Operator-set only: a publisher's `EndOfSession` is what it sends
     /// on shutdown while its peers stay live, so it is not taken as a halt.
@@ -198,6 +200,17 @@ impl ExpectedCode {
     }
 }
 
+/// A catalog entry on a channel whose list no instance has completed yet. Not served and not
+/// counted toward ambiguity, but a lookup of it answers as not warm, with its channel's
+/// `Retry-After`, as a cold served entry would.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColdEntry {
+    pub venue: Arc<str>,
+    pub symbol: Arc<str>,
+    pub key: BookKey,
+    pub retry_after_s: u32,
+}
+
 /// What a builder hands [`MarketDataSnapshot::from_parts`]: plain lists, in any order.
 #[derive(Debug, Clone)]
 pub struct SnapshotParts {
@@ -214,6 +227,7 @@ pub struct SnapshotParts {
     /// than `UnknownVenue` while its lists fill. A venue an entry names but this omits is served
     /// with its lists never complete.
     pub venues: Vec<VenueParts>,
+    pub cold: Vec<ColdEntry>,
 }
 
 #[derive(Debug, Default)]
@@ -223,6 +237,8 @@ struct VenueIndex {
     by_name: Vec<EntryId>,
     sources: Vec<SourceKey>,
     lists_complete: bool,
+    /// [`ColdEntry`]s by symbol, the least `Retry-After` of those sharing one.
+    cold: HashMap<Arc<str>, u32>,
 }
 
 /// One build's view of everything the market-data routes serve.
@@ -241,6 +257,8 @@ pub struct MarketDataSnapshot {
     by_key: HashMap<BookKey, EntryId>,
     venues: BTreeMap<Arc<str>, VenueIndex>,
     retired: Vec<Retired>,
+    /// [`ColdEntry`]s by identity: their venue and `Retry-After`.
+    cold_by_key: HashMap<BookKey, (Arc<str>, u32)>,
 }
 
 impl MarketDataSnapshot {
@@ -299,6 +317,17 @@ impl MarketDataSnapshot {
         let mut retired = parts.retired;
         retired.sort_by(|a, b| (&a.venue, &a.code).cmp(&(&b.venue, &b.code)));
 
+        let mut cold_by_key = HashMap::with_capacity(parts.cold.len());
+        for e in parts.cold {
+            if by_key.contains_key(&e.key) {
+                continue;
+            }
+            let v = venues.entry(e.venue.clone()).or_default();
+            let r = v.cold.entry(e.symbol).or_insert(e.retry_after_s);
+            *r = (*r).min(e.retry_after_s);
+            cold_by_key.insert(e.key, (e.venue, e.retry_after_s));
+        }
+
         Self {
             seq: parts.seq,
             built_at_ns: parts.built_at_ns,
@@ -309,6 +338,7 @@ impl MarketDataSnapshot {
             by_key,
             venues,
             retired,
+            cold_by_key,
         }
     }
 
@@ -350,7 +380,10 @@ impl MarketDataSnapshot {
             Some(ids) if !ids.is_empty() => {
                 Lookup::Ambiguous(ids.iter().map(|&id| self.entry(id)).collect())
             }
-            _ => Self::not_served(v, listing),
+            _ => match v.cold.get(symbol) {
+                Some(&retry_after_s) => Lookup::NotWarm { retry_after_s },
+                None => Self::not_served(v, listing),
+            },
         }
     }
 
@@ -362,6 +395,11 @@ impl MarketDataSnapshot {
     pub fn lookup_key(&self, venue: &str, key: &BookKey) -> Lookup<'_> {
         if let Some(e) = self.by_key(key).filter(|e| &*e.venue == venue) {
             return self.found_or_cold(e);
+        }
+        if let Some((_, retry_after_s)) = self.cold_by_key.get(key).filter(|(v, _)| &**v == venue) {
+            return Lookup::NotWarm {
+                retry_after_s: *retry_after_s,
+            };
         }
         let retired = self.retired_for(venue, key.0.id(), &key.1, key.2);
         match self.venues.get(venue) {
@@ -586,6 +624,7 @@ mod tests {
             channels,
             retired: Vec::new(),
             venues,
+            cold: Vec::new(),
         }
     }
 

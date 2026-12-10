@@ -53,15 +53,21 @@ pub struct InstanceCell {
     /// Our receive time of the last `EndOfSession`. `0` = never. A publisher sends one when it shuts
     /// down, while its peers may still be live, so it is recorded and never read as a halt.
     ended_at_ns: AtomicU64,
+    /// The instruments the current manifest listed, frozen when the list completed; `None` while it
+    /// is not complete. What a reader serves from this instance: a catalog entry no live instance
+    /// lists is one this instance's publisher no longer names, or never did.
+    listed: Mutex<Option<Arc<HashSet<u32>>>>,
 }
 
 /// A plain copy of one [`InstanceCell`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CellView {
     pub live_at_ns: u64,
     pub list_complete: bool,
     pub books_ready: bool,
     pub ended_at_ns: u64,
+    /// See [`InstanceCell`]'s field. Shared, so a copy costs a reference count.
+    pub listed: Option<Arc<HashSet<u32>>>,
 }
 
 impl InstanceCell {
@@ -71,6 +77,11 @@ impl InstanceCell {
 
     pub fn set_list_complete(&self, complete: bool) {
         self.list_complete.store(complete, Ordering::Relaxed);
+    }
+
+    /// Record `ids` as the completed list, or clear it with `None`.
+    pub fn set_listed(&self, ids: Option<Arc<HashSet<u32>>>) {
+        *lock(&self.listed) = ids;
     }
 
     pub fn set_books_ready(&self, ready: bool) {
@@ -87,6 +98,7 @@ impl InstanceCell {
     pub fn reset(&self) {
         self.list_complete.store(false, Ordering::Relaxed);
         self.books_ready.store(false, Ordering::Relaxed);
+        self.set_listed(None);
     }
 
     pub fn read(&self) -> CellView {
@@ -95,6 +107,7 @@ impl InstanceCell {
             list_complete: self.list_complete.load(Ordering::Relaxed),
             books_ready: self.books_ready.load(Ordering::Relaxed),
             ended_at_ns: self.ended_at_ns.load(Ordering::Relaxed),
+            listed: lock(&self.listed).clone(),
         }
     }
 }
@@ -231,6 +244,25 @@ struct Instance {
     /// carry one era on separate sockets, so a memo shared across them would flip on every
     /// interleaving of a restart's backlog.
     reset_count: u8,
+    /// Whether the cell holds this list's ids (see [`Instance::update_list`]).
+    listed: bool,
+}
+
+impl Instance {
+    /// Publish the list's completeness, and the ids it listed when it has just completed. Frozen at
+    /// that moment, so a reader holding the copy never sees it change, and copied only on the
+    /// transition rather than per definition.
+    fn update_list(&mut self) {
+        let complete = self.manifest.complete();
+        if complete && !self.listed {
+            self.cell
+                .set_listed(Some(Arc::new(self.manifest.ids().clone())));
+        } else if !complete && self.listed {
+            self.cell.set_listed(None);
+        }
+        self.listed = complete;
+        self.cell.set_list_complete(complete);
+    }
 }
 
 /// A processor's view of the board: its own instances' cells, keyed `(publisher, canonical
@@ -297,12 +329,14 @@ impl InstanceTracker {
                     cell,
                     manifest: ManifestCount::default(),
                     reset_count,
+                    listed: false,
                 }
             });
         if instance.reset_count != reset_count {
             instance.reset_count = reset_count;
             instance.cell.reset();
             instance.manifest.reset();
+            instance.listed = false;
         }
     }
 
@@ -335,7 +369,7 @@ impl InstanceTracker {
             if i.manifest.on_manifest(valid, seq, count) {
                 i.cell.set_books_ready(false);
             }
-            i.cell.set_list_complete(i.manifest.complete());
+            i.update_list();
         }
     }
 
@@ -348,7 +382,7 @@ impl InstanceTracker {
     ) {
         if let Some(i) = self.get(ctx, wire_channel) {
             i.manifest.on_definition(manifest_seq, instrument_id);
-            i.cell.set_list_complete(i.manifest.complete());
+            i.update_list();
         }
     }
 
@@ -357,6 +391,7 @@ impl InstanceTracker {
         if let Some(i) = self.get(ctx, wire_channel) {
             i.cell.reset();
             i.manifest.reset();
+            i.listed = false;
         }
     }
 
@@ -472,6 +507,7 @@ mod tests {
                 list_complete: false,
                 books_ready: true,
                 ended_at_ns: 9,
+                listed: None,
             }
         );
         assert_eq!(views[1].0, key(2, 1));
@@ -488,6 +524,7 @@ mod tests {
                 list_complete: false,
                 books_ready: false,
                 ended_at_ns: 9,
+                listed: None,
             }
         );
     }
