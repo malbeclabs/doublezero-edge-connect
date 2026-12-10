@@ -58,8 +58,8 @@ jobs:
           PAYLOAD_VERSION: ${{ github.event.client_payload.version }}
         run: |
           # Keep this variant list in sync with poll.yml's scan, build.yml's `cfg`,
-          # publish.yml's `tags` and Push check (the last three hard-fail on an
-          # unknown variant) and release.docker.edge-connect.yml's publish matrix.
+          # publish.yml's `tags` (the last two hard-fail on an unknown variant) and
+          # release.docker.edge-connect.yml's publish matrix.
           case "$PAYLOAD_ENV" in
             # Not published by these workflows: skip it without failing the upstream
             # sender's dispatch.

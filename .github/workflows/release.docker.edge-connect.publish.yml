@@ -147,8 +147,8 @@ jobs:
       # the commit is main's head) :latest. Each published variant has its own package,
       # ghcr.io/<owner>/doublezero-edge-connect-<env>; mainnet-beta's package is not
       # published by these workflows. A new variant also goes in build.yml's `cfg`,
-      # poll.yml's scan, dispatch.yml's `validate`, the publish matrix and Push's
-      # target check.
+      # poll.yml's scan, dispatch.yml's `validate`, the publish matrix and the case
+      # below, the one variant-to-package map Push also checks against.
       - name: Compute tags
         id: tags
         shell: bash
@@ -187,6 +187,7 @@ jobs:
             echo "main has moved past \`${GITHUB_SHA}\`; skipped moving tag: ${image}:latest" >> "$GITHUB_STEP_SUMMARY"
           fi
           {
+            echo "image=${image}"
             echo 'tags<<EOF'
             printf '%s\n' "$tags"
             echo 'EOF'
@@ -195,21 +196,18 @@ jobs:
 
       # --preserve-digests refuses any conversion, so each tag gets the verified
       # manifest byte for byte; reading it back proves the registry holds it.
-      # Every tag is checked against the variant's own package, derived here rather
-      # than taken from the tags step, before anything is pushed.
+      # Every tag is checked against the variant's package before anything is pushed.
       - name: Push
         shell: bash
         env:
           LAYOUT: ${{ steps.verify.outputs.layout }}
           TAGS: ${{ steps.tags.outputs.tags }}
           DIGEST: ${{ needs.build.outputs.digest }}
-          VARIANT: ${{ inputs.env }}
+          IMAGE: ${{ steps.tags.outputs.image }}
         run: |
           set -euo pipefail
-          case "$VARIANT" in
-            testnet|devnet) allowed="ghcr.io/${GITHUB_REPOSITORY_OWNER}/doublezero-edge-connect-${VARIANT}" ;;
-            *) echo "::error::env '$VARIANT' is not published by this workflow"; exit 1 ;;
-          esac
+          allowed="$IMAGE"
+          [ -n "$allowed" ] || { echo "::error::no package to push to"; exit 1; }
           tag_re='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
           n=0
           while IFS= read -r tag; do
