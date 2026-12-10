@@ -506,12 +506,16 @@ pub fn ambiguous_instrument(venue: &str, candidates: &[InstrumentView], links: &
         candidates.len() >= 2,
         "a 409 needs two candidates to choose between"
     );
+    let total = candidates.len();
     let mut sorted: Vec<&InstrumentView> = candidates.iter().collect();
+    // Only the listed ones are sorted, so a symbol named many times costs a linear pass.
+    if total > MAX_CANDIDATES {
+        sorted.select_nth_unstable_by(MAX_CANDIDATES, |a, b| a.id.cmp(&b.id));
+        sorted.truncate(MAX_CANDIDATES);
+    }
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
-    let total = sorted.len();
     let candidates: Vec<Value> = sorted
         .into_iter()
-        .take(MAX_CANDIDATES)
         .map(|c| {
             json!({
                 "instrument": c.to_json(),
@@ -1249,7 +1253,9 @@ mod tests {
     /// The list is capped, and `candidates_total` says how many the symbol names.
     #[test]
     fn candidates_are_capped_with_the_total() {
+        // Given in reverse, so the first sixteen have to be selected, not just taken.
         let given: Vec<InstrumentView> = (0..20u8)
+            .rev()
             .map(|channel| {
                 let mut i = inst("BTC", 3);
                 i.id.channel = channel;
