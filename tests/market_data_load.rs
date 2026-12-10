@@ -810,7 +810,7 @@ fn ingest_keeps_up_under_an_http_flood() {
             // The link is written once, above.
             link_max_age_ns: u64::MAX,
         },
-        render_index: build::no_index,
+        render_index: Box::new(build::no_index),
     };
     let (reader, _builder) = build::spawn_builder(builder_cfg, stores).unwrap();
     watch_builds(reader.clone(), collected.clone());

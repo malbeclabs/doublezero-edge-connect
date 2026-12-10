@@ -366,7 +366,8 @@ fn refusal(e: &ParamError, markets: Option<String>) -> Problem {
     if let Some(key) = &e.parameter {
         extensions.push(("parameter", json!(key)));
     }
-    if !e.allowed.is_empty() {
+    // An unknown parameter's detail points at `allowed`, so it is sent even empty.
+    if !e.allowed.is_empty() || e.kind == ProblemKind::UnknownParameter {
         extensions.push(("allowed", json!(e.allowed)));
     }
     if matches!(

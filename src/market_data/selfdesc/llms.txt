@@ -1,0 +1,41 @@
+# DoubleZero market data API
+
+> Free, keyless current quotes (best bid and ask, and last trade) for instruments on DoubleZero
+> Edge feeds, over plain HTTPS GET. One named instrument per request. Each quote names its venue
+> and quote currency, and carries when it last changed and when its feed was last confirmed live.
+
+## Start here
+
+- [API index](/): venues, their market lists, and an example quote URL for each
+- [OpenAPI document](/openapi.json): every route, parameter, response and error
+<!-- links -->
+
+## How to use it
+
+- List a venue's markets: `GET /v1/markets?venue=<venue>`. Each market links to its quote URL.
+- Get a quote: `GET /v1/quote?venue=<venue>&symbol=<symbol>`, or `&id=<id>` with the id the
+  markets list gives.
+- Parameters are strict. An unknown, repeated or empty parameter is a `400`. A value sent
+  percent-encoded is redirected with a `308` to the one canonical URL. `client` is accepted on
+  every route and changes nothing.
+- Every response carries `Link: <terms URL>; rel="terms-of-service"`, and a `Cache-Control` that
+  says how long it may be reused.
+- Free and keyless, with per-IP rate limits. A `429` or `503` carries `Retry-After`.
+
+## Errors
+
+Errors are RFC 9457 Problem Details (`application/problem+json`). `code` is one of the codes
+below. `type` is the docs page's URL with `#<code>` appended, or `about:blank` while no docs page
+is published. A parameter problem lists the route's parameters in `allowed`, and an
+`unknown-instrument` problem lists the nearest names in `hints`.
+
+- `400`: `unknown-parameter`, `repeated-parameter`, `invalid-parameter`, `instrument-required`,
+  `invalid-venue`, `body-not-allowed`, `malformed-request`
+- `404`: `unknown-venue`, `unknown-instrument`, `unknown-route`
+- `405`: `method-not-allowed`
+- `408`: `request-timeout`
+- `409`: `ambiguous-instrument`
+- `410`: `retired`
+- `429`: `overloaded`
+- `500`: `internal-error`
+- `503`: `not-warm`, `not-ready`

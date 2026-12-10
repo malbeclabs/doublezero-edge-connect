@@ -161,6 +161,11 @@ pub enum AllowlistError {
     /// A served entry names a code the registry does not have.
     UnknownCode(String),
     BadVenueId(String),
+    /// An `example_symbol` a quote URL cannot carry as it is, so its example link would be refused.
+    BadExampleSymbol {
+        code: String,
+        symbol: String,
+    },
     MissingField {
         code: String,
         field: &'static str,
@@ -226,6 +231,11 @@ impl fmt::Display for AllowlistError {
             Self::UnknownCode(c) => write!(
                 f,
                 "allowlist serves code {c:?}, which is not in the feed registry"
+            ),
+            Self::BadExampleSymbol { code, symbol } => write!(
+                f,
+                "allowlist entry {code:?} has example_symbol {symbol:?}: it must be 1 to 128 \
+                 characters of letters, digits and ._~:/-"
             ),
             Self::BadVenueId(v) => write!(
                 f,
@@ -372,6 +382,18 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
         }
         if !valid_venue_id(&e.venue) {
             return Err(AllowlistError::BadVenueId(e.venue));
+        }
+        // `GET /` links it as a quote; the route refuses a value that would need encoding there.
+        if let Some(symbol) = &e.example_symbol {
+            if symbol.is_empty()
+                || symbol.len() > crate::market_data::params::MAX_VALUE_BYTES
+                || !symbol.bytes().all(crate::market_data::params::link_safe)
+            {
+                return Err(AllowlistError::BadExampleSymbol {
+                    code: e.code,
+                    symbol: symbol.clone(),
+                });
+            }
         }
         // Every row carrying the code. A group may carry several rows (a venue's top-of-book and
         // book on one group); they must all belong to one engine for the entry to name it.
@@ -888,6 +910,17 @@ mod tests {
         }
         // Exactly 32 is allowed.
         let max = "a".repeat(32);
+        for symbol in ["", "A B", "A%20B", "BTC\\n"] {
+            let doc = format!(
+                r#"{{ "version": 1, "feeds": [
+                    {{ "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "quote_currency": "USDC", "threshold_ms": 5000,
+                       "status": "active", "example_symbol": "{symbol}" }} ] }}"#
+            );
+            assert!(
+                matches!(err(&doc), AllowlistError::BadExampleSymbol { .. }),
+                "example_symbol {symbol:?}"
+            );
+        }
         ok(&format!(
             r#"{{ "version": 1, "feeds": [
                 {{ "code": "edge-hyper-hl-tob", "venue": "{max}", "quote_currency": "USDC", "threshold_ms": 5000,
