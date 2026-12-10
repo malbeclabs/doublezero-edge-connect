@@ -68,8 +68,7 @@ Versioned releases additionally publish pinned `:<env>-X.Y.Z` tags; every build 
 a `:sha-<commit>` tag for precise pinning.
 
 mainnet-beta image updates are paused: `:mainnet-beta` and `:latest` stay on the 2026-11-24
-image, without later changes, until image pushes use a main-only credential and the release model
-is settled.
+image until image pushes use a main-only credential and the release model is settled.
 
 If an image publish fails, re-run all jobs: the push job refuses an archive from an earlier attempt.
 
