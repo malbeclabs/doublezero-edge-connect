@@ -74,8 +74,8 @@ pub const MAX_VENUE_ID_LEN: usize = 32;
 /// The longest quote currency accepted.
 pub const MAX_QUOTE_CURRENCY_LEN: usize = 16;
 
-/// What the allowlist says about a feed. Every served status carries its quote currency, since
-/// the wire's legs are not one and nothing on the feed can be served without it.
+/// What the allowlist says about a feed. Every served status carries its quote currency, which
+/// the wire does not supply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedStatus {
     Active {

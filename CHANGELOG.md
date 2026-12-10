@@ -56,7 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocked every unrelated pull request until now.
 
 ### Fixed
-- **Log lines escape venue-supplied symbols.** A few warnings printed an instrument's symbol as written, so a symbol holding a line break or control character could split or garble the line. They now print it quoted and escaped.
+- **Log lines escape venue-supplied symbols.** A symbol holding a line break or control character could split or garble a warning.
 - **The image builds again.** Since the `market_data_load` test target was declared in
   `Cargo.toml`, `cargo` refused the manifest inside the Docker build, which does not copy `tests/`.
 - **The Binance-compatible sink's `/spot` served nothing.** It served Source ID 8, the spot feed over SBE, which has been shut down since 2026-10-20. It now serves Source ID 10, spot read through Binance's JSON interface (`edge-binance-spotp-tob`), which also replaces the retired row in the built-in feed registry. spotp's quotes carry no venue timestamp, so the sink's `E`/`T` fall back to the time the bridge received a message rather than the time it was rendered (malbeclabs/infra#4075).
