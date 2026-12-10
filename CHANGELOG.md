@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocked every unrelated pull request until now.
 
 ### Fixed
+- **A trade stamped more than 5 s past its receive time is refused**, as quotes and depth already were. Held as an instrument's last trade, such a print outranked every later one and never read as stale. Refusals count on `dz_trades_future_rejected_total`.
 - **Log lines escape venue-supplied symbols.** A symbol holding a line break or control character could split or garble a warning.
 - **The image builds again.** Since the `market_data_load` test target was declared in
   `Cargo.toml`, `cargo` refused the manifest inside the Docker build, which does not copy `tests/`.

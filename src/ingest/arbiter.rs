@@ -1947,6 +1947,7 @@ struct VenueMetrics {
     trades_no_id_conflict: IntCounter,
     instruments_dropped: IntCounter,
     quotes_future_rejected: IntCounter,
+    trades_future_rejected: IntCounter,
     quotes_no_source_ts: IntCounter,
     /// `dz_quotes_update_id_admitted_total` / `dz_quotes_update_id_dropped_total{reason}`, the
     /// latter in [`id_drop_idx`] order.
@@ -2036,6 +2037,7 @@ impl VenueMetrics {
             trades_no_id_conflict: m.trades_no_id_conflict.with_label_values(&[venue]),
             instruments_dropped: m.instruments_dropped.with_label_values(&[venue]),
             quotes_future_rejected: m.quotes_future_rejected.with_label_values(&[venue]),
+            trades_future_rejected: m.trades_future_rejected.with_label_values(&[venue]),
             quotes_no_source_ts: m.quotes_no_source_ts.with_label_values(&[venue]),
             quotes_update_id_admitted: m.quotes_update_id_admitted.with_label_values(&[venue]),
             quotes_update_id_dropped: ID_DROP_REASONS
@@ -3835,6 +3837,18 @@ impl Arbiter {
                 }
             }
             FeedMessage::Trade(t) => {
+                // Refuse a far-future `source_ts` first, as the quote branch does: the quote map's
+                // last trade is ordered by venue time, so one print stamped ahead would outrank
+                // every later one and never read as stale.
+                let now = if t.recv_ts_ns != 0 {
+                    t.recv_ts_ns
+                } else {
+                    now_ns()
+                };
+                if t.source_ts_ns > now.saturating_add(MAX_FUTURE_SKEW_NS) {
+                    self.vm(&t.venue).trades_future_rejected.inc();
+                    return;
+                }
                 // Feed the cross-path matcher BEFORE the `trade_id == 0` bypass returns: that sentinel
                 // is exactly what a FIX-sourced path prints, so a call below it would never see the path
                 // the election exists to judge.
@@ -4646,6 +4660,37 @@ mod tests {
             seen, 3,
             "a conflicting print is still forwarded, not dropped"
         );
+    }
+
+    /// The arbiter's warnings log a venue-supplied symbol escaped, so a newline in it cannot
+    /// start a log line of its own: the zero-id tape conflict and the update-id conflict.
+    #[test]
+    fn a_symbol_is_logged_escaped() {
+        let forged = "X\nFORGED level=ERROR";
+        let a1 = Transport::Edge(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        let a2 = Transport::Edge(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+        let logs = crate::ingest::capture_logs(|| {
+            let (tx, _rx) = broadcast::channel(64);
+            let mut a = Arbiter::new(tx, TRADE_DEDUP_WINDOW);
+            let mut tr = trade(0);
+            tr.venue = "LogEscapeTape".into();
+            tr.symbol = forged.into();
+            a.emit(FeedMessage::Trade(tr.clone()), a1, TEST_CATEGORY);
+            a.emit(FeedMessage::Trade(tr), a2, TEST_CATEGORY);
+
+            let t = now_ns();
+            for (path, bid) in [(a1, 100.0), (a2, 105.0)] {
+                let mut q = id_quote("LogEscapeId", 42, 0, bid, t);
+                q.symbol = forged.into();
+                a.emit(FeedMessage::Quote(q), path, TEST_CATEGORY);
+            }
+        });
+        assert!(logs.contains("double-printing"), "{logs}");
+        assert!(
+            logs.contains("two contents under one venue update id"),
+            "{logs}"
+        );
+        crate::ingest::assert_symbol_escaped(&logs, "FORGED");
     }
 
     /// Tape ownership is not a permanent latch. A challenger taking over a tape that has gone quiet
@@ -10967,6 +11012,39 @@ mod tests {
             recv_ts_ns: source_ts_ns + 5,
             ..trade(trade_id)
         }
+    }
+
+    /// A print stamped far past its receive time is refused before it reaches the wire or the
+    /// map: held, it would outrank every later print by venue time and never read as stale.
+    #[test]
+    fn a_future_stamped_trade_is_refused_and_does_not_pin_the_last_trade() {
+        let venue = "TradeFutureSkew";
+        let (mut a, mut rx, map) = mapped();
+        let recv = now_ns();
+        let mut ahead = timed_trade(7, recv + 10 * MAX_FUTURE_SKEW_NS, 999.0);
+        ahead.venue = venue.into();
+        ahead.recv_ts_ns = recv;
+        a.emit(FeedMessage::Trade(ahead.clone()), edge(1), TEST_CATEGORY);
+        assert!(
+            rx.try_recv().is_err(),
+            "the far-future print is not broadcast"
+        );
+        assert!(held_trade(&map, &ahead).is_none());
+        assert_eq!(
+            metrics()
+                .trades_future_rejected
+                .with_label_values(&[venue])
+                .get(),
+            1
+        );
+
+        // Within the skew bound: a later honest print is admitted and becomes the last trade.
+        let mut honest = timed_trade(8, recv + MAX_FUTURE_SKEW_NS, 100.0);
+        honest.venue = venue.into();
+        honest.recv_ts_ns = recv;
+        a.emit(FeedMessage::Trade(honest.clone()), edge(1), TEST_CATEGORY);
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(held_trade(&map, &honest).unwrap().price, 100.0);
     }
 
     /// The trade dedup admits any id it has not seen, in arrival order, so a mirror's late copy

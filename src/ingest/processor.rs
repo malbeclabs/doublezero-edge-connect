@@ -6934,6 +6934,41 @@ mod tests {
         );
     }
 
+    /// A venue-supplied symbol is logged escaped, so a newline in it cannot start a log line of
+    /// its own: the conflicting-definition warning and the unservable-symbol warning.
+    #[test]
+    fn a_symbol_is_logged_escaped() {
+        let instruments: crate::model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        let base = NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
+            tick_size: 0,
+            asset_class: 0,
+            venue: "LogEscape".into(),
+            source_name: "LogEscape".into(),
+            source_id: 0,
+            symbol: "BTC\nFORGED level=ERROR".into(),
+            channel: 0,
+            instrument_id: 1,
+            category: "default".into(),
+            price_exponent: -2,
+            qty_exponent: -4,
+        };
+        let logs = crate::ingest::capture_logs(|| {
+            upsert_instrument(&instruments, &base);
+            let conflicting = NormalizedInstrument {
+                price_exponent: -3,
+                ..base.clone()
+            };
+            upsert_instrument(&instruments, &conflicting);
+        });
+        assert!(
+            logs.contains("conflicting instrument definitions"),
+            "{logs}"
+        );
+        assert!(logs.contains("will not be served"), "{logs}");
+        crate::ingest::assert_symbol_escaped(&logs, "FORGED");
+    }
+
     /// `upsert_instrument` is idempotent for matching exponents and last-writer-wins for
     /// conflicting ones (exercising the warn path; the warn itself is not asserted).
     #[test]
