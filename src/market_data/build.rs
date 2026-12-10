@@ -38,9 +38,10 @@ use crate::{
     market_data::{
         allowlist::{self, Allowlist, FeedStatus},
         ready::{CodeState, Readiness, ReadinessConfig},
+        selfdesc,
         snapshot::{
-            ChannelId, ChannelState, ExpectedCode, HostState, InstrumentEntry, MarketDataSnapshot,
-            Retired, SnapshotParts, VenueParts,
+            ChannelId, ChannelState, ExpectedCode, HostState, InstrumentEntry, Lookup,
+            MarketDataSnapshot, Retired, SnapshotParts, VenueParts,
         },
     },
     metrics::metrics,
@@ -615,6 +616,8 @@ pub struct Builder {
     mtime: Option<SystemTime>,
     render_index: RenderIndex,
     state: BuildState,
+    /// The `(venue, example_symbol)` pairs last found not to resolve, so each is warned once.
+    broken_examples: HashSet<(String, String)>,
 }
 
 fn mtime(path: &std::path::Path) -> Option<SystemTime> {
@@ -640,6 +643,7 @@ impl Builder {
             render_index: cfg.render_index,
             state: BuildState::new(Readiness::new(cfg.readiness, now_ns), index),
             allow: cfg.allowlist,
+            broken_examples: HashSet::new(),
         }
     }
 
@@ -685,10 +689,86 @@ impl Builder {
         let snapshot = MarketDataSnapshot::from_parts(parts);
         let took = started.elapsed();
         record(&snapshot, &holds, &warm, took);
+        self.warn_broken_examples(&snapshot);
         debug!(seq = snapshot.seq, build_us = took.as_micros() as u64,
                longest_hold = ?longest, "market data: snapshot built");
         snapshot
     }
+}
+
+impl Builder {
+    fn warn_broken_examples(&mut self, snapshot: &MarketDataSnapshot) {
+        let checks = check_examples(&self.allow, snapshot);
+        for (venue, symbol, why) in newly_broken(&mut self.broken_examples, &checks) {
+            warn!(
+                venue,
+                example_symbol = symbol,
+                why,
+                "market data: an allowlist example_symbol does not resolve, so the example \
+                 quote GET / links fails; name a listed symbol"
+            );
+        }
+    }
+}
+
+/// What a quote lookup of a venue's `example_symbol` answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExampleCheck {
+    Resolves,
+    /// The venue's lists are still filling or its channels are cold: it may yet resolve.
+    Undecided,
+    Broken(&'static str),
+}
+
+/// Each served venue's `example_symbol` and what looking it up answers. `GET /` links the example
+/// without reading the catalog, so this is the only check that it still works.
+fn check_examples<'a>(
+    allow: &'a Allowlist,
+    snapshot: &MarketDataSnapshot,
+) -> Vec<(&'a str, &'a str, ExampleCheck)> {
+    selfdesc::venue_examples(allow)
+        .into_iter()
+        .filter_map(|(venue, example)| {
+            let symbol = example?;
+            let check = match snapshot.lookup(venue, symbol) {
+                Lookup::Found(_) => ExampleCheck::Resolves,
+                Lookup::Unknown {
+                    lists_complete: true,
+                } => ExampleCheck::Broken("the venue does not list it"),
+                Lookup::Ambiguous(_) => ExampleCheck::Broken("it names more than one instrument"),
+                // The allowlist refuses a retired entry sharing a served venue's id, so this is
+                // not expected; it fails like the others if it happens.
+                Lookup::Retired(_) => ExampleCheck::Broken("it is retired"),
+                Lookup::NotWarm { .. } | Lookup::Unknown { .. } | Lookup::UnknownVenue => {
+                    ExampleCheck::Undecided
+                }
+            };
+            Some((venue, symbol, check))
+        })
+        .collect()
+}
+
+/// The broken examples not already in `known`, which then holds every example last seen broken.
+/// An example leaves it only once it resolves or leaves the allowlist, so a venue whose lists
+/// refill after a receiver restart does not repeat the warning.
+fn newly_broken<'a>(
+    known: &mut HashSet<(String, String)>,
+    checks: &[(&'a str, &'a str, ExampleCheck)],
+) -> Vec<(&'a str, &'a str, &'static str)> {
+    known.retain(|(v, s)| {
+        checks
+            .iter()
+            .any(|(cv, cs, c)| cv == v && cs == s && *c != ExampleCheck::Resolves)
+    });
+    let mut new = Vec::new();
+    for &(venue, symbol, check) in checks {
+        if let ExampleCheck::Broken(why) = check {
+            if known.insert((venue.to_owned(), symbol.to_owned())) {
+                new.push((venue, symbol, why));
+            }
+        }
+    }
+    new
 }
 
 /// One build's metrics. The per-channel and per-venue series are reset first, so a channel or
@@ -1323,6 +1403,61 @@ mod tests {
                 lists_complete: true
             }
         ));
+    }
+
+    /// A listed example resolves; one the venue's complete lists lack and an ambiguous one are
+    /// broken; one whose lists are still filling is undecided.
+    #[test]
+    fn example_symbols_are_checked_against_the_snapshot() {
+        let doc = |symbol: &str| {
+            ALLOW.replacen(
+                r#""retry_after_s": 7 }"#,
+                &format!(r#""retry_after_s": 7, "example_symbol": "{symbol}" }}"#),
+                1,
+            )
+        };
+        let check = |symbol: &str, c: Copied| {
+            let a = allow(&doc(symbol));
+            let s = MarketDataSnapshot::from_parts(assemble(c, &a, &mut state(), T0));
+            let checks = check_examples(&a, &s);
+            assert_eq!(checks.len(), 1, "{checks:?}");
+            checks[0].2
+        };
+        assert_eq!(check("BTC", hl(vec![btc()])), ExampleCheck::Resolves);
+        assert_eq!(
+            check("NOPE", hl(vec![btc()])),
+            ExampleCheck::Broken("the venue does not list it")
+        );
+        let twins = vec![
+            inst("edge-hyper-hl-tob", 1, 0, 1, "ETH"),
+            inst("edge-hyper-hl-tob", 1, 0, 2, "ETH"),
+        ];
+        assert_eq!(
+            check("ETH", hl(twins)),
+            ExampleCheck::Broken("it names more than one instrument")
+        );
+        let mut filling = hl(vec![btc()]);
+        filling
+            .instances
+            .retain(|(k, _)| k.kind == FeedKind::TopOfBook);
+        assert_eq!(check("NOPE", filling), ExampleCheck::Undecided);
+    }
+
+    /// Each broken example is reported once, kept through an undecided build, and reported again
+    /// only after it has resolved.
+    #[test]
+    fn a_broken_example_is_reported_once_until_it_resolves() {
+        let mut known = HashSet::new();
+        let broken = [("v", "X", ExampleCheck::Broken("why"))];
+        assert_eq!(newly_broken(&mut known, &broken), vec![("v", "X", "why")]);
+        assert!(newly_broken(&mut known, &broken).is_empty());
+        assert!(newly_broken(&mut known, &[("v", "X", ExampleCheck::Undecided)]).is_empty());
+        assert!(newly_broken(&mut known, &broken).is_empty());
+        assert!(newly_broken(&mut known, &[("v", "X", ExampleCheck::Resolves)]).is_empty());
+        assert_eq!(newly_broken(&mut known, &broken), vec![("v", "X", "why")]);
+        // An example taken off the allowlist is forgotten too.
+        assert!(newly_broken(&mut known, &[]).is_empty());
+        assert!(known.is_empty());
     }
 
     const SPORTS: &str = r#"{ "version": 1, "feeds": [

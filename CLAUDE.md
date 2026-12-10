@@ -147,8 +147,10 @@ Modules are grouped by role under `src/`:
   depends on nothing outside the cache key; `detail` never carries feed text. `sinks::api` renders
   its decimals through `native::decimal`, so the two surfaces format alike.
   `selfdesc` serves `GET /`, `/openapi.json`, `/llms.txt` and `/robots.txt`: the three files are
-  reviewed text compiled in, with only the terms URL and the docs/status/terms links inserted at
-  start-up, and the index is rendered by the builder on each allowlist load, never from the catalog.
+  reviewed text compiled in, with only the base URL (the OpenAPI `servers` and the prefix of
+  every `llms.txt` link, so neither depends on where it was fetched from), the terms URL and the
+  docs/status/terms links inserted at start-up, and the index is rendered by the builder on each
+  allowlist load, never from the catalog.
   ⚠️ `openapi.json` must describe `routes::ROUTES` exactly — paths, each route's parameters (the
   table's third column, plus `client`) and every `ProblemKind` slug — and `selfdesc`'s tests fail
   on any drift, so a route or parameter change edits the document in the same PR.
