@@ -292,14 +292,14 @@ pub fn check_url(url: &str) -> Result<(), &'static str> {
 }
 
 /// Every byte outside RFC 3986's unreserved set, `:` and `/` as `%XX`. `:` and `/` stay raw because
-/// the routes refuse an encoded value, and both are legal in a query.
+/// the routes redirect an encoded value to this spelling, and both are legal in a query.
 ///
 /// A link is valid only while this leaves every character a `Clean` symbol may hold
 /// ([`crate::symbol::verdict`]) raw: one encoded byte and the route refuses the link. Widening that
 /// set means widening this one; `every_clean_symbol_character_is_left_raw` fails until both agree.
 fn percent_encode(s: &str, out: &mut String) {
     for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'/') {
+        if super::params::link_safe(b) {
             out.push(b as char);
         } else {
             let _ = write!(out, "%{b:02X}");
@@ -454,6 +454,32 @@ pub fn markets_body(
         "attribution": links.attribution_json(venue),
         "links": links.with_docs(link_map),
     })
+}
+
+/// The unknown-instrument problem: the venue's markets list to look the name up in, and `hints`,
+/// the nearest names (each linked by symbol, or by id where the venue lists the symbol twice).
+pub fn unknown_instrument(venue: &str, hints: &[(InstrumentView, bool)], links: &Links) -> Problem {
+    let hints: Vec<Value> = hints
+        .iter()
+        .map(|(h, unique)| {
+            let quote = if *unique {
+                links.quote_by_symbol(venue, &h.symbol)
+            } else {
+                links.quote_by_id(venue, &h.id)
+            };
+            json!({ "symbol": &*h.symbol, "links": { "quote": quote } })
+        })
+        .collect();
+    Problem {
+        kind: ProblemKind::UnknownInstrument,
+        detail: "No instrument of this venue matches the request; hints lists the nearest names \
+                 and links.markets lists them all."
+            .into(),
+        extensions: vec![
+            ("hints", Value::Array(hints)),
+            ("links", json!({ "markets": links.markets(venue, None) })),
+        ],
+    }
 }
 
 /// The ambiguous-symbol problem: every candidate in key order, each with a quote link by its own

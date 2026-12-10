@@ -127,9 +127,18 @@ Modules are grouped by role under `src/`:
   on every public policy, since `s-maxage` binds only the CDN and a browser would otherwise reuse a
   lookup's `404`), the RFC 9457 `ProblemKind` catalog and the fixed origin headers. Only lookup
   answers are cached, never a `400`, which can come from a request part outside the CDN key; every
-  header value is a `&'static str`, so no feed or request text reaches a header. `near_match`:
-  "did you mean" hints at a bounded cost per request — the edit distance is banded to
-  `|i - j| <= 2`, because a query sharing a long prefix with every symbol never trips the early exit.
+  header value is a `&'static str`, so no feed or request text reaches a header — with one
+  exception, a `308`'s `Location`, which `native_routes` sends for a valid request whose values
+  arrived percent-encoded: it is the configured base plus the decoded values, and `params` refuses
+  (never redirects) a value holding any byte `params::link_safe` rejects, which is also the set the
+  links leave unencoded, so no location can loop or carry a line break — at the origin; a cached
+  `308` stays loop-free only while the CDN and the proxy key on the query as sent, never on a
+  percent-decoded one. `routes::finish` is the
+  only place the common headers and the terms `Link` are added. `near_match`:
+  "did you mean" hints at a bounded cost per request, because the `404` that carries them is public
+  — the edit distance is banded to `|i - j| <= 2` (a query sharing a long prefix with every symbol
+  never trips the early exit) and the scan stops at `MAX_CELLS`; unbudgeted, the worst case was
+  8.5 ms per request.
   `native`: the native response bodies, built on `response`'s types — the one problem catalog;
   extend it there rather than adding a second type. The
   `<source_id>:<category>:<channel>:<instrument_id>` id is accepted in its one canonical spelling
