@@ -1448,8 +1448,8 @@ impl Metrics {
             instruments_refused: counter_vec(
                 &registry,
                 "dz_instruments_refused_total",
-                "New instrument definitions refused at a cap, by reason",
-                &["reason"],
+                "New instrument definitions refused at a cap, by venue and reason",
+                &["venue", "reason"],
             ),
             profile_info: gauge_vec(
                 &registry,

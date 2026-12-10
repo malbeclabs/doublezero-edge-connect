@@ -11,42 +11,14 @@
 //! `(source_ip, group, port)`. The per-publisher map lives in the processors
 //! (`processor::PerPublisher`), which keeps this state machine single-publisher and unit-testable.
 
-use std::{
-    collections::HashMap,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::collections::HashMap;
 
 /// Cap on the definitions one publisher's state holds. Definitions arrive on an unauthenticated
 /// wire, so without one a flood of new ids would grow memory without limit; past the cap a new id
 /// is refused and an update to a held one still applies. The largest a real publisher sends one
 /// receiver is a Kalshi sports league channel, measured at 11,488 and designed to about 15,000, so
-/// this leaves over 4x.
+/// this leaves over 4x. The processors also cap the sum over a receiver's publishers.
 pub const MAX_DEFINITIONS_PER_PUBLISHER: usize = 65_536;
-
-/// Count a definition refused at a cap (`reason`: `publisher_cap` or `catalog_cap`), and log it at
-/// `warn` at most once a minute per reason: a refused definition leaves its instrument unserved, and
-/// a flood must not flood the log.
-pub(crate) fn note_instrument_refused(reason: &'static str) {
-    static LAST: Mutex<Vec<(&'static str, Instant)>> = Mutex::new(Vec::new());
-    crate::metrics::metrics()
-        .instruments_refused
-        .with_label_values(&[reason])
-        .inc();
-    let now = Instant::now();
-    let mut last = crate::model::lock(&LAST);
-    match last.iter_mut().find(|(r, _)| *r == reason) {
-        Some((_, at)) if now.duration_since(*at) < Duration::from_secs(60) => return,
-        Some((_, at)) => *at = now,
-        None => last.push((reason, now)),
-    }
-    drop(last);
-    tracing::warn!(
-        reason,
-        "refused a new instrument definition at a cap; that instrument is not served (further \
-         refusals counted on dz_instruments_refused_total, logged at most once a minute)"
-    );
-}
 
 /// The two fields the reference-data state machine needs from any protocol's instrument
 /// definition: its numeric key, and the manifest sequence it was published under. The processors
@@ -115,16 +87,26 @@ impl<D: InstrumentDef> RefDataState<D> {
         }
     }
 
+    /// Whether [`Self::on_instrument_definition`] would store `def` under an id this state does not
+    /// hold yet, cap aside: the case a cap has to judge.
+    pub fn adds(&self, def: &D) -> bool {
+        self.valid && def.manifest_seq() == self.latest_seq && !self.defs.contains_key(&def.id())
+    }
+
+    /// Store `def` under the current manifest. Past [`MAX_DEFINITIONS_PER_PUBLISHER`] a new id is
+    /// dropped; callers check and count that first, so this is a backstop.
     pub fn on_instrument_definition(&mut self, def: D) {
         if self.valid && def.manifest_seq() == self.latest_seq {
-            if self.defs.len() >= MAX_DEFINITIONS_PER_PUBLISHER
-                && !self.defs.contains_key(&def.id())
-            {
-                note_instrument_refused("publisher_cap");
+            if self.adds(&def) && self.defs.len() >= MAX_DEFINITIONS_PER_PUBLISHER {
                 return;
             }
             self.defs.insert(def.id(), def);
         }
+    }
+
+    /// Drop the definition for `instrument_id`, so every emission gated on it stays dark.
+    pub fn forget_definition(&mut self, instrument_id: u32) {
+        self.defs.remove(&instrument_id);
     }
 
     /// True once the *whole* instrument set for the current manifest era is known. Quote
