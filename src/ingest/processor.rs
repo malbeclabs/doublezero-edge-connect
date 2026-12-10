@@ -386,15 +386,8 @@ fn remove_instrument(
 /// allowlist is not visible from here, so this mirrors its value rather than reading it.
 const PEER_LIVE_NS: u64 = 5_000_000_000;
 
-/// The least interval between two considered quote drops for one `(publisher, channel)`.
+/// The least interval between two quote drops for one canonical channel.
 const QUOTE_DROP_MIN_INTERVAL_NS: u64 = 1_000_000_000;
-
-/// See [`TobProcessor::channel_times`]. `0` = never.
-#[derive(Debug, Default, Clone, Copy)]
-struct ChannelTimes {
-    live_at: u64,
-    considered_at: u64,
-}
 
 /// Top-of-Book & Trades processor: drives the reference-data state machine on the refdata feed
 /// and emits normalized quotes (gated per-instrument on a known definition) on the market-data
@@ -431,11 +424,13 @@ pub struct TobProcessor {
     /// instrument), never per quote. Bounded like `revealed`: dropped when the publisher is
     /// evicted.
     channel_sources: HashMap<(IpAddr, u8), HashSet<SourceKey>>,
-    /// Per `(publisher, canonical channel)`: when it last delivered a quote, and when a reset of it
-    /// last considered dropping the channel's quotes (see [`Self::forget_channel_quotes`]). Keyed
-    /// like `channel_sources`, written only for a publisher with a definition, and bounded the same
-    /// way: dropped when the publisher is evicted.
-    channel_times: HashMap<(IpAddr, u8), ChannelTimes>,
+    /// Per `(publisher, canonical channel)`: when it last delivered a quote (see
+    /// [`Self::forget_channel_quotes`]). Keyed like `channel_sources`, written only for a publisher
+    /// with a definition, and bounded the same way: dropped when the publisher is evicted.
+    quoted_at: HashMap<(IpAddr, u8), u64>,
+    /// Per canonical channel: when a reset last dropped its quotes. Keyed on the channel alone,
+    /// since the drop is channel-wide and the publisher address is spoofable.
+    dropped_at: HashMap<u8, u64>,
     /// The channel `InstrumentDefinition` most recently arrived on for `(publisher, instrument)` —
     /// remembered because the deferred `NormalizedInstrument`, emitted once a price message
     /// reveals the instrument, is built outside that definition's own datagram and so no longer has
@@ -472,7 +467,8 @@ impl TobProcessor {
             pending_channel: HashMap::new(),
             category: None,
             channel_sources: HashMap::new(),
-            channel_times: HashMap::new(),
+            quoted_at: HashMap::new(),
+            dropped_at: HashMap::new(),
             instances: InstanceTracker::new(None, FeedKind::TopOfBook),
         }
     }
@@ -596,36 +592,32 @@ impl TobProcessor {
     /// The map holds one quote per instrument whichever mirror supplied it, so a reset is one
     /// publisher's and drops nothing while another publisher has delivered a quote on the same
     /// channel within [`PEER_LIVE_NS`]: a routine mirror restart must not blank a channel its peer
-    /// still serves. Only peers on this receiver's port block are visible here; a mirror on a
-    /// separate block (another receiver task) is not, and a reset there still drops. Each drop is a
-    /// scan of the whole map under the arbiter's mutex, so it is also considered at most once per
-    /// [`QUOTE_DROP_MIN_INTERVAL_NS`] per `(publisher, channel)`: an alternating `Reset Count`
-    /// would otherwise run one on every datagram.
+    /// still serves. The resetting publisher stops counting as live, so when mirrors end a session
+    /// together the last of them drops. Only peers on this receiver's port block are visible here;
+    /// a mirror on a separate block (another receiver task) is not, and a reset there still drops.
+    /// Each drop is a scan of the whole map under the arbiter's mutex, so one channel drops at most
+    /// once per [`QUOTE_DROP_MIN_INTERVAL_NS`]: an alternating `Reset Count` would otherwise run
+    /// one on every datagram. A reset inside that interval is skipped, not deferred.
     fn forget_channel_quotes(&mut self, ctx: &DatagramCtx, wire_channel: u8) {
         let channel = ctx.canonical_channel(wire_channel);
         let Some(source_ids) = self.channel_sources.get(&(ctx.publisher, channel)) else {
             return;
         };
         let now = ctx.recv_ts_ns;
-        let times = self
-            .channel_times
-            .entry((ctx.publisher, channel))
-            .or_default();
-        if times.considered_at != 0
-            && now.saturating_sub(times.considered_at) < QUOTE_DROP_MIN_INTERVAL_NS
+        self.quoted_at.remove(&(ctx.publisher, channel));
+        let peer_live = self.quoted_at.iter().any(|(&(_, c), &at)| {
+            c == channel && now.checked_sub(at).is_none_or(|age| age <= PEER_LIVE_NS)
+        });
+        // A clock stepped back reads as the interval having passed, never as a drop held off.
+        if peer_live
+            || self.dropped_at.get(&channel).is_some_and(|&at| {
+                now.checked_sub(at)
+                    .is_some_and(|age| age < QUOTE_DROP_MIN_INTERVAL_NS)
+            })
         {
             return;
         }
-        times.considered_at = now;
-        let peer_live = self.channel_times.iter().any(|(&(p, c), t)| {
-            p != ctx.publisher
-                && c == channel
-                && t.live_at != 0
-                && now.saturating_sub(t.live_at) <= PEER_LIVE_NS
-        });
-        if peer_live {
-            return;
-        }
+        self.dropped_at.insert(channel, now);
         lock(ctx.arbiter).forget_source_channel_values(
             source_ids,
             ctx.category,
@@ -664,7 +656,7 @@ impl DatagramProcessor for TobProcessor {
                 // Not part of `forget_publisher`, which a `ChannelReset` also runs: those IDs must
                 // outlive a reset (see `channel_sources`), but not the publisher.
                 self.channel_sources.retain(|(p, _), _| *p != evicted);
-                self.channel_times.retain(|(p, _), _| *p != evicted);
+                self.quoted_at.retain(|(p, _), _| *p != evicted);
                 self.instances.forget_publisher(evicted);
             }
             self.instances
@@ -894,10 +886,8 @@ impl DatagramProcessor for TobProcessor {
                         .copied()
                         .unwrap_or(0);
                     // What a peer's reset reads to leave this channel's quotes alone.
-                    self.channel_times
-                        .entry((ctx.publisher, channel))
-                        .or_default()
-                        .live_at = ctx.recv_ts_ns;
+                    self.quoted_at
+                        .insert((ctx.publisher, channel), ctx.recv_ts_ns);
                     let quote = NormalizedQuote {
                         venue: source.clone(),
                         source_name: source.clone(),
@@ -5396,6 +5386,108 @@ mod tests {
             vec![1, 11],
             "one drop per second, not one per datagram"
         );
+    }
+
+    /// Define and quote instrument 41 on channel 1 for `publisher` at `at`.
+    fn define_on_channel_1(
+        proc: &mut TobProcessor,
+        arbiter: &SharedArbiter,
+        instruments: &crate::model::InstrumentSnapshot,
+        publisher: IpAddr,
+        at: u64,
+    ) {
+        proc.on_datagram(
+            &tob_datagram_on_channel(
+                1,
+                0,
+                &[
+                    enc_manifest_summary(1, 1),
+                    enc_instrument_def(41, "MARKET-41", 1),
+                ],
+            ),
+            &ctx_from(arbiter, instruments, PortRole::Refdata, publisher, at),
+        );
+        proc.on_datagram(
+            &tob_datagram_on_channel(1, 1, &[enc_tob_quote(41, 1, 1_000)]),
+            &ctx_from(arbiter, instruments, PortRole::Mktdata, publisher, at),
+        );
+    }
+
+    /// Mirrors end a session together: the first leaves the quote to its still-live peer, and the
+    /// last, whose peer has just ended too, drops it.
+    #[test]
+    fn mirrors_ending_a_session_together_drop_on_the_last() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let map: crate::model::QuoteMap = Arc::new(Mutex::new(HashMap::new()));
+        lock(&arbiter).set_quote_map(map.clone());
+        let mut proc = TobProcessor::new(tape(true));
+        let a: IpAddr = "10.0.0.1".parse().unwrap();
+        let b: IpAddr = "10.0.0.2".parse().unwrap();
+        let t0 = 1_000_000_000_000u64;
+        for p in [a, b] {
+            define_on_channel_1(&mut proc, &arbiter, &instruments, p, t0);
+        }
+        let key = values_key(1, 1, 41);
+        let end = |proc: &mut TobProcessor, p, at| {
+            proc.on_datagram(
+                &tob_datagram_on_channel(1, 2, &[enc_tob_end_of_session(9)]),
+                &ctx_from(&arbiter, &instruments, PortRole::Refdata, p, at),
+            );
+        };
+        end(&mut proc, a, t0 + 10_000_000);
+        assert!(values_at(&map, &key).is_some(), "B is still live");
+        end(&mut proc, b, t0 + 20_000_000);
+        assert_eq!(values_at(&map, &key), None, "both have ended");
+    }
+
+    /// The drop is channel-wide, so its rate limit is too: resets from many publisher addresses
+    /// inside one second run one drop between them.
+    #[test]
+    fn resets_from_many_publishers_drop_once_a_second() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let map: crate::model::QuoteMap = Arc::new(Mutex::new(HashMap::new()));
+        lock(&arbiter).set_quote_map(map.clone());
+        let mut proc = TobProcessor::new(tape(true));
+        let t0 = 1_000_000_000_000u64;
+        let publishers: Vec<IpAddr> = (1..=10u8).map(|i| IpAddr::from([10, 0, 0, i])).collect();
+        // Each quotes once, long enough ago that none counts as live.
+        for &p in &publishers {
+            define_on_channel_1(&mut proc, &arbiter, &instruments, p, t0 - 6 * 1_000_000_000);
+        }
+        let marker = values_key(1, 1, 99);
+        let entry = crate::ingest::quote_map::LatestValues {
+            quote: Some(crate::ingest::quote_map::QuoteEntry {
+                bid: 1.0,
+                ask: 2.0,
+                bid_size: 1.0,
+                ask_size: 1.0,
+                bid_n: 0,
+                ask_n: 0,
+                source_ts_ns: 0,
+                venue_update_id: 0,
+                as_of_ns: 1,
+                wire: Default::default(),
+            }),
+            trade: None,
+        };
+        let mut drops = Vec::new();
+        for (i, &p) in publishers.iter().enumerate() {
+            crate::model::lock(&map).insert(marker.clone(), entry.clone());
+            proc.on_datagram(
+                &tob_datagram_on_channel(1, 2, &[enc_tob_end_of_session(9)]),
+                &ctx_from(
+                    &arbiter,
+                    &instruments,
+                    PortRole::Refdata,
+                    p,
+                    t0 + i as u64 * 100_000_000,
+                ),
+            );
+            if values_at(&map, &marker).is_none() {
+                drops.push(i);
+            }
+        }
+        assert_eq!(drops, vec![0]);
     }
 
     /// A top-of-book instrument that moves to another Source ID leaves no quote behind under the old
