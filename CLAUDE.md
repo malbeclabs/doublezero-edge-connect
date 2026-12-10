@@ -374,7 +374,9 @@ Modules are grouped by role under `src/`:
   shows a *nearer* device has appeared since this host chose the one it is on. It is paced instead,
   by `reconcile::LATENCY_PROBE_INTERVAL` (5 min, a constant rather than a flag), because it is
   active measurement against every device while what it reports moves with network topology, not
-  with a 30s tick. It is the one CLI call here with a **deadline** (`LATENCY_PROBE_TIMEOUT`, 20s,
+  with a 30s tick. The `market-data` profile turns it off (`ReconcilerConfig::latency_probe`): it
+  reaches the DoubleZero Ledger, which those hosts cannot, so `diagnostics.latency` stays `null`
+  there. It is the one CLI call here with a **deadline** (`LATENCY_PROBE_TIMEOUT`, 20s,
   via `run_cli_bounded`/`wait_bounded`): every shell-out runs inline in the reconciler's tick, and
   `status`/`group list` are cheap local reads while this one measures the network, so an unbounded
   stall would stop receivers respawning and freeze `checked_at_unix` on exactly the broken host the
