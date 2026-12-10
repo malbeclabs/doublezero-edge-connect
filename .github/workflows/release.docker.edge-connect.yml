@@ -2,10 +2,11 @@ name: release.docker.edge-connect
 
 # Builds and publishes the doublezero-edge-connect variants to GHCR, each through
 # release.docker.edge-connect.publish.yml (read-only build, then a separate push
-# job). mainnet-beta is frozen (see the publish matrix).
-#   push to main      -> moving tags (:testnet, devnet :latest) + :sha-
+# job), each to its own package, ghcr.io/malbeclabs/doublezero-edge-connect-<env>.
+# mainnet-beta is not published here (see the publish matrix).
+#   push to main      -> :latest + :sha-
 #   workflow_dispatch -> the same, on main only; with a version X.Y.Z, plus pinned
-#                        :<env>-X.Y.Z (devnet :X.Y.Z)
+#                        :X.Y.Z
 #   pull_request      -> build-only smoke test (mainnet-beta, no push)
 # Releases are dispatched on main, never triggered by a tag, so every publish builds
 # a commit that reached main.
@@ -68,8 +69,7 @@ jobs:
       packages: write
     strategy:
       matrix:
-        # mainnet-beta publishing is paused; re-add it here, in dispatch.yml and in
-        # poll.yml.
+        # mainnet-beta is not published by these workflows.
         env: [testnet, devnet]
     uses: $/.github/workflows/release.docker.edge-connect.publish.yml
     with:

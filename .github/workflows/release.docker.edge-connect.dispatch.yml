@@ -11,7 +11,7 @@ name: release.docker.edge-connect.dispatch
 # repo. The upstream doublezero image workflow sends it with a release-bot App token
 # scoped to exactly that; anyone with write access to this repo can send one too.
 # The payload chooses nothing that is built or executed: `env` must be a published
-# variant (mainnet-beta is frozen and skipped), `version` is only logged, and the
+# variant (mainnet-beta is not published by these workflows and is skipped), `version` is only logged, and the
 # build is always `github.sha`, main's head when the event fired
 # (repository_dispatch runs on the default branch).
 #
@@ -59,14 +59,13 @@ jobs:
         run: |
           # Keep this variant list in sync with poll.yml's scan, build.yml's `cfg`,
           # publish.yml's `tags` (the last two hard-fail on an unknown variant) and
-          # release.docker.edge-connect.yml's publish matrix. Adding a variant means
-          # all five.
+          # release.docker.edge-connect.yml's publish matrix.
           case "$PAYLOAD_ENV" in
-            # Publishing is paused: skip it without failing the upstream sender's
-            # dispatch.
+            # Not published by these workflows: skip it without failing the upstream
+            # sender's dispatch.
             mainnet-beta)
               echo "ok=false" >> "$GITHUB_OUTPUT"
-              echo "::notice::mainnet-beta publishing is frozen; not rebuilding" ;;
+              echo "::notice::mainnet-beta is not published by these workflows; not rebuilding" ;;
             testnet|devnet)
               echo "env=$PAYLOAD_ENV" >> "$GITHUB_OUTPUT"
               echo "ok=true" >> "$GITHUB_OUTPUT"
