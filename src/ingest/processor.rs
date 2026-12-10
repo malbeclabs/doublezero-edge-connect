@@ -310,7 +310,7 @@ fn upsert_instrument(instruments: &crate::model::InstrumentSnapshot, inst: &Norm
             warn!(
                 venue = %inst.venue,
                 category = %inst.category,
-                symbol = %inst.symbol,
+                symbol = ?inst.symbol,
                 channel = inst.channel,
                 instrument_id = inst.instrument_id,
                 prev_price_exp = prev.price_exponent,

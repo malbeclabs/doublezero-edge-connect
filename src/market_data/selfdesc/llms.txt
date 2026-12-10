@@ -20,7 +20,8 @@
   every route and changes nothing.
 - Every response carries `Link: <terms URL>; rel="terms-of-service"`, and a `Cache-Control` that
   says how long it may be reused.
-- Free and keyless, with per-IP rate limits. A `429` or `503` carries `Retry-After`.
+- Free and keyless. A `429` means the server is full, not that this client is limited; it and a
+  `503` carry `Retry-After`, which says when to try again.
 
 ## Errors
 

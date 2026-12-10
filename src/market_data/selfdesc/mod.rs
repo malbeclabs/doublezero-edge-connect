@@ -2,9 +2,12 @@
 //! and `/robots.txt`.
 //!
 //! The three files are reviewed text compiled in, so the bytes served are the bytes reviewed. At
-//! start-up [`Files::new`] inserts the only values that are not: the terms URL into the document's
+//! start-up [`Files::new`] inserts the only values that are not: the base URL into the document's
+//! `servers` and in front of each root-relative `llms.txt` link, the terms URL into
 //! `info.termsOfService`, and the docs, status and terms links into `llms.txt`. An unset docs or
-//! status URL leaves no line, never a placeholder. The index is rendered by the builder each time
+//! status URL leaves no line, never a placeholder. The links are absolute because a file can reach
+//! its reader without the URL it was fetched from: a fetch tool that returns only the body, or a
+//! saved document fed to a code generator. The index is rendered by the builder each time
 //! the allowlist loads ([`render_index`]), so a venue taken off the allowlist leaves it in the same
 //! snapshot that stops serving it. Neither the index nor `llms.txt` reads the catalog: both are
 //! indexable, and a symbol is publisher text.
@@ -20,6 +23,10 @@ const LLMS: &str = include_str!("llms.txt");
 const ROBOTS: &str = include_str!("robots.txt");
 /// `info.termsOfService` in the reviewed document, quotes included, so the file is valid as it is.
 const TERMS_MARKER: &str = "\"https://terms.invalid/\"";
+/// `servers` in the reviewed document, which the base URL replaces.
+const SERVERS_MARKER: &str = r#""servers": [{ "url": "/" }]"#;
+/// How a root-relative link target starts in the reviewed `llms.txt`.
+const ROOT_LINK: &str = "](/";
 /// The `llms.txt` line its docs, status and terms links replace.
 const LINKS_MARKER: &str = "<!-- links -->";
 
@@ -48,7 +55,12 @@ pub struct Files {
 
 impl Files {
     pub fn new(urls: &IndexUrls) -> Self {
+        let base = urls.links.base.trim_end_matches('/');
         let terms = serde_json::to_string(&*urls.terms).expect("a string serializes");
+        let servers = format!(
+            r#""servers": [{{ "url": {} }}]"#,
+            serde_json::to_string(base).expect("a string serializes")
+        );
         let mut links = Vec::new();
         if let Some(docs) = &urls.links.docs {
             links.push(format!(
@@ -68,9 +80,12 @@ impl Files {
         Files {
             openapi: OPENAPI
                 .replacen(TERMS_MARKER, &terms, 1)
+                .replacen(SERVERS_MARKER, &servers, 1)
                 .into_bytes()
                 .into(),
+            // The base goes in before the links line is filled, which holds absolute URLs only.
             llms: LLMS
+                .replace(ROOT_LINK, &format!("]({base}/"))
                 .replacen(LINKS_MARKER, &links.join("\n"), 1)
                 .into_bytes()
                 .into(),
@@ -79,12 +94,9 @@ impl Files {
     }
 }
 
-/// The `GET /` body: the served venues in allowlist order, each with its markets list and, where
-/// the operator gave an `example_symbol`, an example quote URL. Every URL is absolute.
-pub fn render_index(allow: &Allowlist, urls: &IndexUrls) -> Arc<[u8]> {
-    let links = &urls.links;
-    let base = links.base.trim_end_matches('/');
-    // Several entries can share a venue id; the first example symbol among them is the venue's.
+/// The served venues in allowlist order, each with its example symbol if any entry gives one.
+/// Several entries can share a venue id; the first example symbol among them is the venue's.
+pub fn venue_examples(allow: &Allowlist) -> Vec<(&str, Option<&str>)> {
     let mut venues: Vec<(&str, Option<&str>)> = Vec::new();
     for f in allow.feeds.iter().filter(|f| !f.status.is_retired()) {
         match venues.iter_mut().find(|(v, _)| *v == &*f.venue) {
@@ -92,7 +104,15 @@ pub fn render_index(allow: &Allowlist, urls: &IndexUrls) -> Arc<[u8]> {
             None => venues.push((&f.venue, f.example_symbol.as_deref())),
         }
     }
-    let venues: Vec<Value> = venues
+    venues
+}
+
+/// The `GET /` body: the served venues in allowlist order, each with its markets list and, where
+/// the operator gave an `example_symbol`, an example quote URL. Every URL is absolute.
+pub fn render_index(allow: &Allowlist, urls: &IndexUrls) -> Arc<[u8]> {
+    let links = &urls.links;
+    let base = links.base.trim_end_matches('/');
+    let venues: Vec<Value> = venue_examples(allow)
         .into_iter()
         .map(|(venue, example)| {
             let mut v = json!({ "venue": venue, "markets": links.markets(venue, None) });
@@ -144,11 +164,16 @@ mod tests {
         }
     }
 
+    fn active() -> FeedStatus {
+        FeedStatus::Active {
+            quote_currency: "USDC".into(),
+        }
+    }
+
     fn feed(venue: &str, status: FeedStatus, example: Option<&str>) -> AllowedFeed {
         AllowedFeed {
             code: "edge-x".into(),
             venue: venue.into(),
-            quote_currency: Some("USDC".into()),
             threshold_ms: 5_000,
             retry_after_s: 5,
             asset_class: None,
@@ -196,10 +221,16 @@ mod tests {
     #[test]
     fn index_lists_served_venues_once_in_allowlist_order() {
         let a = allow(vec![
-            feed("hyperliquid", FeedStatus::Active, None),
+            feed("hyperliquid", active(), None),
             feed("old", retired(), Some("X")),
-            feed("hyperliquid-xyz", FeedStatus::Halted, None),
-            feed("hyperliquid", FeedStatus::Active, Some("BTC")),
+            feed(
+                "hyperliquid-xyz",
+                FeedStatus::Halted {
+                    quote_currency: "USDC".into(),
+                },
+                None,
+            ),
+            feed("hyperliquid", active(), Some("BTC")),
         ]);
         let i = index(&a, &urls(None, None));
         let venues = i["venues"].as_array().unwrap();
@@ -223,7 +254,7 @@ mod tests {
 
     #[test]
     fn index_example_is_a_canonical_quote_url() {
-        let a = allow(vec![feed("v", FeedStatus::Active, Some("xyz:TSLA/B"))]);
+        let a = allow(vec![feed("v", active(), Some("xyz:TSLA/B"))]);
         assert_eq!(
             index(&a, &urls(None, None))["venues"][0]["example_quote"],
             "https://api.test/v1/quote?venue=v&symbol=xyz:TSLA/B"
@@ -296,6 +327,25 @@ mod tests {
     }
 
     #[test]
+    fn served_files_link_absolutely_from_the_base() {
+        for base in ["https://api.test", "https://api.test/"] {
+            let mut u = urls(Some("https://docs.test/"), None);
+            u.links.base = base.into();
+            let files = Files::new(&u);
+            let llms = std::str::from_utf8(&files.llms).unwrap();
+            assert!(!llms.contains(ROOT_LINK), "{llms}");
+            assert!(llms.contains("[API index](https://api.test/)"), "{llms}");
+            assert!(
+                llms.contains("[OpenAPI document](https://api.test/openapi.json)"),
+                "{llms}"
+            );
+            assert!(llms.contains("[Docs](https://docs.test/)"), "{llms}");
+            let doc: Value = serde_json::from_slice(&files.openapi).unwrap();
+            assert_eq!(doc["servers"], json!([{ "url": "https://api.test" }]));
+        }
+    }
+
+    #[test]
     fn llms_relative_links_are_routes() {
         let mut rest = LLMS;
         let mut seen = 0;
@@ -311,13 +361,15 @@ mod tests {
     }
 
     #[test]
-    fn openapi_carries_the_terms_url_and_nothing_else_changes() {
+    fn openapi_carries_the_terms_and_base_urls_and_nothing_else_changes() {
         assert_eq!(OPENAPI.matches(TERMS_MARKER).count(), 1);
+        assert_eq!(OPENAPI.matches(SERVERS_MARKER).count(), 1);
         let served = Files::new(&urls(Some("https://docs.test/"), None)).openapi;
         let doc: Value = serde_json::from_slice(&served).unwrap();
         assert_eq!(doc["info"]["termsOfService"], "https://terms.test/t");
         let mut reviewed = document();
         reviewed["info"]["termsOfService"] = json!("https://terms.test/t");
+        reviewed["servers"] = json!([{ "url": "https://api.test" }]);
         assert_eq!(doc, reviewed);
         assert!(!std::str::from_utf8(&served)
             .unwrap()
@@ -470,7 +522,7 @@ mod tests {
         let doc = document();
         let schema = |name: &str| json!({ "$ref": format!("#/components/schemas/{name}") });
 
-        let a = allow(vec![feed("hyperliquid", FeedStatus::Active, Some("BTC"))]);
+        let a = allow(vec![feed("hyperliquid", active(), Some("BTC"))]);
         let i = index(
             &a,
             &urls(Some("https://docs.test"), Some("https://status.test")),

@@ -292,8 +292,9 @@ pub fn check_url(url: &str) -> Result<(), &'static str> {
     }
 }
 
-/// [`check_url`], plus no path but `/`: the OpenAPI `servers` entry and the `/llms.txt` links are
-/// root-relative, so a client given a base under a path would call the host root and miss the API.
+/// [`check_url`], plus no path but `/`: the API is served from the host root, and the OpenAPI
+/// `servers` entry and the `/llms.txt` links are the base plus a root path, so a base under a path
+/// would send a client to URLs the server does not answer.
 pub fn check_base_url(url: &str) -> Result<(), &'static str> {
     check_url(url)?;
     match reqwest::Url::parse(url) {

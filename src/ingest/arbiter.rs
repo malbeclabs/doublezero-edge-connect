@@ -2513,7 +2513,7 @@ impl Arbiter {
                     warn!(
                         venue = %q.venue,
                         source_id = q.source_id,
-                        symbol = %q.symbol,
+                        symbol = ?q.symbol,
                         id = q.venue_update_id,
                         "two contents under one venue update id: not using the field for this \
                          source for {}s",
@@ -3878,7 +3878,7 @@ impl Arbiter {
                         self.no_id_conflict_logged = true;
                         warn!(
                             venue = %t.venue,
-                            symbol = %t.symbol,
+                            symbol = ?t.symbol,
                             "a second publisher is emitting trades with no venue trade id: the \
                              tape is double-printing (one tape owner per venue is the sentinel \
                              bypass's precondition)"
@@ -4134,7 +4134,7 @@ impl Arbiter {
                         info!(
                         venue = %b.venue,
                         category = %key.1,
-                        symbol = %b.symbol,
+                        symbol = ?b.symbol,
                         instrument_id = b.instrument_id,
                         reason,
                         from = ?prev,
