@@ -159,13 +159,14 @@ if pgrep -f doublezero-qaagent >/dev/null 2>&1; then
   skip "doublezero-qaagent is running on this host — the doublezero QA may be mid-run."
 fi
 
-# Reclaim the host before installing: a QA server can carry a leftover doublezero
-# connection from a previous run, which would collide with our --network host
-# bridge. We hold the flock and there is no foreign qaagent, so anything here is a
-# leftover — disconnect it and start from a clean slate.
+# Reclaim the host before installing, but only what this QA owns: a leftover
+# dz-qa-* container from an earlier run that died before its teardown. Holding the
+# flock and seeing no qaagent does NOT establish ownership of any other tunnel — a
+# host-installed client or a non-QA edge-connect container may be a real user's
+# live connection — so a doublezero1 still present once our own containers are gone
+# is somebody else's: skip rather than disconnect it or delete its interface.
 reclaim_host() {
   local c leftovers gone=""
-  # 1. Leftover edge-connect QA containers (ours): disconnect gracefully, then remove.
   leftovers="$($SUDO docker ps -aq --filter "name=^dz-qa-" 2>/dev/null || true)"
   if [ -n "$leftovers" ]; then
     warn "reclaim: found leftover dz-qa-* container(s); 'doublezero disconnect' + remove."
@@ -174,25 +175,16 @@ reclaim_host() {
       $SUDO docker rm -f "$c" >/dev/null 2>&1 || true
     done
   fi
-  # 2. A host-installed doublezero client (not in a container): disconnect it too.
-  if command -v doublezero >/dev/null 2>&1; then
-    $SUDO doublezero disconnect >/dev/null 2>&1 || doublezero disconnect >/dev/null 2>&1 || true
-  fi
-  # 3. Confirm the tunnel is gone (give a graceful disconnect a moment to land).
   ip link show doublezero1 >/dev/null 2>&1 || { info "reclaim: host has no doublezero connection."; return 0; }
-  warn "reclaim: doublezero1 still present; waiting for it to drop."
-  for _ in $(seq 1 "$TEARDOWN_VERIFY_TIMEOUT"); do
-    ip link show doublezero1 >/dev/null 2>&1 || { gone=1; break; }
-    sleep 1
-  done
-  # 4. Last resort: delete an orphaned tunnel interface (no owning daemon/container).
-  if [ -z "$gone" ]; then
-    warn "reclaim: deleting orphaned doublezero1 interface."
-    $SUDO ip link delete doublezero1 >/dev/null 2>&1 || true
-    ip link show doublezero1 >/dev/null 2>&1 \
-      && die "could not reclaim host: doublezero1 persists; refusing to install onto a connected host."
+  if [ -n "$leftovers" ]; then
+    # Give our own container's graceful disconnect a moment to land.
+    for _ in $(seq 1 "$TEARDOWN_VERIFY_TIMEOUT"); do
+      ip link show doublezero1 >/dev/null 2>&1 || { gone=1; break; }
+      sleep 1
+    done
+    [ -n "$gone" ] && { info "reclaim: leftover QA connection removed."; return 0; }
   fi
-  info "reclaim: host disconnected from doublezero."
+  skip "doublezero1 is present and not owned by a dz-qa-* container — a non-QA DoubleZero connection is live on this host; not touching it."
 }
 reclaim_host
 
@@ -221,7 +213,7 @@ teardown() {
 # tunnel or container would poison the next env/run. Only enforced on success (a
 # failed run already reported its problem; teardown is still best-effort).
 verify_clean() {
-  if $SUDO docker ps -aq --filter "name=^${DZ_NAME}$" 2>/dev/null | grep -q .; then
+  if $SUDO docker ps -aq --filter "name=^${DZ_NAME}$" 2>/dev/null | grep . >/dev/null; then
     die "T0 FAILED: container ${DZ_NAME} still present after teardown."
   fi
   local gone=""
@@ -267,31 +259,37 @@ gauge_any_eq() {
     END { exit found ? 0 : 1 }'
 }
 
+# Note: never `producer | grep -q` here. Under pipefail, grep -q exits on the first
+# match and the producer (docker logs, curl) can die of SIGPIPE, turning a match into
+# a non-zero pipeline. `grep … >/dev/null` reads to EOF, so the status is grep's own.
+#
 # wait_a1: 0 if the container is running and logged "doublezerod ready" within
 # INSTALL_READY_TIMEOUT; 1 on timeout or early exit. No side effects (callers decide
 # how to treat failure — a hard fail in normal mode, inconclusive in negative mode).
 wait_a1() {
   local _
   for _ in $(seq 1 "$INSTALL_READY_TIMEOUT"); do
-    $SUDO docker ps -q --filter "name=^${DZ_NAME}$" | grep -q . || return 1  # exited early
-    dlogs | grep -q "doublezerod ready" && return 0
+    $SUDO docker ps -q --filter "name=^${DZ_NAME}$" | grep . >/dev/null || return 1  # exited early
+    dlogs | grep "doublezerod ready" >/dev/null && return 0
     sleep 1
   done
   return 1
 }
 
 status_json() { $SUDO docker exec "$DZ_NAME" doublezero status --json 2>/dev/null; }
-# status_is_up: 0 iff the tunnel session is up. Schema + values mirror the doublezero
-# qaagent (e2e/internal/rpc/agent.go, IsStatusUp).
+# status_is_up: 0 iff the tunnel session is up. Schema mirrors the doublezero qaagent
+# (e2e/internal/rpc/agent.go, IsStatusUp); the live values are the ones the installer
+# and entrypoint accept (scripts/connect.sh dz_connected, docker-entrypoint.sh): a
+# unicast session reports "BGP Session Up", a multicast one "PIM Adjacency Up". Each
+# is matched exactly — a substring would let "disconnected" pass as "connected".
 status_is_up() {
   local out; out="$(status_json)" || return 1
   if command -v jq >/dev/null 2>&1; then
     printf '%s' "$out" | jq -e '
       [ .[]? | .response.doublezero_status.session_status ]
-      | any(. == "BGP Session Up" or . == "up")' >/dev/null 2>&1
+      | any(. == "BGP Session Up" or . == "PIM Adjacency Up" or . == "up")' >/dev/null 2>&1
   else
-    $SUDO docker exec "$DZ_NAME" doublezero status 2>/dev/null \
-      | grep -Eqi 'bgp session up|session[_ ]status[": ]+up|connected'
+    [[ "$out" =~ \"session_status\"[[:space:]]*:[[:space:]]*\"(BGP\ Session\ Up|PIM\ Adjacency\ Up|up)\" ]]
   fi
 }
 # wait_a2 <timeout>: 0 if the session comes up within <timeout>s, else 1.
@@ -303,6 +301,13 @@ wait_a2() {
   done
   return 1
 }
+
+# T1.8 baseline: the host key file's state before the installer runs, so an operator's
+# pre-existing key is not mistaken for one this run wrote (and one this run wrote is
+# not excused because a key happened to be there already).
+HOST_KEY=/root/.config/doublezero/id.json
+host_key_state() { $SUDO sha256sum "$HOST_KEY" 2>/dev/null | cut -d' ' -f1 || true; }
+HOST_KEY_BEFORE="$(host_key_state)"
 
 # ----------------------------------------------------------------------------
 # 1. run the published one-liner, exactly as a user would
@@ -334,9 +339,20 @@ run_installer() {
 # ----------------------------------------------------------------------------
 if [ "$DZ_QA_NEGATIVE" = 1 ]; then
   info "Tier 0 negative self-test: unprovisioned secret → expecting NO tunnel."
-  if ! run_installer; then
-    info "T0-neg: installer refused to proceed (access-pass pre-check caught the miss) — correct."
-    SUCCESS=1; exit 0
+  NEG_LOG="$SCRATCH/installer.log"
+  set +e
+  run_installer 2>&1 | tee "$NEG_LOG"
+  neg_rc=${PIPESTATUS[0]}
+  set -e
+  if [ "$neg_rc" -ne 0 ]; then
+    # Only the pre-check's own refusal (scripts/connect.sh, reached when DZ_CLIENT_IP
+    # is set and no pass covers it) proves denial. Any other installer failure — a bad
+    # token, a failed pull, a docker permission error — exercised nothing.
+    if grep -F "is not authorized to connect to DoubleZero" "$NEG_LOG" >/dev/null; then
+      pass "T0-neg: installer refused with an explicit access-pass rejection — correct."
+      SUCCESS=1; exit 0
+    fi
+    die "T0-neg inconclusive: the installer exited ${neg_rc} without an access-pass rejection (an install problem, not a denied connection)."
   fi
   wait_a1 || die "T0-neg inconclusive: container did not come ready (install problem, not an access-pass miss)."
   info "T0-neg: container ready; confirming the tunnel does NOT come up (<=${NEG_TUNNEL_TIMEOUT}s)."
@@ -370,7 +386,7 @@ info "Tier 1: integrity checks."
 
 # T1.1 no panics / fatals in the bridge logs (a Rust panic is a hard failure even
 # if --restart bounces the container).
-if dlogs | grep -Eq 'panicked at|thread .* panicked|\bFATAL\b'; then
+if dlogs | grep -E 'panicked at|thread .* panicked|\bFATAL\b' >/dev/null; then
   fail "T1.1 FAILED: panic/fatal found in bridge logs."
 fi
 pass "T1.1: no panic/fatal in logs."
@@ -383,7 +399,7 @@ read -r running restarts < <($SUDO docker inspect -f '{{.State.Running}} {{.Rest
 pass "T1.2: container stable (running, 0 restarts)."
 
 # T1.3 the data-plane tunnel interface exists and is UP on the host.
-if ! ip -o link show doublezero1 2>/dev/null | grep -qE 'state (UP|UNKNOWN)|<[^>]*\bUP\b'; then
+if ! ip -o link show doublezero1 2>/dev/null | grep -E 'state (UP|UNKNOWN)|<[^>]*\bUP\b' >/dev/null; then
   fail "T1.3 FAILED: doublezero1 interface is missing or not UP on the host."
 fi
 pass "T1.3: doublezero1 interface is UP."
@@ -412,7 +428,7 @@ else
     if command -v jq >/dev/null 2>&1; then
       printf '%s' "$lat" | jq -e 'any(.[]?; (.avg_latency_ns // 0) > 0)' >/dev/null 2>&1 && { latency_ok=1; break; }
     else
-      printf '%s' "$lat" | grep -Eq '[0-9]+' && { latency_ok=1; break; }
+      [[ "$lat" =~ \"avg_latency_ns\"[[:space:]]*:[[:space:]]*[1-9][0-9]* ]] && { latency_ok=1; break; }
     fi
     sleep 1
   done
@@ -429,7 +445,7 @@ for _ in $(seq 1 20); do
   sleep 1
 done
 [ -n "$health_ok" ] || fail "T1.6 FAILED: metrics /healthz not 200 at ${METRICS_URL} (bridge not serving?)."
-scrape_metrics | grep -q '^dz_' || fail "T1.6 FAILED: /metrics returned no dz_ series."
+scrape_metrics | grep '^dz_' >/dev/null || fail "T1.6 FAILED: /metrics returned no dz_ series."
 pass "T1.6: metrics + /healthz endpoint serving."
 
 # T1.7 running image matches the expected environment (catches a mislabeled/stale
@@ -447,8 +463,11 @@ fi
 # T1.8 a token-derived key is never written to host disk (the installer's promise).
 case "$DZ_SECRET" in
   DZ_*)
-    if $SUDO test -e /root/.config/doublezero/id.json 2>/dev/null; then
-      warn "T1.8: /root/.config/doublezero/id.json exists on the host — token keys should live only in the container. Investigate."
+    host_key_after="$(host_key_state)"
+    if [ "$host_key_after" != "$HOST_KEY_BEFORE" ]; then
+      fail "T1.8 FAILED: ${HOST_KEY} was $([ -z "$HOST_KEY_BEFORE" ] && echo created || echo modified) on the host during install — a token-derived key must live only in the container."
+    elif [ -n "$host_key_after" ]; then
+      pass "T1.8: ${HOST_KEY} pre-dates this run and is unchanged (token key not written to host disk)."
     else
       pass "T1.8: token key not present on host disk."
     fi ;;
@@ -464,7 +483,7 @@ if [ "$DZ_QA_EXPECT_FEED" = 1 ]; then
   # T2.1 the reconciler activated the WS sink (subscription took effect).
   sink_ok=""
   for _ in $(seq 1 "$FEED_TIMEOUT"); do
-    dlogs | grep -q "activating WebSocket sink" && { sink_ok=1; break; }
+    dlogs | grep "activating WebSocket sink" >/dev/null && { sink_ok=1; break; }
     sleep 1
   done
   [ -n "$sink_ok" ] || fail "T2.1 FAILED: WS sink not activated within ${FEED_TIMEOUT}s (host subscribed to a market-data group?)."
@@ -484,23 +503,26 @@ if [ "$DZ_QA_EXPECT_FEED" = 1 ]; then
   [ -n "$mcast_ok" ] || fail "T2.2 FAILED: no inner multicast received / no feed up (dz_datagrams_received_total==0). Check GRE + host firewall on doublezero1."
   pass "T2.2: inner multicast flowing (dz_datagrams_received_total>0, dz_feed_up=1)."
 
-  # T2.3 normalized market data is being produced (quotes and/or trades admitted).
+  # T2.3 normalized market data is being produced: quotes, trades or depth admitted.
+  # Depth counts on its own: a host subscribed only to a market-by-order group
+  # (edge-hyper-*-mbo) emits neither quotes nor trades — those rows carry no tape.
   data_ok=""
   for _ in $(seq 1 "$FEED_TIMEOUT"); do
     m="$(scrape_metrics)"
     q="$(metric_sum "$m" dz_quotes_admitted_total)"; t="$(metric_sum "$m" dz_trades_admitted_total)"
-    if [ $((q + t)) -gt 0 ]; then data_ok=1; break; fi
+    d="$(metric_sum "$m" dz_depth_admitted_total)"
+    if [ $((q + t + d)) -gt 0 ]; then data_ok=1; break; fi
     sleep 1
   done
-  [ -n "$data_ok" ] || fail "T2.3 FAILED: no quotes/trades admitted within ${FEED_TIMEOUT}s."
+  [ -n "$data_ok" ] || fail "T2.3 FAILED: no quotes/trades/depth admitted within ${FEED_TIMEOUT}s."
   pass "T2.3: normalized market data admitted."
 
   # T2.4 the WS actually serves valid PROTOCOL.md frames end-to-end.
   command -v python3 >/dev/null 2>&1 || fail "T2.4 FAILED: python3 needed for the WS probe."
   if WS_QA_PORT="$WS_QA_PORT" WS_READ_TIMEOUT="$FEED_TIMEOUT" python3 "$HERE/ws_probe.py"; then
-    pass "T2.4: WS served an instrument definition + a market-data message."
+    pass "T2.4: WS served a valid instrument definition + a valid market-data message."
   else
-    fail "T2.4 FAILED: WS did not serve both an instrument and a market-data frame."
+    fail "T2.4 FAILED: WS did not serve both a valid instrument and a valid market-data frame (or served a malformed one)."
   fi
 else
   info "Tier 2 skipped (DZ_QA_EXPECT_FEED!=1): WS serving is subscription-gated and not asserted."
@@ -530,7 +552,7 @@ fi
 if [ "$DZ_QA_EXPECT_SHREDS" = 1 ]; then
   shred_ok=""
   for _ in $(seq 1 "$FEED_TIMEOUT"); do
-    if dlogs | grep -q "activating shred forwarder" \
+    if dlogs | grep "activating shred forwarder" >/dev/null \
        && [ "$(metric_sum "$(scrape_metrics)" dz_shred_forwarded_total)" -gt 0 ]; then
       shred_ok=1; break
     fi

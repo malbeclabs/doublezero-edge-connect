@@ -25,8 +25,11 @@ For each environment (run once per env), in tiers:
 did not exit early.
 
 **A2 — connect:** `doublezero status --json` reports the tunnel session **up**
-(`session_status == "BGP Session Up"`, legacy `"up"`) within a timeout. Schema and
-values mirror the doublezero qaagent (`e2e/internal/rpc/agent.go`, `IsStatusUp`).
+(`session_status` exactly `"BGP Session Up"` or, for a multicast session,
+`"PIM Adjacency Up"`; legacy `"up"`) within a timeout. The schema mirrors the
+doublezero qaagent (`e2e/internal/rpc/agent.go`, `IsStatusUp`) and the values are the
+ones the installer and entrypoint accept. Without `jq` the same exact values are
+matched in the JSON, never a substring of the human table.
 
 **Tier 1 — deterministic integrity** (always; no feed subscription needed):
 
@@ -46,6 +49,9 @@ values mirror the doublezero qaagent (`e2e/internal/rpc/agent.go`, `IsStatusUp`)
   — catches a mislabeled/stale pull (skipped if `DZ_IMAGE` is overridden).
 - **T1.8** a **token**-derived key is not written to host disk (the installer's
   promise; skipped when `DZ_SECRET` is a file path, which is bind-mounted by design).
+  `/root/.config/doublezero/id.json` is fingerprinted before the install and the run
+  **fails** if the install created or changed it; an operator's pre-existing,
+  unchanged key passes.
 
 **Tier 2 — the market-data product path** (opt-in via `DZ_QA_EXPECT_FEED=1`; the
 host must be **subscribed to a market-data group**, else these are non-deterministic
@@ -56,11 +62,15 @@ and skipped):
   `dz_feed_up == 1`) — this catches the exact **silent** failure the installer can
   only *warn* about (a default-deny host firewall dropping the decapsulated inner
   multicast on `doublezero1`) and that A2 cannot see.
-- **T2.3** normalized data is produced (`dz_quotes_admitted_total` /
-  `dz_trades_admitted_total` > 0).
+- **T2.3** normalized data is produced (`dz_quotes_admitted_total` +
+  `dz_trades_admitted_total` + `dz_depth_admitted_total` > 0 — depth counts on its
+  own, since a host subscribed only to a market-by-order group carries no tape).
 - **T2.4** the WS serves valid PROTOCOL.md frames end-to-end: a stdlib-only client
   (`ws_probe.py`) connects to `ws://127.0.0.1:<WS_QA_PORT>` and sees an `instrument`
-  definition **and** a market-data message (`quote`/`trade`/`midpoint`/`depth`).
+  definition **and** a market-data message (`quote`/`trade`/`midpoint`/`depth`/`book`/
+  `order_book`), each checked for the fields and types PROTOCOL.md requires; any
+  malformed frame of those types fails the check. It answers server pings, so a read
+  window longer than the sink's idle timeout does not get it reaped.
 
 **Tier 3 — robustness:**
 
@@ -76,10 +86,12 @@ and skipped):
   host is asserted clean — no `dz-qa-*` container and **no `doublezero1`** — so a
   leaked tunnel can't poison the next env/run.
 - **Negative self-test** (opt-in via `DZ_QA_NEGATIVE=1`, run with a secret whose IP
-  has **no access pass**): the tunnel must **not** come up (or the installer's
-  pre-check must refuse). If it *does* connect, the harness fails loudly — this is
-  what proves A2 can tell a broken connection from a good one (no false green).
-  Skips Tiers 1–3.
+  has **no access pass**): the tunnel must **not** come up, or the installer must
+  refuse with its explicit access-pass rejection (`… is not authorized to connect to
+  DoubleZero …`, printed when `DZ_QA_CLIENT_IP` is set). Any other installer failure
+  is reported as **inconclusive** (non-zero), since it exercised no denial. If the
+  tunnel *does* connect, the harness fails loudly — this is what proves A2 can tell
+  a broken connection from a good one (no false green). Skips Tiers 1–3.
 
   ```bash
   DZ_SECRET=DZ_<unprovisioned> DZ_QA_NEGATIVE=1 bash tests/qa/connect_e2e.sh --env testnet
@@ -97,10 +109,10 @@ DZ_SECRET=DZ_…  bash tests/qa/connect_e2e.sh --env testnet
 DZ_SECRET=DZ_…  bash tests/qa/connect_e2e.sh --env mainnet-beta
 ```
 
-Before installing, the harness **reclaims the host**: if the server carries a
-leftover doublezero connection from an earlier run, it runs `doublezero disconnect`
-(and removes any leftover `dz-qa-*` container) so the install starts from a clean
-slate. On exit it always tears down — `doublezero disconnect`, then removes the
+Before installing, the harness **reclaims what it owns**: a leftover `dz-qa-*`
+container from an earlier run is `doublezero disconnect`-ed and removed. Any other
+`doublezero1` on the host — a host-installed client or a non-QA container — may be a
+real user's live connection, so the run **skips** rather than touch it. On exit it always tears down — `doublezero disconnect`, then removes the
 container **and the pulled image** (`DZ_QA_REMOVE_IMAGE=0` to keep it) — so the
 server is left ready for the next QA run.
 
@@ -160,10 +172,10 @@ The harness guards against this:
    - **skips** if a `doublezero-qaagent` is running — that signals the doublezero
      *client* QA infra is active, and we won't tear its connection out from under
      it (coordinate via the flock / a dedicated runner instead);
-   - otherwise **reclaims** the host: a leftover `doublezero1` (from an earlier run,
-     safe to disconnect since we hold the lock and there's no foreign qaagent) is
-     `doublezero disconnect`-ed — via a leftover `dz-qa-*` container or a
-     host-installed CLI — and, as a last resort, an orphaned interface is deleted.
+   - otherwise reclaims only its own leftovers (`dz-qa-*` containers), and
+     **skips** if a `doublezero1` remains after that: holding the lock and seeing no
+     qaagent does not make a tunnel ours, so the harness never disconnects a
+     host-installed client or deletes an interface it cannot attribute to a QA run.
 
    For full safety on a shared host, have the doublezero QA take the same
    `/var/lock/dz-qa.lock`, and schedule this workflow in a different window than
