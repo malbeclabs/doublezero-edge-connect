@@ -14,8 +14,10 @@
 
 use crate::market_data::{
     native::Links,
-    native_routes,
+    native_routes::{self, Outcome},
+    params::{self, MARKETS_KEYS, QUOTE_KEYS},
     response::{cache_control, common_headers, CachePolicy, Problem, ProblemKind},
+    selfdesc::Files,
     server::{own_error, FtResponse, Request, RequestCtx},
 };
 
@@ -28,12 +30,16 @@ pub const READYZ: &str = "/readyz";
 pub const QUOTE: &str = "/v1/quote";
 pub const MARKETS: &str = "/v1/markets";
 
-/// `(method, path, handler)`, matched on the exact path as sent. A `GET` route answers `HEAD`
-/// too; the server drops the body.
-pub const ROUTES: &[(&str, &str, Handler)] = &[
-    ("GET", "/", index),
-    ("GET", QUOTE, native_routes::quote_route),
-    ("GET", MARKETS, native_routes::markets_route),
+/// `(method, path, parameters, handler)`, matched on the exact path as sent. `parameters` are the
+/// query keys the route takes besides `client`, which `/openapi.json` must list. A `GET` route
+/// answers `HEAD` too; the server drops the body.
+pub const ROUTES: &[(&str, &str, &[&str], Handler)] = &[
+    ("GET", "/", &[], index),
+    ("GET", "/openapi.json", &[], openapi),
+    ("GET", "/llms.txt", &[], llms),
+    ("GET", "/robots.txt", &[], robots),
+    ("GET", QUOTE, QUOTE_KEYS, native_routes::quote_route),
+    ("GET", MARKETS, MARKETS_KEYS, native_routes::markets_route),
 ];
 
 /// Links and terms the routes put in their answers, built once at server start so a handler never
@@ -46,6 +52,8 @@ pub struct RouteConfig {
     /// The terms `Link` value every response carries, from [`terms_link`]. Empty sends none; `main`
     /// refuses to start the server without a terms URL.
     pub terms_link: String,
+    /// `/openapi.json`, `/llms.txt` and `/robots.txt` as served.
+    pub files: Files,
 }
 
 /// The `Link` header value naming the terms of service (RFC 6903). `url` has passed
@@ -69,8 +77,8 @@ pub fn route(req: &Request, ctx: &RequestCtx) -> FtResponse {
     }
     ROUTES
         .iter()
-        .find(|(m, p, _)| *m == method && *p == req.path)
-        .map(|(_, _, handler)| handler(req, ctx))
+        .find(|(m, p, ..)| *m == method && *p == req.path)
+        .map(|(.., handler)| handler(req, ctx))
         .unwrap_or_else(|| own_error(ProblemKind::UnknownRoute, &ctx.config))
 }
 
@@ -163,19 +171,64 @@ fn readyz(ctx: &RequestCtx) -> FtResponse {
 
 /// `GET /`: the index the builder rendered when the allowlist loaded. Not gated on readiness: it
 /// describes the API, not the market. It depends on nothing but the snapshot, so it is cached like
-/// any other answer fixed by the cache key and the snapshot, but only with no query: it reads none,
-/// so each query would be one more cached copy a caller could mint.
+/// any other answer fixed by the cache key and the snapshot.
 fn index(req: &Request, ctx: &RequestCtx) -> FtResponse {
+    let body = &ctx.snapshot.index;
+    // Only the placeholder before the builder's first snapshot is empty.
+    if body.is_empty() {
+        return native_routes::render(Outcome::NotReady, &ctx.config.links);
+    }
+    meta(req, ctx, "application/json", body, CachePolicy::Negative)
+}
+
+fn openapi(req: &Request, ctx: &RequestCtx) -> FtResponse {
+    let body = &ctx.config.files.openapi;
+    meta(req, ctx, "application/json", body, CachePolicy::Static)
+}
+
+fn llms(req: &Request, ctx: &RequestCtx) -> FtResponse {
+    meta(
+        req,
+        ctx,
+        TEXT_PLAIN,
+        &ctx.config.files.llms,
+        CachePolicy::Static,
+    )
+}
+
+fn robots(req: &Request, ctx: &RequestCtx) -> FtResponse {
+    meta(
+        req,
+        ctx,
+        TEXT_PLAIN,
+        &ctx.config.files.robots,
+        CachePolicy::Static,
+    )
+}
+
+/// A route that takes no parameter but `client`, under the same rules as the data routes. Its
+/// answer is cached only with no query: it reads none, so each query would be one more cached copy
+/// a caller could mint.
+fn meta(
+    req: &Request,
+    ctx: &RequestCtx,
+    content_type: &'static str,
+    body: &[u8],
+    policy: CachePolicy,
+) -> FtResponse {
+    if let Err(e) = params::parse_none(req) {
+        return native_routes::render(Outcome::Refused(e), &ctx.config.links);
+    }
     let policy = if req.raw_query.is_empty() {
-        CachePolicy::Negative
+        policy
     } else {
         CachePolicy::NoStore
     };
     FtResponse {
         status: 200,
-        content_type: TEXT_PLAIN,
+        content_type,
         headers: vec![("Cache-Control", cache_control(policy).into())],
-        body: ctx.snapshot.index.to_vec(),
+        body: body.to_vec(),
     }
 }
 
@@ -259,7 +312,7 @@ mod tests {
 
     #[test]
     fn route_dispatches_only_from_routes() {
-        for (method, path, _) in ROUTES {
+        for (method, path, ..) in ROUTES {
             let req = Request {
                 method: (*method).into(),
                 ..get(path)
@@ -280,7 +333,7 @@ mod tests {
 
     #[test]
     fn readyz_is_not_in_routes() {
-        assert!(ROUTES.iter().all(|(_, p, _)| *p != READYZ));
+        assert!(ROUTES.iter().all(|(_, p, ..)| *p != READYZ));
     }
 
     #[test]
@@ -292,6 +345,12 @@ mod tests {
         assert_eq!(r.body, index);
         // Served while not ready too: it describes the API, not the market.
         assert_eq!(route(&get("/"), &ctx(unready_fixture())).status, 200);
+        // Before the first build there is no index to serve.
+        let mut s = fixture();
+        s.index = Arc::from(&[][..]);
+        let r = route(&get("/"), &ctx(s));
+        assert_eq!(r.status, 503);
+        assert_eq!(header(&r, "cache-control"), Some("no-store"));
     }
 
     #[test]
@@ -311,16 +370,36 @@ mod tests {
     }
 
     #[test]
-    fn root_is_cached_as_a_snapshot_answer_only_with_no_query() {
-        for target in ["/?venue=x", "/?client=a"] {
-            let r = route(&get(target), &ctx(fixture()));
-            assert_eq!(header(&r, "cache-control"), Some("no-store"), "{target}");
+    fn meta_routes_are_cached_only_with_no_query() {
+        for (path, policy) in [
+            ("/", CachePolicy::Negative),
+            ("/openapi.json", CachePolicy::Static),
+            ("/llms.txt", CachePolicy::Static),
+            ("/robots.txt", CachePolicy::Static),
+        ] {
+            let r = route(&get(path), &ctx(fixture()));
+            assert_eq!(r.status, 200, "{path}");
+            assert_eq!(header(&r, "cache-control"), Some(cache_control(policy)));
+            let r = route(&get(&format!("{path}?client=a")), &ctx(fixture()));
+            assert_eq!(r.status, 200, "{path}");
+            assert_eq!(header(&r, "cache-control"), Some("no-store"), "{path}");
         }
-        let r = route(&get("/"), &ctx(fixture()));
-        assert_eq!(
-            header(&r, "cache-control"),
-            Some(cache_control(CachePolicy::Negative))
-        );
+    }
+
+    #[test]
+    fn meta_routes_refuse_any_parameter_but_client() {
+        for path in ["/", "/openapi.json", "/llms.txt", "/robots.txt"] {
+            for query in ["x=1", "venue=hyperliquid", "&", "client=a&client=b&x"] {
+                let r = route(&get(&format!("{path}?{query}")), &ctx(fixture()));
+                assert_eq!(r.status, 400, "{path}?{query}");
+                assert_eq!(header(&r, "cache-control"), Some("no-store"));
+                let b: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                assert!(b["code"] == "unknown-parameter" || b["code"] == "invalid-parameter");
+            }
+            let r = route(&get(&format!("{path}?x=1")), &ctx(fixture()));
+            let b: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(b["allowed"], serde_json::json!([]), "{path}");
+        }
     }
 
     #[test]
@@ -685,6 +764,8 @@ mod tests {
                 "/".to_string(),
                 "/robots.txt".into(),
                 "/openapi.json".into(),
+                "/llms.txt".into(),
+                "/?x=1".into(),
                 "/v1/markets?venue=hyperliquid".into(),
                 "/v1/markets?venue=kalshi".into(),
                 "/v1/markets?venue=phoenix".into(),
@@ -776,10 +857,14 @@ mod tests {
             .0
         }
 
+        fn indexable(name: &str, r: &Resp) -> bool {
+            r.status == 200 && ["/", "/openapi.json", "/llms.txt"].contains(&name)
+        }
+
         #[test]
         fn noindex_on_every_response_but_the_indexable_200s() {
             for (name, r) in every_case(server()) {
-                let indexable = r.status == 200 && name == "/";
+                let indexable = indexable(&name, &r);
                 assert_eq!(r.header("x-robots-tag").is_none(), indexable, "{name}");
                 if !indexable {
                     assert_eq!(r.header("x-robots-tag"), Some("noindex"), "{name}");
@@ -802,7 +887,7 @@ mod tests {
                     "vary",
                     "x-content-type-options",
                 ];
-                if !(r.status == 200 && name == "/") {
+                if !indexable(&name, &r) {
                     want.push("x-robots-tag");
                 }
                 if r.status == 405 {
@@ -819,6 +904,27 @@ mod tests {
                     .collect();
                 got.sort_unstable();
                 assert_eq!(got, want, "{name} ({})", r.status);
+            }
+        }
+
+        #[test]
+        fn meta_routes_answer_with_their_content_types_and_files() {
+            let addr = server();
+            let files = &testing::route_config().files;
+            for (path, ty, body) in [
+                ("/", "application/json", &snapshot().index),
+                ("/openapi.json", "application/json", &files.openapi),
+                ("/llms.txt", "text/plain; charset=utf-8", &files.llms),
+                ("/robots.txt", "text/plain; charset=utf-8", &files.robots),
+            ] {
+                let r = get(addr, path);
+                assert_eq!(r.status, 200, "{path}");
+                assert_eq!(r.header("content-type"), Some(ty), "{path}");
+                assert!(!body.is_empty(), "{path}");
+                assert_eq!(&r.body[..], &body[..], "{path}");
+                let r = request(addr, "POST", path);
+                problem(&r, 405, "method-not-allowed");
+                assert_eq!(r.header("allow"), Some("GET, HEAD"));
             }
         }
 

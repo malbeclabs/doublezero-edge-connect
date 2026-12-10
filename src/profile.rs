@@ -305,6 +305,7 @@ pub const REVIEWED_ARGS: &[(&str, Coverage)] = &[
     ("market_data_terms_url", Coverage::Checked),
     // Where the responses link and attribute; checked as URLs when the server starts.
     ("market_data_docs_url", Coverage::Harmless),
+    ("market_data_status_url", Coverage::Harmless),
     ("market_data_attribution_url", Coverage::Harmless),
 ];
 

@@ -589,7 +589,7 @@ fn merge(a: TapeLiveness, b: TapeLiveness) -> TapeLiveness {
 }
 
 /// Renders the `GET /` body from the allowlist. Called only when the allowlist loads or reloads.
-pub type RenderIndex = fn(&Allowlist) -> Arc<[u8]>;
+pub type RenderIndex = Box<dyn Fn(&Allowlist) -> Arc<[u8]> + Send>;
 
 /// No index page yet: an empty body.
 pub fn no_index(_: &Allowlist) -> Arc<[u8]> {
@@ -1449,7 +1449,7 @@ mod tests {
         set_mtime(path, secs);
     }
 
-    fn builder(path: PathBuf, render_index: RenderIndex) -> Builder {
+    fn builder(path: PathBuf, render_index: fn(&Allowlist) -> Arc<[u8]>) -> Builder {
         let (allowlist, allowlist_mtime) = load_allowlist(&path, reg()).unwrap();
         Builder::new(
             BuilderConfig {
@@ -1462,7 +1462,7 @@ mod tests {
                     warm_timeout_ns: 300 * S,
                     link_max_age_ns: 90 * S,
                 },
-                render_index,
+                render_index: Box::new(render_index),
             },
             T0,
         )
@@ -1572,7 +1572,7 @@ mod tests {
                     warm_timeout_ns: 300 * S,
                     link_max_age_ns: 90 * S,
                 },
-                render_index: no_index,
+                render_index: Box::new(no_index),
             },
             T0,
         );
@@ -1591,7 +1591,7 @@ mod tests {
                 warm_timeout_ns: 300 * S,
                 link_max_age_ns: 90 * S,
             },
-            render_index: no_index,
+            render_index: Box::new(no_index),
         }
     }
 

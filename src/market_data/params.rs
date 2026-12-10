@@ -138,6 +138,11 @@ pub fn parse_markets(req: &Request) -> Result<MarketsParams, ParamError> {
     })
 }
 
+/// The parameter rules for a route that takes none but `client`.
+pub fn parse_none(req: &Request) -> Result<(), ParamError> {
+    checked(req, &[]).map(|_| ())
+}
+
 /// The venue rule, run once the host is known ready: exactly one of the venue ids the snapshot
 /// serves, byte for byte, or one whose every feed is retired, which resolves to `410`. Any other
 /// value that could be a venue id is `404`; one that could not (`Hyperliquid`) is `400`.
