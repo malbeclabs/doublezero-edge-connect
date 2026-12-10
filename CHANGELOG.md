@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pushes it after checking the commit is on `main`. Image names and tags are unchanged, and only a
   commit still at `main`'s head moves the moving tags. mainnet-beta publishing is paused for now
   (`:mainnet-beta`, `:latest` and `:mainnet-beta-X.Y.Z` stay where they are).
+- **The installer publish masks its OIDC token and runs only from `main`.** `release.install-script.yml`
+  masks the token it fetches for AWS, names the role session `edge-connect-<run id>` so CloudTrail ties
+  each write to its run, and stops after 10 minutes. A dispatch from another branch or a tag is skipped
+  instead of failing at the first upload, since the role trusts only `main`.
 - **`pin-project-lite 0.2.17 -> 0.2.19`: 0.2.17 was yanked.** Lockfile only. `cargo-deny` is a required check and refuses a yanked crate.
 - **Seven RustSec advisories against the lockfile cleared, each at its minimum patched version.**
   `rustls 0.23.45 -> 0.23.46` (RUSTSEC-2026-0346/0347/0348/0349), `rustls-webpki 0.103.15 ->
