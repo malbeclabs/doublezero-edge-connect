@@ -436,3 +436,21 @@ tshark -r slice.pcap -Y 'udp.dstport==<refdata port>' -T fields -e data.data
 Concatenate the payloads; the fixture is raw datagrams back to back, split by magic like every other set
 here. A ranged fetch is deliberate — the warehouse objects are 50 MB each and a refdata cycle is
 seconds.
+
+## OpenAPI 3.1 meta-schema (`openapi-3.1/`)
+
+The OpenAPI 3.1 meta-schema the market-data server's `openapi.json` is checked against
+(`market_data::selfdesc`'s tests), vendored so no test reaches the network. Each file is the
+Apache-2.0 document published at its `$id`, copied unmodified from `OAI/spec.openapis.org`:
+
+| File | `$id` | Commit |
+|---|---|---|
+| `schema-base-2026-11-05.json` | `https://spec.openapis.org/oas/3.1/schema-base/2026-11-05` | `3cd33f33` |
+| `schema-2026-11-05.json` | `https://spec.openapis.org/oas/3.1/schema/2026-11-05` | `3cd33f33` |
+| `dialect-2024-11-10.json` | `https://spec.openapis.org/oas/3.1/dialect/2024-11-10` | `5f27b879` |
+| `meta-2024-11-10.json` | `https://spec.openapis.org/oas/3.1/meta/2024-11-10` | `5f27b879` |
+
+`schema-base` is the entry point: it is `schema` plus a check of every Schema Object against the
+OpenAPI dialect, which is JSON Schema 2020-12 (bundled with the validator) plus the `meta`
+vocabulary. To move to a newer release, replace the files from `oas/3.1/` in that repository and
+the URIs in the test.

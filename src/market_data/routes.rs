@@ -455,7 +455,7 @@ mod tests {
     /// answers and the headers they all carry.
     mod http {
         use std::{
-            io::{Read, Write},
+            io::Write,
             net::{SocketAddr, TcpStream},
             sync::Arc,
             time::Duration,
@@ -467,7 +467,7 @@ mod tests {
             response::{cache_control, CachePolicy},
             server::ServerConfig,
             snapshot::{ChannelState, InstrumentEntry, MarketDataSnapshot},
-            testing::{self, fixture_parts},
+            testing::{self, fixture_parts, request, send, Resp},
         };
 
         const S: u64 = 1_000_000_000;
@@ -475,34 +475,6 @@ mod tests {
         const EVIL: &str = "EV\r\nX-Evil: 1:\u{e9}";
         const DOWN: &str = "DOWN";
         const RETIRING: &str = "LATER";
-
-        #[derive(Debug)]
-        struct Resp {
-            status: u16,
-            headers: Vec<(String, String)>,
-            body: Vec<u8>,
-        }
-
-        impl Resp {
-            fn header(&self, name: &str) -> Option<&str> {
-                self.headers
-                    .iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(name))
-                    .map(|(_, v)| v.as_str())
-            }
-            fn count(&self, name: &str) -> usize {
-                self.headers
-                    .iter()
-                    .filter(|(n, _)| n.eq_ignore_ascii_case(name))
-                    .count()
-            }
-            fn json(&self) -> Value {
-                serde_json::from_slice(&self.body).expect("a JSON body")
-            }
-            fn cache(&self) -> &str {
-                self.header("cache-control").expect("a Cache-Control")
-            }
-        }
 
         /// The fixture, plus a feed-down instrument, a retiring one and [`EVIL`], current for an
         /// hour so a slow test run never finds it stale.
@@ -533,49 +505,6 @@ mod tests {
 
         fn server() -> SocketAddr {
             testing::spawn(snapshot())
-        }
-
-        fn send(addr: SocketAddr, raw: &str) -> Resp {
-            let mut s = TcpStream::connect(addr).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            s.write_all(raw.as_bytes()).unwrap();
-            let mut out = Vec::new();
-            let _ = s.read_to_end(&mut out);
-            let end = out
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .expect("a head")
-                + 4;
-            let head = std::str::from_utf8(&out[..end]).unwrap();
-            let mut lines = head.trim_end().split("\r\n");
-            let status = lines
-                .next()
-                .unwrap()
-                .split(' ')
-                .nth(1)
-                .unwrap()
-                .parse()
-                .unwrap();
-            let headers = lines
-                .map(|l| {
-                    let (n, v) = l.split_once(": ").unwrap();
-                    (n.to_string(), v.to_string())
-                })
-                .collect();
-            Resp {
-                status,
-                headers,
-                body: out[end..].to_vec(),
-            }
-        }
-
-        fn request(addr: SocketAddr, method: &str, target: &str) -> Resp {
-            send(
-                addr,
-                &format!(
-                    "{method} {target} HTTP/1.1\r\nHost: md.example\r\nConnection: close\r\n\r\n"
-                ),
-            )
         }
 
         fn get(addr: SocketAddr, target: &str) -> Resp {

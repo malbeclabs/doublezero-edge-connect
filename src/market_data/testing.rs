@@ -1,7 +1,15 @@
 //! Test support for the market-data routes: a server over a fixed snapshot, a snapshot holding
-//! one instrument in each state a route has to answer for, and a way to mark the host connected.
+//! one instrument in each state a route has to answer for, a way to mark the host connected, and a
+//! minimal HTTP client for the server.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
+    sync::Arc,
+    time::Duration,
+};
+
+use serde_json::Value;
 
 use crate::{
     ingest::{
@@ -255,4 +263,76 @@ pub fn fixture_parts() -> SnapshotParts {
         ],
         cold: Vec::new(),
     }
+}
+
+/// A response as read off the wire by [`send`].
+#[derive(Debug)]
+pub struct Resp {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Resp {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+    pub fn count(&self, name: &str) -> usize {
+        self.headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .count()
+    }
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).expect("a JSON body")
+    }
+    pub fn cache(&self) -> &str {
+        self.header("cache-control").expect("a Cache-Control")
+    }
+}
+
+/// Write `raw` to the server at `addr` and read the response until it closes the connection.
+pub fn send(addr: SocketAddr, raw: &str) -> Resp {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(raw.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let end = out
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a head")
+        + 4;
+    let head = std::str::from_utf8(&out[..end]).unwrap();
+    let mut lines = head.trim_end().split("\r\n");
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .map(|l| {
+            let (n, v) = l.split_once(": ").unwrap();
+            (n.to_string(), v.to_string())
+        })
+        .collect();
+    Resp {
+        status,
+        headers,
+        body: out[end..].to_vec(),
+    }
+}
+
+/// `method target` over HTTP/1.1, closing the connection after the response.
+pub fn request(addr: SocketAddr, method: &str, target: &str) -> Resp {
+    send(
+        addr,
+        &format!("{method} {target} HTTP/1.1\r\nHost: md.example\r\nConnection: close\r\n\r\n"),
+    )
 }

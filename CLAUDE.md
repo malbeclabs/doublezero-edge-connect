@@ -153,7 +153,14 @@ Modules are grouped by role under `src/`:
   allowlist load, never from the catalog.
   ⚠️ `openapi.json` must describe `routes::ROUTES` exactly — paths, each route's parameters (the
   table's third column, plus `client`) and every `ProblemKind` slug — and `selfdesc`'s tests fail
-  on any drift, so a route or parameter change edits the document in the same PR.
+  on any drift, so a route or parameter change edits the document in the same PR. Those tests
+  also validate the document against the OpenAPI 3.1 meta-schema (vendored in
+  `tests/fixtures/openapi-3.1/`), every response the routes give against the document (status,
+  content type, required headers, body, and the parameters of a `200`/`308`), and run each
+  **named example** against a test server, which must answer `200`. Parameter examples that share
+  a name form one request, so a required parameter must carry every example name its operation
+  uses. The validator is `boon`, not `jsonschema`: from 0.48 `jsonschema` turns on `serde_json`'s
+  `float_roundtrip`, so every test build would parse floats unlike the release.
   ⚠️ **The builder (`build::assemble`) serves only what a channel's *listing instances* list.**
   Each `channel_state::InstanceCell` carries the ids of its completed manifest (`listed`, frozen at
   completion, cleared by a reset or a newer manifest). A channel's listing instances are its live
