@@ -261,6 +261,7 @@ pub fn fixture_parts() -> SnapshotParts {
                 }],
             },
         ],
+        cold: Vec::new(),
     }
 }
 

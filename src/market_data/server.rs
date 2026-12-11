@@ -720,6 +720,7 @@ mod tests {
             channels: Vec::new(),
             retired: Vec::new(),
             venues: Vec::new(),
+            cold: Vec::new(),
         })
     }
 

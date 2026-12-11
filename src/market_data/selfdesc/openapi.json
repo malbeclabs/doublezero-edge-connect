@@ -262,7 +262,7 @@
         "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
       },
       "NotFound": {
-        "description": "`unknown-venue` or `unknown-instrument`, with `Cache-Control: public, max-age=0, s-maxage=60`. (`unknown-route`, on a path no route has, is `no-store`.)",
+        "description": "`unknown-venue` or `unknown-instrument`, with `Cache-Control: public, max-age=0, s-maxage=60`. (`not-listed` and `unknown-route`, on a path no route has, are `no-store`.)",
         "headers": {
           "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
           "Link": { "$ref": "#/components/headers/Link" },
@@ -515,6 +515,7 @@
               { "const": "malformed-request", "description": "400. The request head is not one this server accepts." },
               { "const": "unknown-venue", "description": "404. No venue by that id is served." },
               { "const": "unknown-instrument", "description": "404. No instrument of the venue matches; `hints` lists the nearest names." },
+              { "const": "not-listed", "description": "404. The instrument was defined, but no publisher currently lists it; it may have been delisted. Not cached." },
               { "const": "unknown-route", "description": "404. No route has this path." },
               { "const": "method-not-allowed", "description": "405. Only GET and HEAD are served." },
               { "const": "request-timeout", "description": "408. The request head did not arrive in time." },

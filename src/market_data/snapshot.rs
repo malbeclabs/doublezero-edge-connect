@@ -94,9 +94,11 @@ pub struct ChannelState {
     /// Some instance's receiver is up.
     pub receiver_up: bool,
     pub threshold_ms: u32,
-    /// Some instance has a complete list (and books, where the kind has them). Cleared only by a
-    /// reset, so a channel whose publishers fall silent keeps serving its last values as stale.
+    /// Some listing instance (a live one, or the most recently live when none is) has a complete
+    /// list (and books, where the kind has them), so a channel whose publishers fall silent keeps
+    /// serving its last values as stale. See `build::assemble`.
     pub warm: bool,
+    /// Some listing instance has a complete list.
     pub list_complete: bool,
     /// The allowlist says halted. Operator-set only: a publisher's `EndOfSession` is what it sends
     /// on shutdown while its peers stay live, so it is not taken as a halt.
@@ -148,6 +150,8 @@ pub enum Lookup<'a> {
     NotWarm {
         retry_after_s: u32,
     },
+    /// Its channels have completed lists, and none of them lists it: it may have been delisted.
+    NotListed,
     Retired(&'a Retired),
     /// `false` means the venue's lists are still filling, so the symbol may yet appear: answer
     /// `503`, never a cacheable `404`.
@@ -198,6 +202,18 @@ impl ExpectedCode {
     }
 }
 
+/// A catalog entry no listing instance lists. Not served and not counted toward ambiguity. A
+/// lookup of it answers as not warm, with its channel's `Retry-After`, while the channel has no
+/// completed list, and as not listed once it has one that leaves the entry out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColdEntry {
+    pub venue: Arc<str>,
+    pub symbol: Arc<str>,
+    pub key: BookKey,
+    /// `None` when the channel's completed lists leave the entry out.
+    pub retry_after_s: Option<u32>,
+}
+
 /// What a builder hands [`MarketDataSnapshot::from_parts`]: plain lists, in any order.
 #[derive(Debug, Clone)]
 pub struct SnapshotParts {
@@ -214,6 +230,7 @@ pub struct SnapshotParts {
     /// than `UnknownVenue` while its lists fill. A venue an entry names but this omits is served
     /// with its lists never complete.
     pub venues: Vec<VenueParts>,
+    pub cold: Vec<ColdEntry>,
 }
 
 #[derive(Debug, Default)]
@@ -223,6 +240,9 @@ struct VenueIndex {
     by_name: Vec<EntryId>,
     sources: Vec<SourceKey>,
     lists_complete: bool,
+    /// [`ColdEntry`]s by symbol, the least `Retry-After` of those sharing one: a warming entry
+    /// outranks an unlisted one, since its list may yet name the symbol.
+    cold: HashMap<Arc<str>, Option<u32>>,
 }
 
 /// One build's view of everything the market-data routes serve.
@@ -241,6 +261,8 @@ pub struct MarketDataSnapshot {
     by_key: HashMap<BookKey, EntryId>,
     venues: BTreeMap<Arc<str>, VenueIndex>,
     retired: Vec<Retired>,
+    /// [`ColdEntry`]s by identity: their venue and `Retry-After`.
+    cold_by_key: HashMap<BookKey, (Arc<str>, Option<u32>)>,
 }
 
 impl MarketDataSnapshot {
@@ -299,6 +321,22 @@ impl MarketDataSnapshot {
         let mut retired = parts.retired;
         retired.sort_by(|a, b| (&a.venue, &a.code).cmp(&(&b.venue, &b.code)));
 
+        let mut cold_by_key = HashMap::with_capacity(parts.cold.len());
+        for e in parts.cold {
+            if by_key.contains_key(&e.key) {
+                continue;
+            }
+            let v = venues.entry(e.venue.clone()).or_default();
+            let r = v.cold.entry(e.symbol).or_insert(e.retry_after_s);
+            *r = (*r).into_iter().chain(e.retry_after_s).min();
+            // An id lookup resolves its source through this index, so a source with only cold
+            // entries must be in it or the lookup misses `cold_by_key`.
+            if let Err(at) = v.sources.binary_search(&e.key.0) {
+                v.sources.insert(at, e.key.0.clone());
+            }
+            cold_by_key.insert(e.key, (e.venue, e.retry_after_s));
+        }
+
         Self {
             seq: parts.seq,
             built_at_ns: parts.built_at_ns,
@@ -309,6 +347,7 @@ impl MarketDataSnapshot {
             by_key,
             venues,
             retired,
+            cold_by_key,
         }
     }
 
@@ -350,7 +389,10 @@ impl MarketDataSnapshot {
             Some(ids) if !ids.is_empty() => {
                 Lookup::Ambiguous(ids.iter().map(|&id| self.entry(id)).collect())
             }
-            _ => Self::not_served(v, listing),
+            _ => match v.cold.get(symbol) {
+                Some(&retry_after_s) => Self::cold(retry_after_s),
+                None => Self::not_served(v, listing),
+            },
         }
     }
 
@@ -363,10 +405,20 @@ impl MarketDataSnapshot {
         if let Some(e) = self.by_key(key).filter(|e| &*e.venue == venue) {
             return self.found_or_cold(e);
         }
+        if let Some((_, retry_after_s)) = self.cold_by_key.get(key).filter(|(v, _)| &**v == venue) {
+            return Self::cold(*retry_after_s);
+        }
         let retired = self.retired_for(venue, key.0.id(), &key.1, key.2);
         match self.venues.get(venue) {
             Some(v) => Self::not_served(v, retired),
             None => self.unserved_venue(venue, retired),
+        }
+    }
+
+    fn cold<'a>(retry_after_s: Option<u32>) -> Lookup<'a> {
+        match retry_after_s {
+            Some(retry_after_s) => Lookup::NotWarm { retry_after_s },
+            None => Lookup::NotListed,
         }
     }
 
@@ -451,7 +503,7 @@ impl MarketDataSnapshot {
         self.retired.iter().find(|r| &*r.venue == venue)
     }
 
-    /// The distinct sources the venue's served entries come from, sorted.
+    /// The distinct sources the venue's served and cold entries come from, sorted.
     pub fn venue_sources(&self, venue: &str) -> &[SourceKey] {
         self.venues.get(venue).map_or(&[], |v| &v.sources)
     }
@@ -586,6 +638,7 @@ mod tests {
             channels,
             retired: Vec::new(),
             venues,
+            cold: Vec::new(),
         }
     }
 
@@ -902,7 +955,36 @@ mod tests {
     }
 
     #[test]
-    fn venue_sources_lists_only_served_sources() {
+    fn an_unlisted_entry_answers_not_listed_unless_a_namesake_is_warming() {
+        let cold = |id, retry_after_s| ColdEntry {
+            venue: Arc::from("kalshi"),
+            symbol: Arc::from("A"),
+            key: key(3, "events", id, 1),
+            retry_after_s,
+        };
+        let mut p = parts(Vec::new(), Vec::new());
+        p.cold = vec![cold(1, None)];
+        let s = MarketDataSnapshot::from_parts(p.clone());
+        assert!(matches!(s.lookup("kalshi", "A"), Lookup::NotListed));
+        assert!(matches!(
+            s.lookup_key("kalshi", &key(3, "events", 1, 1)),
+            Lookup::NotListed
+        ));
+        // Another channel may yet list the symbol, so it answers as warming.
+        p.cold.push(cold(2, Some(7)));
+        let s = MarketDataSnapshot::from_parts(p);
+        assert!(matches!(
+            s.lookup("kalshi", "A"),
+            Lookup::NotWarm { retry_after_s: 7 }
+        ));
+        assert!(matches!(
+            s.lookup_key("kalshi", &key(3, "events", 1, 1)),
+            Lookup::NotListed
+        ));
+    }
+
+    #[test]
+    fn venue_sources_lists_served_and_cold_sources() {
         let mut p = parts(
             vec![
                 entry("binance", key(8, "spot", 0, 1), "BTCUSDT", vec![]),
@@ -914,9 +996,16 @@ mod tests {
         let mut r = retired("binance", &[]);
         r.source_id = Some(4);
         p.retired = vec![r];
+        // A source with only cold entries is listed too, so an id lookup can reach them.
+        p.cold = vec![ColdEntry {
+            venue: Arc::from("binance"),
+            symbol: Arc::from("SOLUSDT"),
+            key: key(10, "spotp", 0, 3),
+            retry_after_s: Some(5),
+        }];
         let s = MarketDataSnapshot::from_parts(p);
         let ids: Vec<u16> = s.venue_sources("binance").iter().map(|k| k.id()).collect();
-        assert_eq!(ids, vec![6, 8]);
+        assert_eq!(ids, vec![6, 8, 10]);
     }
 
     fn retired_with_identity() -> MarketDataSnapshot {

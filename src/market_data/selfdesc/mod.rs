@@ -711,6 +711,12 @@ mod tests {
             channels: vec![xyz_channel],
             ..p.entries[0].clone()
         });
+        p.cold.push(crate::market_data::snapshot::ColdEntry {
+            venue: VENUE.into(),
+            symbol: "DELISTED".into(),
+            key: testing::key(0, 999_999),
+            retry_after_s: None,
+        });
         p.venues.push(VenueParts {
             venue: XYZ.into(),
             codes: vec![ExpectedCode {
@@ -807,6 +813,7 @@ mod tests {
             q(&format!("symbol={AMBIGUOUS}")),
             q(&format!("symbol={RETIRED}")),
             q("symbol=NOPE"),
+            q("symbol=DELISTED"),
             q("symbol=BTC&symbol=BTC"),
             q("symbol=BTC&x=1"),
             q("id=1:x"),
