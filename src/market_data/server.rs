@@ -1191,12 +1191,16 @@ mod tests {
         );
         assert_eq!(r.header("content-type"), Some("application/problem+json"));
 
+        // Two held, so the second shed connection stays under the drop-unread limit even while
+        // the first one's slot is still being released.
         let addr = spawn_with(ServerConfig {
-            max_conns: 1,
+            max_conns: 2,
             ..base()
         });
-        let mut held = Client::new(addr);
-        held.busy(b"GET /nope HT");
+        let mut held = [Client::new(addr), Client::new(addr)];
+        for c in &mut held {
+            c.busy(b"GET /nope HT");
+        }
         let r = Client::new(addr).get(PING);
         assert_eq!(r.status, 429);
         assert_eq!(r.header("content-type"), Some("application/json"));

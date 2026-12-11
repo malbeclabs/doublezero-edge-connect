@@ -6,12 +6,10 @@
 //! the native table, which `/openapi.json` describes, stays as it is. Every answer on such a path,
 //! the server's own `404`, `405`, `429` and `500` included, carries a reference body.
 //!
-//! **The route comes first, then the venue.** A path that is no route is `-1020` and never cached,
-//! whatever its venue. Only a venue the allowlist puts on this surface, with one quote currency, is
-//! served ([`MarketDataSnapshot::reference_currency`]); any other is `-1020`, cached only when its
-//! segment is spelled as a venue id can be. `ping`
-//! and `time` answer whether or not the host is ready, since clients call them to test the
-//! connection; a host that is not ready answers an unknown venue `-1001`, never a cacheable `404`.
+//! Only a venue the allowlist puts on this surface is served
+//! ([`MarketDataSnapshot::reference_currency`]); any other is `-1020`. `ping` and `time` answer
+//! whether or not the host is ready, since clients call them to test the connection; while it is
+//! not, an unknown venue is `-1001`, never a cacheable `404`.
 //!
 //! [`ROUTES`]: crate::market_data::routes::ROUTES
 //! [`MarketDataSnapshot::reference_currency`]:
