@@ -157,7 +157,7 @@ Modules are grouped by role under `src/`:
   ⚠️ **The builder (`build::assemble`) serves only what a channel's *listing instances* list.**
   Each `channel_state::InstanceCell` carries the ids of its completed manifest (`listed`, frozen at
   completion, cleared by a reset or a newer manifest). A channel's listing instances are its live
-  ones, or, with none live, its most recently live one (on a flat row only while the whole row is
+  ones, or, with none live, the most recently live one that holds a list (on a flat row only while the whole row is
   silent: a channel that goes quiet while its siblings stream is no longer sent, or was named once
   by a forged datagram). Warmth, `list_complete`, the market-by-price baselined check, which
   catalog entries are served and so which count toward a `409`, all come from those alone, because
@@ -167,13 +167,15 @@ Modules are grouped by role under `src/`:
   includes one heartbeating on an unused channel id of a flat row, which keeps the row live and so
   keeps its silent channels from serving their last lists. A channel no instance has completed is
   warming up: its entries are not served but answer `not-warm` with the channel's `Retry-After`
-  (`snapshot::ColdEntry`). ⚠️ So does an entry the listing instances leave out, **never a `404`**:
-  a forged complete list can displace the real one, and a `404` is cached. The published list also
+  (`snapshot::ColdEntry`). ⚠️ An entry the completed lists leave out answers `not-listed`, a `404`
+  that is **never cached** (`CachePolicy::NoStore`): usually a delisting, but a forged complete list
+  can displace the real one, and a cached `404` would outlive it. The published list also
   grows when a definition under its manifest arrives after the count was reached, or one stray
   definition completing it early would hide the real id that follows. A zero-count manifest
-  completes only a **derived** row's published channel: Kalshi announces zero for a league out of
-  season (and the processors force `Valid=1`), while a flat row declares no channel ids, so a zero
-  there proves nothing and would let a cold host answer a cacheable `404`. A derived row ignores
+  completes a **derived** row's published channel: Kalshi announces zero for a league out of
+  season (and the processors force `Valid=1`). On a flat row, which declares no channel ids, it
+  completes a channel only while a sibling channel of the row lists something: alone, a zero proves
+  nothing and would let a cold host answer a cacheable `404`. A derived row ignores
   instances outside its published channels; a flat row ignores a channel none of whose listing
   instances completed once nothing on it is live.
 - **root** — `model` (shared wire types/clocks/snapshots) and `main`.

@@ -32,7 +32,7 @@ is published. A parameter problem lists the route's parameters in `allowed`, and
 
 - `400`: `unknown-parameter`, `repeated-parameter`, `invalid-parameter`, `instrument-required`,
   `invalid-venue`, `body-not-allowed`, `malformed-request`
-- `404`: `unknown-venue`, `unknown-instrument`, `unknown-route`
+- `404`: `unknown-venue`, `unknown-instrument`, `not-listed`, `unknown-route`
 - `405`: `method-not-allowed`
 - `408`: `request-timeout`
 - `409`: `ambiguous-instrument`

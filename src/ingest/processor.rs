@@ -12942,6 +12942,10 @@ mod tests {
         send(&mut tob, 4, &[enc_instrument_def(3, "C", 2)]);
         assert_eq!(*cell(&board, 1, PUB_A).listed.unwrap(), [2, 3].into());
         assert_eq!(*early, [2].into());
+        // A newer zero-count manifest completes at once with nothing listed, keeping none of the
+        // previous list's ids.
+        send(&mut tob, 5, &[enc_manifest_summary(3, 0)]);
+        assert_eq!(*cell(&board, 1, PUB_A).listed.unwrap(), [].into());
     }
 
     /// A complete list for `publisher` on `channel` from a top-of-book processor.

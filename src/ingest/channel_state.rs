@@ -379,6 +379,9 @@ impl InstanceTracker {
         if let Some(i) = self.get(ctx, wire_channel) {
             if i.manifest.on_manifest(valid, seq, count) {
                 i.cell.set_books_ready(false);
+                // A new list replaces the published one, even an empty list that is complete at once.
+                i.cell.set_listed(None);
+                i.listed = false;
             }
             i.update_list(None);
         }
