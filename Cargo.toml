@@ -77,7 +77,6 @@ required-features = ["testing"]
 serial_test = "4"
 # Used only by examples/pcap2datagrams.rs (dev tooling) — not compiled into the release binary.
 pcap-file = "2"
-# The market-data OpenAPI tests: the document against the OpenAPI 3.1 meta-schema, and every
-# body and example the routes answer against the document. Not `jsonschema`: from 0.48 it turns on
-# `serde_json`'s `float_roundtrip`, so every test build would parse floats unlike the release.
+# The market-data OpenAPI tests' validator. Not `jsonschema`: from 0.48 it turns on `serde_json`'s
+# `float_roundtrip`, so every test build would parse floats unlike the release.
 boon = "0.6"

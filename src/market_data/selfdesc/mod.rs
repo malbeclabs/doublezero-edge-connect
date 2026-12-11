@@ -625,11 +625,9 @@ mod tests {
                 .collect()
         }
 
-        /// Fails unless the document describes `resp` as an answer to `method target`: every
-        /// parameter of a request answered `200` or `308` is one the operation lists, with a
-        /// value its schema accepts; the status is listed for the operation; the content type
-        /// is listed for that status; every header it requires is sent and matches its schema;
-        /// and the body matches the content's schema.
+        /// Fails unless the document describes `resp` as an answer to `method target`. Only a
+        /// `200` or `308` has its parameters checked: the other answers include refusals of
+        /// parameters the document rejects.
         fn check(&self, method: &str, target: &str, resp: &Resp) {
             let (path, query) = target.split_once('?').unwrap_or((target, ""));
             let at = format!("{method} {target} -> {}", resp.status);
