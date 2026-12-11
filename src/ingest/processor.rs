@@ -12912,6 +12912,41 @@ mod tests {
         assert!(!cell(&board, 2, PUB_A).list_complete);
     }
 
+    /// A completed list is published with the ids it listed, frozen at completion; a newer
+    /// manifest takes it back until that list completes in turn.
+    #[test]
+    fn a_completed_list_publishes_its_ids() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let ctx = || board_ctx(&arbiter, &instruments, PortRole::Refdata, PUB_A, 1);
+        let board = ChannelBoard::new();
+        let mut tob = TobProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        let send = |tob: &mut TobProcessor, seq, messages: &[Vec<u8>]| {
+            tob.on_datagram(&tob_datagram_on_channel(1, seq, messages), &ctx())
+        };
+        send(
+            &mut tob,
+            0,
+            &[enc_manifest_summary(1, 2), enc_instrument_def(1, "A", 1)],
+        );
+        assert_eq!(cell(&board, 1, PUB_A).listed, None);
+        send(&mut tob, 1, &[enc_instrument_def(2, "B", 1)]);
+        let listed = cell(&board, 1, PUB_A).listed.expect("complete");
+        assert_eq!(*listed, [1, 2].into());
+        send(&mut tob, 2, &[enc_manifest_summary(2, 1)]);
+        assert_eq!(cell(&board, 1, PUB_A).listed, None, "a newer manifest");
+        send(&mut tob, 3, &[enc_instrument_def(2, "B", 2)]);
+        let early = cell(&board, 1, PUB_A).listed.unwrap();
+        assert_eq!(*early, [2].into());
+        // A definition under the current manifest after its count was reached is listed too, and
+        // a copy already read does not change.
+        send(&mut tob, 4, &[enc_instrument_def(3, "C", 2)]);
+        assert_eq!(*cell(&board, 1, PUB_A).listed.unwrap(), [2, 3].into());
+        assert_eq!(*early, [2].into());
+        // A newer zero-count manifest keeps none of the previous list's ids.
+        send(&mut tob, 5, &[enc_manifest_summary(3, 0)]);
+        assert_eq!(*cell(&board, 1, PUB_A).listed.unwrap(), [].into());
+    }
+
     /// A complete list for `publisher` on `channel` from a top-of-book processor.
     fn tob_complete(
         tob: &mut TobProcessor,

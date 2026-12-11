@@ -62,6 +62,8 @@ pub enum Outcome<'a> {
     NotWarm {
         retry_after_s: u32,
     },
+    /// Defined once, but no publisher's current list names it.
+    NotListed,
     Retired(&'a Retired),
 }
 
@@ -115,6 +117,7 @@ pub fn quote<'a>(req: &Request, ctx: &'a RequestCtx) -> Outcome<'a> {
             Outcome::Ambiguous(ambiguous_instrument(&p.venue, &views, links))
         }
         Lookup::NotWarm { retry_after_s } => Outcome::NotWarm { retry_after_s },
+        Lookup::NotListed => Outcome::NotListed,
         Lookup::Retired(r) => Outcome::Retired(r),
         Lookup::Unknown {
             lists_complete: false,
@@ -333,6 +336,14 @@ pub fn render(outcome: Outcome, links: &Links) -> FtResponse {
             ProblemKind::NotWarm,
             "The instrument's feed is not ready yet; retry after the given seconds.",
             retry_after_s,
+        ),
+        Outcome::NotListed => (
+            problem(
+                ProblemKind::NotListed,
+                "No publisher currently lists this instrument; it may have been delisted.",
+                Vec::new(),
+            ),
+            None,
         ),
         Outcome::NotReady => retry(
             ProblemKind::NotReady,
@@ -757,6 +768,24 @@ mod tests {
         let b = problem(&r, 503, "not-warm");
         assert_eq!(header(&r, "retry-after"), Some("5"));
         assert_eq!(b["retry_after_s"], 5);
+    }
+
+    #[test]
+    fn an_instrument_no_list_names_is_an_uncached_404() {
+        let mut p = parts(0);
+        let key = p.entries[0].key.clone();
+        p.cold = vec![crate::market_data::snapshot::ColdEntry {
+            venue: Arc::from(testing::VENUE),
+            symbol: Arc::from("DELISTED"),
+            key: (key.0, key.1, key.2, 999_999),
+            retry_after_s: None,
+        }];
+        let c = ctx(MarketDataSnapshot::from_parts(p));
+        let r = quote_of(&c, testing::VENUE, "DELISTED");
+        let b = problem(&r, 404, "not-listed");
+        assert_eq!(header(&r, "cache-control"), Some("no-store"));
+        assert_eq!(header(&r, "retry-after"), None);
+        assert!(b.get("retry_after_s").is_none());
     }
 
     #[test]

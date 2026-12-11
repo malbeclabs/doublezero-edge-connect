@@ -11,6 +11,11 @@
 //! `symbol_verdict` is `Clean`, before anything groups by symbol, so an entry the market-data
 //! surface will not name cannot make a clean one ambiguous either.
 //!
+//! **Only listed instruments are served.** The catalog only inserts and its definitions are
+//! unauthenticated, so an entry is served, counted toward ambiguity and judged for a
+//! market-by-price channel's warmth only while a listing instance of its channel lists it (see
+//! [`assemble`] and the `CLAUDE.md` note on it).
+//!
 //! `main` starts it when `--market-data-bind` is set. Each build records its duration, its
 //! longest hold per store, its entry count, each channel's warmth, each venue's ambiguous symbols
 //! and any `EndOfSession` seen since the last build.
@@ -40,7 +45,7 @@ use crate::{
         ready::{CodeState, Readiness, ReadinessConfig},
         selfdesc,
         snapshot::{
-            ChannelId, ChannelState, ExpectedCode, HostState, InstrumentEntry, Lookup,
+            ChannelId, ChannelState, ColdEntry, ExpectedCode, HostState, InstrumentEntry, Lookup,
             MarketDataSnapshot, Retired, SnapshotParts, VenueParts,
         },
     },
@@ -278,6 +283,9 @@ fn served_code(allow: &Allowlist, code: &str) -> bool {
     allow.by_code(code).is_some_and(|f| !f.status.is_retired())
 }
 
+/// One listing instance's completed list.
+type Listed = Arc<HashSet<u32>>;
+
 /// What the builder keeps between builds.
 #[derive(Debug)]
 pub struct BuildState {
@@ -310,14 +318,18 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
     // The channels carrying each catalog `(registry venue, category, channel)`, so an entry finds
     // its own without scanning them all.
     let mut carriers: HashMap<(&str, &str, u8), Vec<ChannelId>> = HashMap::new();
-    // The catalog `(registry venue, category, channel)`s holding an instrument with no whole book,
-    // in one pass, since a market-by-price channel is warm only when it has none.
-    let unbaselined: HashSet<(&str, &str, u8)> = c
-        .instruments
-        .iter()
-        .filter(|i| !c.books.get(&key_of(i)).is_some_and(|b| b.baselined))
-        .map(|i| (&*i.venue, &*i.category, i.channel))
-        .collect();
+    // The clean catalog entries of each `(registry venue, category, channel)`, for judging a
+    // market-by-price channel's books over what it lists.
+    let mut on_channel: HashMap<(&str, &str, u8), Vec<&NormalizedInstrument>> = HashMap::new();
+    for i in c.instruments.iter().filter(|i| i.symbol_verdict.is_clean()) {
+        on_channel
+            .entry((&*i.venue, &*i.category, i.channel))
+            .or_default()
+            .push(i);
+    }
+    // What each `(registry venue, category, channel)` lists: the completed lists of its listing
+    // instances, over every row carrying it. Absent until one completes.
+    let mut listed_by: HashMap<(&str, &str, u8), Vec<Listed>> = HashMap::new();
     let mut codes: Vec<CodeState> = Vec::new();
     let mut venues: BTreeMap<Arc<str>, Vec<ExpectedCode>> = BTreeMap::new();
     let mut runs = HashMap::new();
@@ -350,27 +362,98 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
                 .filter_map(|p| p.channel.map(canon))
                 .collect();
             code.expected.extend(&expected);
+            let derived = row.publishers.iter().any(|p| p.channel.is_some());
+            let threshold_ns = u64::from(f.threshold_ms) * 1_000_000;
+            let cell_live = |v: &CellView| {
+                v.live_at_ns != 0 && now_ns.saturating_sub(v.live_at_ns) <= threshold_ns
+            };
             let mut seen: BTreeMap<u8, Vec<CellView>> = BTreeMap::new();
             for (k, v) in &c.instances {
                 if *k.venue == *row.venue
                     && *k.category == *row.category
                     && k.kind == row.kind
                     && c.filter.admits(row.code, k.channel)
+                    // A derived row publishes exactly its listed channels; any other id is
+                    // traffic no publisher of the row sends.
+                    && (!derived || expected.contains(&k.channel))
                 {
-                    seen.entry(k.channel).or_default().push(*v);
+                    seen.entry(k.channel).or_default().push(v.clone());
                 }
             }
+            let row_live = seen.values().flatten().any(cell_live);
+            // The instances a channel serves from: the live ones; with none live, the most
+            // recently live one that holds a list, so a silent channel keeps serving its last
+            // values as stale. On a flat row that fallback holds only while the whole row is
+            // silent: a channel that goes quiet while its siblings stream is one no publisher sends
+            // any more, or one a forged datagram named once, and either way must not stand.
+            let listing_of = |cells: &[CellView]| -> Vec<CellView> {
+                let live: Vec<CellView> = cells.iter().filter(|v| cell_live(v)).cloned().collect();
+                if !live.is_empty() || (!derived && row_live) {
+                    return live;
+                }
+                cells
+                    .iter()
+                    .filter(|v| v.listed.is_some())
+                    .max_by_key(|v| v.live_at_ns)
+                    .or_else(|| cells.iter().max_by_key(|v| v.live_at_ns))
+                    .cloned()
+                    .into_iter()
+                    .collect()
+            };
+            let listings: BTreeMap<u8, Vec<CellView>> = seen
+                .iter()
+                .map(|(&ch, cells)| (ch, listing_of(cells)))
+                .collect();
+            // An empty list completes a channel the registry says the row publishes (a Kalshi
+            // league out of season announces zero instruments), or a flat row's channel while a
+            // sibling lists something. A flat row declares no channel ids, so on a host that has
+            // heard nothing else a zero is no evidence the row is warm.
+            let row_lists = listings
+                .values()
+                .flatten()
+                .any(|v| v.listed.as_ref().is_some_and(|l| !l.is_empty()));
             for (ch, cells) in seen {
+                let listing = &listings[&ch];
+                let completes = |v: &&CellView| {
+                    v.listed
+                        .as_ref()
+                        .is_some_and(|l| derived || row_lists || !l.is_empty())
+                };
+                let complete: Vec<&CellView> = listing.iter().filter(completes).collect();
+                // A flat row's channel that no listing instance completes, and that nothing keeps
+                // live, describes nothing: left out, it holds no list open. While a sibling lists
+                // something, its entries are ones no publisher lists.
+                if !derived && complete.is_empty() && !cells.iter().any(cell_live) {
+                    if row_lists {
+                        listed_by.entry((row.venue, row.category, ch)).or_default();
+                    }
+                    continue;
+                }
+                let listed: Vec<Listed> =
+                    complete.iter().filter_map(|v| v.listed.clone()).collect();
                 // A derived row's channel has its own receivers; a flat row's share them all.
                 let receiver_up = publishers
                     .iter()
                     .filter(|p| p.channel.is_none_or(|pc| canon(pc) == ch))
                     .any(|p| live(p) == TapeLiveness::Up);
-                let mut warm = cells.iter().any(|v| {
-                    v.list_complete && (row.kind != FeedKind::MarketByOrder || v.books_ready)
-                });
+                let mut warm = complete
+                    .iter()
+                    .any(|v| row.kind != FeedKind::MarketByOrder || v.books_ready);
                 if row.kind == FeedKind::MarketByPrice {
-                    warm &= !unbaselined.contains(&(row.venue, row.category, ch));
+                    // Judged over what the channel lists, so an entry it no longer lists (delisted,
+                    // evicted, forged) cannot hold every instrument on it cold.
+                    warm &= !on_channel
+                        .get(&(row.venue, row.category, ch))
+                        .into_iter()
+                        .flatten()
+                        .filter(|i| listed.iter().any(|l| l.contains(&i.instrument_id)))
+                        .any(|i| !c.books.get(&key_of(i)).is_some_and(|b| b.baselined));
+                }
+                if !listed.is_empty() {
+                    listed_by
+                        .entry((row.venue, row.category, ch))
+                        .or_default()
+                        .extend(listed);
                 }
                 let mut state = ChannelState {
                     code: f.code.clone(),
@@ -383,7 +466,7 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
                     receiver_up,
                     threshold_ms: f.threshold_ms,
                     warm,
-                    list_complete: cells.iter().any(|v| v.list_complete),
+                    list_complete: !complete.is_empty(),
                     halted: matches!(f.status, FeedStatus::Halted { .. }),
                     retry_after_s: f.retry_after_s,
                 };
@@ -460,6 +543,7 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
     };
 
     let mut entries = Vec::new();
+    let mut cold = Vec::new();
     for inst in c
         .instruments
         .iter()
@@ -474,10 +558,27 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
             continue;
         };
         let key = key_of(inst);
-        let carrying = carriers
-            .get(&(&*inst.venue, &*inst.category, inst.channel))
-            .cloned()
-            .unwrap_or_default();
+        let channel = (&*inst.venue, &*inst.category, inst.channel);
+        let carrying = carriers.get(&channel).cloned().unwrap_or_default();
+        // An entry the completed lists leave out answers `not-listed`, uncached, since a forged
+        // list may have displaced it; with no completed list the channel is still warming up.
+        let lists = listed_by.get(&channel);
+        if !lists.is_some_and(|lists| lists.iter().any(|l| l.contains(&inst.instrument_id))) {
+            let retry_after_s = lists.is_none().then(|| {
+                carrying
+                    .iter()
+                    .map(|&i| channels[usize::from(i)].retry_after_s)
+                    .min()
+                    .unwrap_or(allowlist::DEFAULT_RETRY_AFTER_S)
+            });
+            cold.push(ColdEntry {
+                venue: f.venue.clone(),
+                symbol: inst.symbol.clone(),
+                key,
+                retry_after_s,
+            });
+            continue;
+        }
         let values = c.quotes.get(&key);
         let book = c.books.get(&key);
         let depth_shared = c
@@ -568,6 +669,7 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
             .into_iter()
             .map(|(venue, codes)| VenueParts { venue, codes })
             .collect(),
+        cold,
     }
 }
 
@@ -731,6 +833,7 @@ fn check_examples<'a>(
                 // The allowlist refuses a retired entry sharing a served venue's id, so this is
                 // not expected; it fails like the others if it happens.
                 Lookup::Retired(_) => ExampleCheck::Broken("it is retired"),
+                Lookup::NotListed => ExampleCheck::Broken("no publisher lists it now"),
                 Lookup::NotWarm { .. } | Lookup::Unknown { .. } | Lookup::UnknownVenue => {
                     ExampleCheck::Undecided
                 }
@@ -832,6 +935,7 @@ fn unbuilt(interval: Duration) -> MarketDataSnapshot {
         channels: Vec::new(),
         retired: Vec::new(),
         venues: Vec::new(),
+        cold: Vec::new(),
     })
 }
 
@@ -971,13 +1075,15 @@ mod tests {
         (key, view)
     }
 
-    /// Complete, with books, and live at `live_at_ns`.
+    /// Complete, listing every id these tests use (below 1,000), with books, and live at
+    /// `live_at_ns`.
     fn warm_at(live_at_ns: u64) -> CellView {
         CellView {
             live_at_ns,
             list_complete: true,
             books_ready: true,
             ended_at_ns: 0,
+            listed: Some(Arc::new((0..1_000).collect())),
         }
     }
 
@@ -1129,6 +1235,11 @@ mod tests {
                 m.insert(key_of(&i), i);
             }
         }
+        let cell = s
+            .board
+            .cell(instance("edge-hyper-hl-tob", 0, 1, warm_at(T0)).0);
+        cell.mark_live(T0);
+        cell.set_listed(Some(Arc::new([1].into())));
         let a = allow(ALLOW);
         let c = copy_stores(&s, &a);
         assert_eq!(
@@ -1506,6 +1617,10 @@ mod tests {
         let mut c = copied();
         sports_receivers(&mut c);
         c.instruments = vec![kept.clone(), left.clone()];
+        for ch in [10, 11] {
+            c.instances
+                .push(instance("edge-kalshi-sports-mbp", ch, 1, warm_at(T0)));
+        }
         let a = allow(SPORTS);
         let s = MarketDataSnapshot::from_parts(assemble(c.clone(), &a, &mut state(), T0));
         assert!(s.by_key(&key_of(&kept)).unwrap().ambiguous);
@@ -1852,8 +1967,11 @@ mod tests {
                 ws_send_ts_ns: 0,
             },
         );
-        s.board
+        let cell = s
+            .board
             .cell(instance("edge-hyper-hl-tob", 0, 1, warm_at(T0)).0);
+        cell.mark_live(T0);
+        cell.set_listed(Some(Arc::new((0..100_000).collect())));
         let a = allow(ALLOW);
         let mut st = state();
         for round in 0..5u64 {
@@ -1871,5 +1989,272 @@ mod tests {
                 started.elapsed()
             );
         }
+    }
+
+    // ---- serving follows what the listing instances list ----
+
+    /// Complete, live at `live_at_ns`, listing exactly `ids`.
+    fn listing(live_at_ns: u64, ids: &[u32]) -> CellView {
+        CellView {
+            listed: Some(Arc::new(ids.iter().copied().collect())),
+            ..warm_at(live_at_ns)
+        }
+    }
+
+    /// HL's two rows on channel 0 with `instruments`, listed by publisher 1 as `ids`.
+    fn hl_listing(instruments: Vec<NormalizedInstrument>, ids: &[u32]) -> Copied {
+        let mut c = hl(instruments);
+        for (_, v) in &mut c.instances {
+            *v = listing(T0, ids);
+        }
+        c
+    }
+
+    /// A catalog entry with no book that the channel's live instances do not list (delisted,
+    /// evicted, or forged) leaves a market-by-price channel warm, and so does an unclean one.
+    #[test]
+    fn an_unlisted_or_unclean_entry_without_a_book_leaves_an_mbp_channel_warm() {
+        let a = inst("edge-kalshi-perps-mbp", 3, 0, 1, "KXBTC");
+        let gone = inst("edge-kalshi-perps-mbp", 3, 0, 2, "KXOLD");
+        let unclean = NormalizedInstrument {
+            symbol_verdict: SymbolVerdict::Empty,
+            ..inst("edge-kalshi-perps-mbp", 3, 0, 3, "")
+        };
+        let mut c = copied();
+        c.instruments = vec![a.clone(), gone, unclean];
+        c.instances.push(instance(
+            "edge-kalshi-perps-mbp",
+            0,
+            1,
+            listing(T0, &[1, 3]),
+        ));
+        c.books.insert(key_of(&a), book(1.0, true));
+        assert!(build(c, &mut state(), T0).channel(0).warm);
+    }
+
+    /// A definition no live instance lists is neither served nor counted toward ambiguity. One a
+    /// forged instance lists counts while that instance is live, and stops once it has been silent
+    /// past the threshold, while the real instance stays live.
+    #[test]
+    fn a_forged_definition_makes_nothing_ambiguous_past_the_threshold() {
+        let forged = inst("edge-hyper-hl-tob", 1, 0, 9, "BTC");
+        let mut c = hl_listing(vec![btc(), forged.clone()], &[1]);
+        let s = build(c.clone(), &mut state(), T0);
+        assert_eq!(found(&s, "hyperliquid", "BTC").key, key_of(&btc()));
+        assert!(s.by_key(&key_of(&forged)).is_none());
+
+        c.instances
+            .push(instance("edge-hyper-hl-tob", 0, 9, listing(T0, &[9])));
+        let s = build(c.clone(), &mut state(), T0);
+        assert!(matches!(
+            s.lookup("hyperliquid", "BTC"),
+            Lookup::Ambiguous(_)
+        ));
+
+        // Six seconds on: the real instances still stream, the forged one is silent.
+        let later = T0 + 6 * S;
+        for (k, v) in &mut c.instances {
+            if k.publisher == publisher(1) {
+                v.live_at_ns = later;
+            }
+        }
+        let s = build(c, &mut state(), later);
+        assert_eq!(found(&s, "hyperliquid", "BTC").key, key_of(&btc()));
+    }
+
+    /// A complete list that leaves out a catalog entry, as a delisting or a forged manifest
+    /// displacing the real one would, makes that entry answer as not listed, which is uncached.
+    #[test]
+    fn an_entry_the_lists_leave_out_answers_not_listed() {
+        let c = hl_listing(vec![btc()], &[9]);
+        let s = build(c, &mut state(), T0);
+        assert!(matches!(s.lookup("hyperliquid", "BTC"), Lookup::NotListed));
+        assert!(matches!(
+            s.lookup_key("hyperliquid", &key_of(&btc())),
+            Lookup::NotListed
+        ));
+    }
+
+    /// Until an instance completes a list, an instrument answers as not warm with its channel's
+    /// `Retry-After`, as before, and a second definition of its symbol does not make it ambiguous.
+    #[test]
+    fn a_channel_with_no_complete_list_answers_not_warm() {
+        let forged = inst("edge-hyper-hl-tob", 1, 0, 9, "BTC");
+        let mut c = hl(vec![btc(), forged]);
+        // The top-of-book row alone, whose allowlist entry sets `retry_after_s: 7`.
+        c.instances.retain(|(k, _)| k.kind == FeedKind::TopOfBook);
+        for (_, v) in &mut c.instances {
+            *v = reset();
+        }
+        let s = build(c, &mut state(), T0);
+        assert!(matches!(
+            s.lookup("hyperliquid", "BTC"),
+            Lookup::NotWarm { retry_after_s: 7 }
+        ));
+        assert!(matches!(
+            s.lookup_key("hyperliquid", &key_of(&btc())),
+            Lookup::NotWarm { retry_after_s: 7 }
+        ));
+    }
+
+    /// A channel's warmth comes from its listing instances: a dead publisher's complete list does
+    /// not keep warm a channel whose only live instance has not completed one.
+    #[test]
+    fn a_dead_publishers_flags_do_not_keep_a_channel_warm() {
+        let mut c = hl_listing(vec![btc()], &[1]);
+        let later = T0 + 6 * S;
+        c.instances.push(instance(
+            "edge-hyper-hl-tob",
+            0,
+            2,
+            CellView {
+                live_at_ns: later,
+                ..CellView::default()
+            },
+        ));
+        let s = build(c, &mut state(), later);
+        let tob = (0..2)
+            .map(|i| s.channel(i))
+            .find(|ch| ch.kind == FeedKind::TopOfBook)
+            .unwrap();
+        assert!(!tob.warm);
+        assert!(!tob.list_complete);
+    }
+
+    /// A silent channel keeps serving its last list: with no instance live, the most recently
+    /// live one lists.
+    #[test]
+    fn a_silent_channel_serves_its_last_list() {
+        let c = hl_listing(vec![btc()], &[1]);
+        let s = build(c, &mut state(), T0 + 60 * S);
+        found(&s, "hyperliquid", "BTC");
+    }
+
+    /// A zero-count manifest completes nothing on a flat row, whose channel ids are not declared,
+    /// and completes a derived row's published channel, where a league out of season lists none.
+    #[test]
+    fn a_zero_count_list_completes_only_a_derived_rows_channel() {
+        let mut c = hl(vec![]);
+        for (_, v) in &mut c.instances {
+            *v = listing(T0, &[]);
+        }
+        let s = build(c, &mut state(), T0);
+        assert!(!s.venue_lists_complete("hyperliquid"));
+
+        let mut c = copied();
+        sports_receivers(&mut c);
+        let r = row("edge-kalshi-sports-mbp");
+        for p in r.publishers {
+            let ch = p.channel.unwrap();
+            if ch < 100 {
+                c.instances
+                    .push(instance("edge-kalshi-sports-mbp", ch, 1, listing(T0, &[])));
+            }
+        }
+        let s = MarketDataSnapshot::from_parts(assemble(c, &allow(SPORTS), &mut state(), T0));
+        assert!(s.venue_lists_complete("kalshi-sports"));
+    }
+
+    /// On a flat row a live, complete, empty list completes its channel once a sibling channel
+    /// lists something: the row is evidently streaming, and that channel is genuinely empty.
+    #[test]
+    fn an_empty_list_completes_a_flat_channel_beside_a_listing_sibling() {
+        let mut c = hl_listing(vec![btc()], &[1]);
+        c.instances
+            .push(instance("edge-hyper-hl-tob", 1, 2, listing(T0, &[])));
+        let s = build(c, &mut state(), T0);
+        assert!(s.venue_lists_complete("hyperliquid"));
+        assert!(matches!(
+            s.lookup("hyperliquid", "DOGE"),
+            Lookup::Unknown {
+                lists_complete: true
+            }
+        ));
+        found(&s, "hyperliquid", "BTC");
+    }
+
+    /// With the whole row silent, a channel serves from the most recently live instance that holds
+    /// a list, not from a later one that reset before going silent.
+    #[test]
+    fn a_silent_channel_serves_the_last_instance_holding_a_list() {
+        let mut c = hl_listing(vec![btc()], &[1]);
+        for code in ["edge-hyper-hl-tob", "edge-hyper-hl-mbo"] {
+            c.instances.push(instance(
+                code,
+                0,
+                2,
+                CellView {
+                    live_at_ns: T0 + S,
+                    ..CellView::default()
+                },
+            ));
+        }
+        let s = build(c, &mut state(), T0 + 60 * S);
+        found(&s, "hyperliquid", "BTC");
+    }
+
+    /// An entry on a flat row's channel that no publisher sends any more, while a sibling channel
+    /// lists, answers as not listed rather than as warming up for good.
+    #[test]
+    fn an_entry_on_an_abandoned_flat_channel_answers_not_listed() {
+        let gone = inst("edge-hyper-hl-tob", 1, 1, 2, "ETH");
+        let mut c = hl_listing(vec![btc(), gone], &[1]);
+        c.instances
+            .push(instance("edge-hyper-hl-tob", 1, 2, listing(T0, &[2])));
+        let later = T0 + 6 * S;
+        for (k, v) in &mut c.instances {
+            if k.publisher == publisher(1) {
+                v.live_at_ns = later;
+            }
+        }
+        let s = build(c, &mut state(), later);
+        assert!(matches!(s.lookup("hyperliquid", "ETH"), Lookup::NotListed));
+        found(&s, "hyperliquid", "BTC");
+    }
+
+    /// An instance on a channel id no publisher of the row sends holds no venue's lists open: on a
+    /// derived row one outside its published channels is ignored outright, and on a flat row one
+    /// that never completes a list stops counting once it falls silent.
+    #[test]
+    fn a_forged_manifest_on_an_unused_channel_does_not_hold_lists_open() {
+        let mut c = hl_listing(vec![btc()], &[1]);
+        c.instances.push(instance(
+            "edge-hyper-hl-tob",
+            77,
+            9,
+            CellView {
+                live_at_ns: T0,
+                ..CellView::default()
+            },
+        ));
+        assert!(!build(c.clone(), &mut state(), T0).venue_lists_complete("hyperliquid"));
+        let later = T0 + 6 * S;
+        for (k, v) in &mut c.instances {
+            if k.publisher == publisher(1) {
+                v.live_at_ns = later;
+            }
+        }
+        assert!(build(c, &mut state(), later).venue_lists_complete("hyperliquid"));
+
+        let mut c = copied();
+        sports_receivers(&mut c);
+        for p in row("edge-kalshi-sports-mbp").publishers {
+            let ch = p.channel.unwrap();
+            if ch < 100 {
+                c.instances
+                    .push(instance("edge-kalshi-sports-mbp", ch, 1, warm_at(T0)));
+            }
+        }
+        c.instances.push(instance(
+            "edge-kalshi-sports-mbp",
+            5,
+            9,
+            CellView {
+                live_at_ns: T0,
+                ..CellView::default()
+            },
+        ));
+        let s = MarketDataSnapshot::from_parts(assemble(c, &allow(SPORTS), &mut state(), T0));
+        assert!(s.venue_lists_complete("kalshi-sports"));
     }
 }
