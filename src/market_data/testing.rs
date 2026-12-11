@@ -77,6 +77,9 @@ pub const VENUE: &str = "hyperliquid";
 /// A served venue whose only code has not registered, so its lists are still filling: any symbol
 /// is `Unknown { lists_complete: false }`.
 pub const FILLING_VENUE: &str = "kalshi";
+/// [`VENUE`]'s quote currency, which its reference symbols end in. [`VENUE`] alone is on the
+/// reference surface.
+pub const QUOTE_CURRENCY: &str = "USDC";
 /// A venue whose only feed is retired: any symbol is `Retired`.
 pub const RETIRED_VENUE: &str = "phoenix";
 
@@ -253,5 +256,6 @@ pub fn fixture_parts() -> SnapshotParts {
                 }],
             },
         ],
+        reference: vec![(Arc::from(VENUE), Arc::from(QUOTE_CURRENCY))],
     }
 }

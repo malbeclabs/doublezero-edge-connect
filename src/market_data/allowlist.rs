@@ -40,6 +40,12 @@
 //!   reliably. `quote_currency` and `threshold_ms` (the freshness threshold) are required on a
 //!   served entry; `asset_class` is optional. `retry_after_s` (default 5) is what a cold channel's instruments send in
 //!   `Retry-After`. `example_symbol` is an operator-written symbol for documentation examples.
+//!   A retired entry may keep its `quote_currency`, which the reference surface strips from a
+//!   symbol, so the venue still answers there by symbol once retired.
+//! - `reference` (default `false`) puts the venue id on the reference surface
+//!   (`/{venue}/api/v3/`, [`crate::market_data::reference`]). It names the venue, not the feed, so
+//!   every entry of one venue id must carry the same value, and its entries, served or retired,
+//!   must name exactly one quote currency, which its reference symbols end in.
 //! - `status` is `active`; `retiring` with a `date`; `halted`, set by an operator and served with
 //!   the last values; or `retired` with a `reason` and `date`. A retired entry may list its former
 //!   `instruments` and, so an instrument asked for by its native id still gets an answer, the
@@ -101,6 +107,9 @@ pub enum FeedStatus {
         source_id: Option<u16>,
         category: Option<Arc<str>>,
         channels: Vec<u8>,
+        /// The currency it was quoted in, if the file keeps it: the reference surface reads it to
+        /// strip a symbol. Never the served currency, which [`FeedStatus::quote_currency`] is.
+        quote_currency: Option<Arc<str>>,
     },
 }
 
@@ -133,6 +142,8 @@ pub struct AllowedFeed {
     pub asset_class: Option<Arc<str>>,
     pub example_symbol: Option<Arc<str>>,
     pub status: FeedStatus,
+    /// The venue id is on the reference surface. The same on every entry of one venue id.
+    pub reference: bool,
     /// The registry `(venue, category)` of the rows carrying `code`; `None` for a retired entry
     /// whose rows have left the registry. Kept on the entry, not beside it, so reordering or
     /// filtering `feeds` cannot pair an entry with another's scope.
@@ -162,6 +173,23 @@ impl Allowlist {
     /// The entry for a group code, retired ones included.
     pub fn by_code(&self, code: &str) -> Option<&AllowedFeed> {
         self.feeds.iter().find(|f| &*f.code == code)
+    }
+
+    /// The quote currency a venue id's reference symbols end in: `Some` only when its entries
+    /// put it on the reference surface and, served or retired, name exactly one currency, which
+    /// [`parse`] requires of every venue they put there. A symbol cannot be stripped of one of
+    /// several.
+    pub fn reference_currency(&self, venue: &str) -> Option<&Arc<str>> {
+        let mut entries = self.feeds.iter().filter(|f| &*f.venue == venue).peekable();
+        if !entries.peek()?.reference {
+            return None;
+        }
+        let mut currencies = entries.filter_map(|f| match &f.status {
+            FeedStatus::Retired { quote_currency, .. } => quote_currency.as_ref(),
+            served => served.quote_currency(),
+        });
+        let first = currencies.next()?;
+        currencies.all(|c| c == first).then_some(first)
     }
 }
 
@@ -223,6 +251,13 @@ pub enum AllowlistError {
     MixedScopeCurrency {
         codes: (String, String),
     },
+    /// Entries of one venue id disagree on `reference`.
+    MixedReference {
+        id: String,
+        codes: (String, String),
+    },
+    /// A venue id on the reference surface whose entries name no quote currency, or several.
+    ReferenceCurrency(String),
     /// A retired entry with no registry row writes a `(source_id, category)` a registry row still
     /// carries, so its native ids would also name that row's live instruments.
     RetiredScopeInUse {
@@ -300,6 +335,17 @@ impl fmt::Display for AllowlistError {
                  different quote currencies; give them the same quote_currency",
                 codes.0, codes.1
             ),
+            Self::MixedReference { id, codes } => write!(
+                f,
+                "allowlist entries {:?} and {:?} share venue id {id:?} but not its reference \
+                 flag; give every entry of a venue id the same reference value",
+                codes.0, codes.1
+            ),
+            Self::ReferenceCurrency(id) => write!(
+                f,
+                "allowlist venue id {id:?} sets reference, so its entries, retired ones included, \
+                 must name exactly one quote_currency"
+            ),
             Self::MixedScopeStatus { codes } => write!(
                 f,
                 "allowlist entries {:?} and {:?} carry one registry venue and category but \
@@ -369,6 +415,7 @@ struct FileEntry {
     threshold_ms: Option<u32>,
     retry_after_s: Option<u32>,
     quote_currency: Option<String>,
+    reference: Option<bool>,
     asset_class: Option<String>,
     example_symbol: Option<String>,
     date: Option<String>,
@@ -403,6 +450,8 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
     let mut scopes: HashMap<Scope, First> = HashMap::new();
     // Venue id -> per scope named by it, its resolved Source ID and the first entry's code.
     let mut engines: HashMap<Arc<str>, Vec<(Option<u16>, String)>> = HashMap::new();
+    // Venue id -> the reference flag and code of its first entry.
+    let mut reference: HashMap<Arc<str>, (bool, String)> = HashMap::new();
 
     for e in doc.feeds {
         if feeds.iter().any(|f: &AllowedFeed| *f.code == *e.code) {
@@ -438,6 +487,18 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
         let venue: Arc<str> = e.venue.as_str().into();
         let (code, id) = (e.code.clone(), e.venue.clone());
         let allowed = entry(e, venue.clone(), &rows, registry)?;
+        match reference.get(&venue) {
+            Some((flag, first)) if *flag != allowed.reference => {
+                return Err(AllowlistError::MixedReference {
+                    id,
+                    codes: (first.clone(), code),
+                });
+            }
+            Some(_) => {}
+            None => {
+                reference.insert(venue.clone(), (allowed.reference, code.clone()));
+            }
+        }
         if let Some(row) = rows.first() {
             let scope = (row.venue, row.category);
             let state = scope_state(&allowed.status);
@@ -486,7 +547,16 @@ pub fn parse(bytes: &[u8], registry: &[Feed]) -> Result<Allowlist, AllowlistErro
         }
         feeds.push(allowed);
     }
-    Ok(Allowlist { feeds, sha256 })
+    let allowlist = Allowlist { feeds, sha256 };
+    // Refused rather than left off the surface, where it would read only as an unknown venue.
+    if let Some(f) = allowlist
+        .feeds
+        .iter()
+        .find(|f| f.reference && allowlist.reference_currency(&f.venue).is_none())
+    {
+        return Err(AllowlistError::ReferenceCurrency(f.venue.to_string()));
+    }
+    Ok(allowlist)
 }
 
 /// Validate one entry's status and the fields that depend on it.
@@ -624,6 +694,7 @@ fn entry(
                 } else {
                     row_channels
                 },
+                quote_currency: e.quote_currency.map(Arc::from),
             }
         }
     };
@@ -636,6 +707,7 @@ fn entry(
         asset_class: e.asset_class.map(Arc::from),
         example_symbol: e.example_symbol.map(Arc::from),
         status,
+        reference: e.reference.unwrap_or(false),
         registry_scope: row.map(|r| (r.venue, r.category)),
     })
 }
@@ -654,6 +726,7 @@ fn scope_state(status: &FeedStatus) -> FeedStatus {
             source_id: None,
             category: None,
             channels: Vec::new(),
+            quote_currency: None,
         },
         other => other.clone(),
     }
@@ -924,6 +997,103 @@ mod tests {
             { "code": "edge-hyper-hl-mbo", "venue": "hyperliquid-perps", "quote_currency": "USDC", "threshold_ms": 5000,
               "status": "active" } ] }"#);
         assert!(matches!(e, AllowlistError::SplitVenue { .. }), "got {e:?}");
+    }
+
+    #[test]
+    fn reference_is_off_unless_set_and_one_per_venue_id() {
+        let a = ok(EXAMPLE);
+        assert!(a.feeds.iter().all(|f| !f.reference));
+        assert_eq!(a.reference_currency("hyperliquid"), None);
+        let a = ok(r#"{ "version": 1, "feeds": [
+            { "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "quote_currency": "USDC",
+              "threshold_ms": 5000, "status": "active", "reference": true },
+            { "code": "edge-hyper-hl-mbo", "venue": "hyperliquid", "quote_currency": "USDC",
+              "threshold_ms": 5000, "status": "active", "reference": true } ] }"#);
+        assert_eq!(
+            a.reference_currency("hyperliquid").map(|c| &**c),
+            Some("USDC")
+        );
+        assert_eq!(a.reference_currency("phoenix"), None);
+        // One entry of the venue id set and one not, in either order.
+        for (first, second) in [("true", "false"), ("false", "true")] {
+            let e = err(&format!(
+                r#"{{ "version": 1, "feeds": [
+                {{ "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "quote_currency": "USDC",
+                  "threshold_ms": 5000, "status": "active", "reference": {first} }},
+                {{ "code": "edge-hyper-hl-mbo", "venue": "hyperliquid", "quote_currency": "USDC",
+                  "threshold_ms": 5000, "status": "active", "reference": {second} }} ] }}"#
+            ));
+            assert!(
+                matches!(e, AllowlistError::MixedReference { .. }),
+                "got {e:?}"
+            );
+        }
+        // Left out is the same as false.
+        let e = err(r#"{ "version": 1, "feeds": [
+            { "code": "edge-hyper-hl-tob", "venue": "hyperliquid", "quote_currency": "USDC",
+              "threshold_ms": 5000, "status": "active", "reference": true },
+            { "code": "edge-hyper-hl-mbo", "venue": "hyperliquid", "quote_currency": "USDC",
+              "threshold_ms": 5000, "status": "active" } ] }"#);
+        assert!(
+            matches!(e, AllowlistError::MixedReference { .. }),
+            "got {e:?}"
+        );
+    }
+
+    #[test]
+    fn a_retired_venue_keeps_its_reference_currency_only_when_written() {
+        let doc = |currency: &str| {
+            format!(
+                r#"{{ "version": 1, "feeds": [
+                {{ "code": "edge-gone-tob", "venue": "gone", "status": "retired", "reason": "r",
+                  "date": "2026-10-01", "reference": true {currency} }} ] }}"#
+            )
+        };
+        let a = ok(&doc(r#", "quote_currency": "USDC""#));
+        let gone = a.by_code("edge-gone-tob").unwrap();
+        // Kept for the reference surface, never served.
+        assert_eq!(gone.status.quote_currency(), None);
+        assert_eq!(a.reference_currency("gone").map(|c| &**c), Some("USDC"));
+        assert!(matches!(
+            err(&doc("")),
+            AllowlistError::ReferenceCurrency(id) if id == "gone"
+        ));
+        assert!(matches!(
+            err(&doc(r#", "quote_currency": "usdc""#)),
+            AllowlistError::BadQuoteCurrency { .. }
+        ));
+    }
+
+    #[test]
+    fn a_reference_venue_id_naming_two_currencies_is_refused() {
+        // Kalshi's categories may share an id, each with its own currency.
+        let e = err(r#"{ "version": 1, "feeds": [
+            { "code": "edge-kalshi-perps-mbp", "venue": "kalshi", "quote_currency": "USD",
+              "threshold_ms": 5000, "status": "active", "reference": true },
+            { "code": "edge-kalshi-sports-mbp", "venue": "kalshi", "quote_currency": "USDC",
+              "threshold_ms": 5000, "status": "active", "reference": true } ] }"#);
+        assert!(
+            matches!(e, AllowlistError::ReferenceCurrency(_)),
+            "got {e:?}"
+        );
+        // A retired entry's kept currency counts too.
+        let e = err(r#"{ "version": 1, "feeds": [
+            { "code": "edge-kalshi-perps-mbp", "venue": "kalshi", "quote_currency": "USD",
+              "threshold_ms": 5000, "status": "active", "reference": true },
+            { "code": "edge-kalshi-sports-mbp", "venue": "kalshi", "quote_currency": "USDC",
+              "status": "retired", "reason": "r", "date": "2026-10-01", "reference": true } ] }"#);
+        assert!(
+            matches!(e, AllowlistError::ReferenceCurrency(_)),
+            "got {e:?}"
+        );
+        // Off the surface, the same venue id loads.
+        assert!(ok(r#"{ "version": 1, "feeds": [
+            { "code": "edge-kalshi-perps-mbp", "venue": "kalshi", "quote_currency": "USD",
+              "threshold_ms": 5000, "status": "active" },
+            { "code": "edge-kalshi-sports-mbp", "venue": "kalshi", "quote_currency": "USDC",
+              "threshold_ms": 5000, "status": "active" } ] }"#)
+        .reference_currency("kalshi")
+        .is_none());
     }
 
     #[test]
