@@ -166,6 +166,8 @@ pub struct Metrics {
     pub depth_future_rejected: IntCounterVec,
     /// Quotes rejected for an implausibly-far-future `source_ts` before they could advance the floor.
     pub quotes_future_rejected: IntCounterVec,
+    /// Trades rejected for an implausibly-far-future `source_ts`.
+    pub trades_future_rejected: IntCounterVec,
     /// Quotes forwarded with the `source_ts == 0` "not available" sentinel (bypass the floor).
     pub quotes_no_source_ts: IntCounterVec,
     /// Quotes admitted on the `Venue Update ID` (a key in the ID regime; see
@@ -783,6 +785,12 @@ impl Metrics {
                 &registry,
                 "dz_quotes_future_rejected_total",
                 "Quotes rejected for an implausibly-far-future source_ts",
+                &["venue"],
+            ),
+            trades_future_rejected: counter_vec(
+                &registry,
+                "dz_trades_future_rejected_total",
+                "Trades rejected for an implausibly-far-future source_ts",
                 &["venue"],
             ),
             quotes_no_source_ts: counter_vec(
