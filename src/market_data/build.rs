@@ -560,10 +560,8 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
         let key = key_of(inst);
         let channel = (&*inst.venue, &*inst.category, inst.channel);
         let carrying = carriers.get(&channel).cloned().unwrap_or_default();
-        // Served only while a listing instance lists it, and otherwise neither found nor counted
-        // toward an ambiguity. Before any instance has completed a list the channel is warming
-        // up; an entry the completed lists leave out answers `not-listed`, uncached, since it may
-        // be one a forged list displaced.
+        // An entry the completed lists leave out answers `not-listed`, uncached, since a forged
+        // list may have displaced it; with no completed list the channel is still warming up.
         let lists = listed_by.get(&channel);
         if !lists.is_some_and(|lists| lists.iter().any(|l| l.contains(&inst.instrument_id))) {
             let retry_after_s = lists.is_none().then(|| {
