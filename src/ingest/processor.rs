@@ -5243,7 +5243,6 @@ mod tests {
         assert_eq!(values_at(&map, &values_key(1, 2, 42)), Some((true, true)));
     }
 
-    /// `make_ctx` from `publisher`, received at `recv_ts_ns`.
     fn ctx_from<'a>(
         arbiter: &'a SharedArbiter,
         instruments: &'a crate::model::InstrumentSnapshot,
@@ -5329,7 +5328,7 @@ mod tests {
     }
 
     /// Each drop scans the whole map under the arbiter's mutex, so an alternating `Reset Count`
-    /// must not run one per datagram: one per `(publisher, channel)` per second.
+    /// must not run one per datagram: one per channel per second.
     #[test]
     fn an_alternating_reset_count_drops_at_most_once_a_second() {
         let (arbiter, _rx, instruments) = mbp_harness();
@@ -5388,7 +5387,6 @@ mod tests {
         );
     }
 
-    /// Define and quote instrument 41 on channel 1 for `publisher` at `at`.
     fn define_on_channel_1(
         proc: &mut TobProcessor,
         arbiter: &SharedArbiter,
