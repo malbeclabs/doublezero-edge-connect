@@ -405,6 +405,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `actions-lint.yml` (actionlint plus zizmor), every kept checkout drops its token, and
   `.github/CODEOWNERS` now owns the CI configuration and `deny.toml` (malbeclabs/infra#3339).
 - **A versioned image is released by dispatching `release.docker.edge-connect` on `main` with a `version`, not by pushing a `v*` tag, which now publishes nothing.** The pinned `:<env>-X.Y.Z` tags are unchanged, and a version already published from another commit is refused. Only `main` publishes, and a pushed image no longer restores layers from the Actions cache. The four image workflows now pass actions-lint, a step toward re-enabling them (malbeclabs/infra#3348).
+- **The Binance USD-margined row is confirmed from a subscriber.** A capture on 2026-10-02 at a
+  Chicago DoubleZero site matched its group, ports, Source ID (6) and channel (0), and the bridge
+  served 566 products with live quotes; the row's `notes` drop "not yet confirmed". It also found the
+  publishers' multicast TTL of 8 dying inside the fabric before Chicago — fixed at the publisher
+  (malbeclabs/binance#123) — so the notes now name a short TTL as a cause of a row that binds and
+  stays silent at one site.
 - **A feed-registry row that shares its venue name with other Source IDs but declares no `source_id`
   is reported at load** (`info`, once per `(venue, category)`): its engines' health and status are
   reported together under the name. The hosted Hyperliquid rows are such rows today. Refusing them is
