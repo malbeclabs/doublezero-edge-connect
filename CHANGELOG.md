@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocked every unrelated pull request until now.
 
 ### Fixed
+- **Instrument definitions are capped**: 65,536 per publisher, 131,072 per receiver and 524,288 in the shared instrument catalog. None was bounded, so a flood of new instrument ids grew memory without limit and slowed every market-data build. Past a cap a new instrument is refused, served on no surface, and counted on `dz_instruments_refused_total`; a held one still updates.
 - **Log lines escape venue-supplied symbols.** A symbol holding a line break or control character could split or garble a warning.
 - **The image builds again.** Since the `market_data_load` test target was declared in
   `Cargo.toml`, `cargo` refused the manifest inside the Docker build, which does not copy `tests/`.

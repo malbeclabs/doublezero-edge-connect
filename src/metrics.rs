@@ -515,6 +515,8 @@ pub struct Metrics {
     /// Instrument symbols the market-data API will not serve, by venue and reason (`empty`,
     /// `too_long`, `outside_allowlist`), counted once per catalog write that changes the symbol.
     pub symbols_unservable: IntCounterVec,
+    /// New instrument definitions refused at a cap, by venue and reason.
+    pub instruments_refused: IntCounterVec,
     /// Always `1`, labelled with the deployment profile this process runs (`--profile`).
     pub profile_info: IntGaugeVec,
 
@@ -1440,6 +1442,12 @@ impl Metrics {
                 &registry,
                 "dz_symbols_unservable_total",
                 "Instrument symbols the market-data API will not serve, by venue and reason",
+                &["venue", "reason"],
+            ),
+            instruments_refused: counter_vec(
+                &registry,
+                "dz_instruments_refused_total",
+                "New instrument definitions refused at a cap, by venue and reason",
                 &["venue", "reason"],
             ),
             profile_info: gauge_vec(

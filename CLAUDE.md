@@ -1297,7 +1297,18 @@ Modules are grouped by role under `src/`:
 - **`model.rs`** — wire types (`NormalizedQuote`/`NormalizedTrade`/`NormalizedMidpoint`/
   `NormalizedDepth`/`NormalizedBook`/`NormalizedInstrument`, the `FeedMessage` tagged enum) and the
   `now_ns()` / `now_mono_ns()` clocks. Per-source state is keyed by `SourceKey` (Source ID plus its
-  label; IDs past the unregistered cap share one key), never the name alone. `InstrumentSnapshot`
+  label; IDs past the unregistered cap share one key), never the name alone. ⚠️ The instrument
+  catalog has **hard caps**, because definitions arrive unauthenticated and entries leave it only on a
+  purge: `subscriber::MAX_DEFINITIONS_PER_PUBLISHER` (65,536),
+  `processor::MAX_DEFINITIONS_PER_RECEIVER` (131,072 summed over a receiver's publishers, since a
+  receiver tracks up to 256 spoofable source addresses) and `processor::MAX_CATALOG_ENTRIES`
+  (524,288, about 5x a Kalshi sports host's ~100k markets; a market-data build at the cap takes
+  ~2.6 s). Past a cap a new id is refused (`dz_instruments_refused_total{venue,reason}`) and a held
+  one updates. ⚠️ A catalog refusal also drops that publisher's definition (`upsert_instrument` is
+  `#[must_use]`), because every emission gates on the definition, not the catalog: kept, the
+  instrument would stream to the WebSocket and the compatible sinks with no `instrument` in the
+  connect replay. A long-running host keeps settled Kalshi markets in the catalog, so watch that
+  counter before lowering any cap. `InstrumentSnapshot`
   and `BookSnapshot` are keyed **`(SourceKey, category, channel, instrument_id)`** — exactly
   `authority::MarketKey` — a
   market-by-price `symbol` is a truncated display label

@@ -13,6 +13,13 @@
 
 use std::collections::HashMap;
 
+/// Cap on the definitions one publisher's state holds. Definitions arrive on an unauthenticated
+/// wire, so without one a flood of new ids would grow memory without limit; past the cap a new id
+/// is refused and an update to a held one still applies. The largest a real publisher sends one
+/// receiver is a Kalshi sports league channel, measured at 11,488 and designed to about 15,000, so
+/// this leaves over 4x. The processors also cap the sum over a receiver's publishers.
+pub const MAX_DEFINITIONS_PER_PUBLISHER: usize = 65_536;
+
 /// The two fields the reference-data state machine needs from any protocol's instrument
 /// definition: its numeric key, and the manifest sequence it was published under. The processors
 /// read the rest (symbol, exponents) from the concrete type.
@@ -80,10 +87,26 @@ impl<D: InstrumentDef> RefDataState<D> {
         }
     }
 
+    /// Whether [`Self::on_instrument_definition`] would store `def` under an id this state does not
+    /// hold yet, cap aside: the case a cap has to judge.
+    pub fn adds(&self, def: &D) -> bool {
+        self.valid && def.manifest_seq() == self.latest_seq && !self.defs.contains_key(&def.id())
+    }
+
+    /// Store `def` under the current manifest. Past [`MAX_DEFINITIONS_PER_PUBLISHER`] a new id is
+    /// dropped; callers check and count that first, so this is a backstop.
     pub fn on_instrument_definition(&mut self, def: D) {
         if self.valid && def.manifest_seq() == self.latest_seq {
+            if self.adds(&def) && self.defs.len() >= MAX_DEFINITIONS_PER_PUBLISHER {
+                return;
+            }
             self.defs.insert(def.id(), def);
         }
+    }
+
+    /// Drop the definition for `instrument_id`, so every emission gated on it stays dark.
+    pub fn forget_definition(&mut self, instrument_id: u32) {
+        self.defs.remove(&instrument_id);
     }
 
     /// True once the *whole* instrument set for the current manifest era is known. Quote
@@ -151,6 +174,27 @@ mod tests {
         assert!(s.ready());
         s.on_datagram(1);
         assert!(!s.valid);
+    }
+
+    /// Past the cap a new id is refused and a held one still updates.
+    #[test]
+    fn definitions_past_the_cap_are_refused() {
+        let mut s = RefDataState::new();
+        s.on_manifest(true, 1, u32::MAX);
+        for id in 0..MAX_DEFINITIONS_PER_PUBLISHER as u32 {
+            s.on_instrument_definition(defn(id, 1));
+        }
+        s.on_instrument_definition(defn(u32::MAX, 1));
+        assert_eq!(s.defs.len(), MAX_DEFINITIONS_PER_PUBLISHER);
+        assert!(s.definition(u32::MAX).is_none(), "a new id past the cap");
+        let mut update = defn(7, 1);
+        update.price_exponent = -6;
+        s.on_instrument_definition(update);
+        assert_eq!(
+            s.definition(7).unwrap().price_exponent,
+            -6,
+            "a held id updates"
+        );
     }
 
     #[test]

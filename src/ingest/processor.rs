@@ -273,7 +273,80 @@ impl<D: InstrumentDef> PerPublisher<D> {
     fn take_evicted(&mut self) -> Option<IpAddr> {
         self.last_evicted.take()
     }
+
+    /// Drop `publisher`'s definition for `instrument_id`, creating nothing.
+    fn forget_definition(&mut self, publisher: IpAddr, instrument_id: u32) {
+        if let Some(state) = self.states.get_mut(&publisher) {
+            state.forget_definition(instrument_id);
+        }
+    }
+
+    /// Whether `publisher`'s state may take `def`: always for an id it holds or would ignore, and
+    /// for a new one only under both caps. A refusal is counted against `venue`. Checked before
+    /// anything else records the definition, so a refused id leaves no trace in sibling maps.
+    fn admits(&mut self, publisher: IpAddr, def: &D, venue: &str) -> bool {
+        let state = self.get(publisher);
+        if !state.adds(def) {
+            return true;
+        }
+        let reason = if state.defs.len() >= crate::ingest::subscriber::MAX_DEFINITIONS_PER_PUBLISHER
+        {
+            "publisher_cap"
+        } else if self.states.values().map(|s| s.defs.len()).sum::<usize>()
+            >= MAX_DEFINITIONS_PER_RECEIVER
+        {
+            "receiver_cap"
+        } else {
+            return true;
+        };
+        note_instrument_refused(reason, venue);
+        false
+    }
 }
+
+/// Cap on the definitions one receiver holds, summed over its publishers. The per-publisher cap
+/// alone does not bound memory, since a receiver tracks up to [`MAX_PUBLISHERS`] spoofable source
+/// addresses. Two publishers share one Kalshi sports league's port, so the largest real total is
+/// about 2 x 15,000 at that channel's design size, and this leaves over 4x.
+const MAX_DEFINITIONS_PER_RECEIVER: usize = 131_072;
+
+/// Count a new definition refused at a cap, and warn at most once a minute per reason: a refused
+/// instrument is not served, and a flood must not flood the log.
+fn note_instrument_refused(reason: &'static str, venue: &str) {
+    static LIMITS: std::sync::Mutex<Vec<(&str, WarnRateLimit)>> = std::sync::Mutex::new(Vec::new());
+    metrics()
+        .instruments_refused
+        .with_label_values(&[venue, reason])
+        .inc();
+    let mut limits = crate::model::lock(&LIMITS);
+    let at = match limits.iter().position(|(r, _)| *r == reason) {
+        Some(at) => at,
+        None => {
+            limits.push((reason, WarnRateLimit::default()));
+            limits.len() - 1
+        }
+    };
+    if let Some(suppressed) = limits[at].1.allow() {
+        drop(limits);
+        warn!(
+            reason,
+            venue,
+            suppressed,
+            "refused a new instrument definition at a cap; that instrument is not served"
+        );
+    }
+}
+
+/// Cap on the shared instrument catalog's entries. Each receiver's definitions are capped
+/// ([`MAX_DEFINITIONS_PER_RECEIVER`]), but the catalog is shared by
+/// every publisher of every feed and entries leave it only on a purge, so a flood under many
+/// forged publisher addresses would still grow it, and every market-data build walks it whole
+/// under its mutex. Past the cap a new entry is refused and a held one still updates; a genuinely
+/// new instrument then waits for a purge or a restart, which `dz_instruments_refused_total` shows.
+/// The largest real catalog is a host on the Kalshi sports group, about 100,000 markets in
+/// November 2026, so this leaves about 5x. A market-data build over a catalog this size takes about
+/// 2.6 s (`build_100k_timing` at the cap), against about 0.35 s at 100,000.
+pub(crate) const MAX_CATALOG_ENTRIES: usize = 524_288;
 
 /// Insert or replace an instrument definition in the shared snapshot, warning if an existing
 /// entry for the same `(venue, category, channel, instrument_id)` carries different exponents.
@@ -287,7 +360,11 @@ impl<D: InstrumentDef> PerPublisher<D> {
 /// It also stamps the entry's `symbol_verdict`: reused from the entry it replaces when the symbol
 /// is unchanged, so a refdata burst re-announcing a symbol judges it once, and judged afresh
 /// otherwise, counting an unclean result on `dz_symbols_unservable_total`.
-fn upsert_instrument(instruments: &crate::model::InstrumentSnapshot, inst: &NormalizedInstrument) {
+#[must_use = "a refused instrument's definition must be dropped, or it streams with no catalog entry"]
+fn upsert_instrument(
+    instruments: &crate::model::InstrumentSnapshot,
+    inst: &NormalizedInstrument,
+) -> bool {
     let key = (
         SourceKey::of(inst),
         inst.category.clone(),
@@ -295,6 +372,11 @@ fn upsert_instrument(instruments: &crate::model::InstrumentSnapshot, inst: &Norm
         inst.instrument_id,
     );
     let mut map = crate::model::lock(instruments);
+    if map.len() >= MAX_CATALOG_ENTRIES && !map.contains_key(&key) {
+        drop(map);
+        note_instrument_refused("catalog_cap", &inst.venue);
+        return false;
+    }
     let symbol_verdict = match map.get(&key) {
         Some(prev) if prev.symbol == inst.symbol => prev.symbol_verdict,
         _ => {
@@ -328,6 +410,7 @@ fn upsert_instrument(instruments: &crate::model::InstrumentSnapshot, inst: &Norm
             ..inst.clone()
         },
     );
+    true
 }
 
 /// Count a symbol the market-data API will not serve, and log it: at `warn` the first time per
@@ -547,7 +630,10 @@ impl TobProcessor {
             tick_size: def.tick_size,
             asset_class: def.asset_class,
         };
-        upsert_instrument(ctx.instruments, &inst);
+        if !upsert_instrument(ctx.instruments, &inst) {
+            self.state.forget_definition(ctx.publisher, instrument_id);
+            return;
+        }
         ctx.emit(FeedMessage::Instrument(inst));
     }
 
@@ -744,6 +830,9 @@ impl DatagramProcessor for TobProcessor {
                     // eager `reveal_if_needed` call below handle it instead: emitting here too,
                     // under the STALE id, would make correctness rest on the arbiter incidentally
                     // deduping a redundant broadcast rather than on this decision.
+                    if !self.state.admits(ctx.publisher, &d, ctx.venue) {
+                        continue;
+                    }
                     let key = (ctx.publisher, d.instrument_id);
                     let channel = ctx.canonical_channel(header.channel_id);
                     self.pending_channel.insert(key, channel);
@@ -769,7 +858,10 @@ impl DatagramProcessor for TobProcessor {
                                 tick_size: d.tick_size,
                                 asset_class: d.asset_class,
                             };
-                            upsert_instrument(ctx.instruments, &inst);
+                            if !upsert_instrument(ctx.instruments, &inst) {
+                                self.state.forget_definition(ctx.publisher, d.instrument_id);
+                                continue;
+                            }
                             ctx.emit(FeedMessage::Instrument(inst));
                         }
                     }
@@ -1041,7 +1133,10 @@ impl MidpointProcessor {
             // unconditional emission.
             qty_exponent: 0,
         };
-        upsert_instrument(ctx.instruments, &inst);
+        if !upsert_instrument(ctx.instruments, &inst) {
+            self.state.forget_definition(ctx.publisher, instrument_id);
+            return;
+        }
         ctx.emit(FeedMessage::Instrument(inst));
     }
 
@@ -1135,6 +1230,9 @@ impl DatagramProcessor for MidpointProcessor {
                     // `Midpoint` reveals one (see `reveal_if_needed`). Remember the channel for
                     // that later emission, and re-announce now if already revealed by an earlier
                     // burst (the periodic reannounce this feed's manifest bursts already drive).
+                    if !self.state.admits(ctx.publisher, &d, ctx.venue) {
+                        continue;
+                    }
                     let key = (ctx.publisher, d.instrument_id);
                     let channel = ctx.canonical_channel(header.channel_id);
                     self.pending_channel.insert(key, channel);
@@ -1154,7 +1252,10 @@ impl DatagramProcessor for MidpointProcessor {
                             price_exponent: d.price_exponent,
                             qty_exponent: 0,
                         };
-                        upsert_instrument(ctx.instruments, &inst);
+                        if !upsert_instrument(ctx.instruments, &inst) {
+                            self.state.forget_definition(ctx.publisher, d.instrument_id);
+                            continue;
+                        }
                         ctx.emit(FeedMessage::Instrument(inst));
                     }
                     self.instances.on_definition(
@@ -1408,7 +1509,10 @@ impl MboProcessor {
             tick_size: def.tick_size,
             asset_class: def.asset_class,
         };
-        upsert_instrument(ctx.instruments, &inst);
+        if !upsert_instrument(ctx.instruments, &inst) {
+            self.state.forget_definition(ctx.publisher, instrument_id);
+            return false;
+        }
         ctx.emit(FeedMessage::Instrument(inst));
         true
     }
@@ -2016,6 +2120,9 @@ impl DatagramProcessor for MboProcessor {
                     // already drive). If this definition's own `source_id` differs from what's
                     // already revealed, skip this and let the eager `reveal_if_needed` call below
                     // handle it: see `TobProcessor`'s definition path for why.
+                    if !self.state.admits(ctx.publisher, &d, ctx.venue) {
+                        continue;
+                    }
                     let key = (ctx.publisher, d.instrument_id);
                     let channel = ctx.canonical_channel(header.channel_id);
                     self.pending_channel.insert(key, channel);
@@ -2036,7 +2143,10 @@ impl DatagramProcessor for MboProcessor {
                                 tick_size: d.tick_size,
                                 asset_class: d.asset_class,
                             };
-                            upsert_instrument(ctx.instruments, &inst);
+                            if !upsert_instrument(ctx.instruments, &inst) {
+                                self.state.forget_definition(ctx.publisher, d.instrument_id);
+                                continue;
+                            }
                             ctx.emit(FeedMessage::Instrument(inst));
                         }
                     }
@@ -2787,7 +2897,10 @@ impl MbpProcessor {
             tick_size: def.tick_size,
             asset_class: def.asset_class,
         };
-        upsert_instrument(ctx.instruments, &inst);
+        if !upsert_instrument(ctx.instruments, &inst) {
+            self.state.forget_definition(ctx.publisher, key.2);
+            return false;
+        }
         ctx.emit(FeedMessage::Instrument(inst));
         true
     }
@@ -3585,6 +3698,9 @@ impl DatagramProcessor for MbpProcessor {
                     // `source_id` differs from what's already revealed, skip this and let the
                     // eager `reveal_if_needed` call below handle it: see `TobProcessor`'s
                     // definition path for why.
+                    if !self.state.admits(ctx.publisher, &d, ctx.venue) {
+                        continue;
+                    }
                     let key = (ctx.publisher, channel, d.instrument_id);
                     if let Some(&source_id) = self.revealed.get(&key) {
                         if d.source_id.is_none() || d.source_id == Some(source_id) {
@@ -3603,7 +3719,10 @@ impl DatagramProcessor for MbpProcessor {
                                 tick_size: d.tick_size,
                                 asset_class: d.asset_class,
                             };
-                            upsert_instrument(ctx.instruments, &inst);
+                            if !upsert_instrument(ctx.instruments, &inst) {
+                                self.state.forget_definition(ctx.publisher, d.instrument_id);
+                                continue;
+                            }
                             ctx.emit(FeedMessage::Instrument(inst));
                         }
                     }
@@ -6934,6 +7053,135 @@ mod tests {
         );
     }
 
+    /// At the cap the catalog refuses a new entry and still updates a held one, and a refused
+    /// instrument stays dark: no definition, no quote.
+    #[test]
+    fn the_catalog_refuses_a_new_entry_at_its_cap() {
+        let (arbiter, mut rx, instruments) = mbp_harness();
+        let inst = |id: u32| NormalizedInstrument {
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
+            tick_size: 0,
+            asset_class: 0,
+            venue: "CatalogCap".into(),
+            source_name: "CatalogCap".into(),
+            source_id: 0,
+            symbol: "BTC".into(),
+            channel: 0,
+            instrument_id: id,
+            category: "default".into(),
+            price_exponent: -2,
+            qty_exponent: -4,
+        };
+        {
+            let template = inst(0);
+            let mut map = instruments.lock().unwrap();
+            for id in 0..super::MAX_CATALOG_ENTRIES as u32 {
+                map.insert(
+                    (
+                        crate::model::SourceKey::of(&template),
+                        template.category.clone(),
+                        0,
+                        id,
+                    ),
+                    inst(id),
+                );
+            }
+        }
+        let refused = |venue: &str| {
+            metrics()
+                .instruments_refused
+                .with_label_values(&[venue, "catalog_cap"])
+                .get()
+        };
+        let before = refused("CatalogCap");
+        assert!(!upsert_instrument(&instruments, &inst(u32::MAX)));
+        assert_eq!(
+            instruments.lock().unwrap().len(),
+            super::MAX_CATALOG_ENTRIES
+        );
+        assert_eq!(refused("CatalogCap"), before + 1);
+        assert!(upsert_instrument(
+            &instruments,
+            &NormalizedInstrument {
+                price_exponent: -6,
+                ..inst(7)
+            },
+        ));
+        {
+            let map = instruments.lock().unwrap();
+            let template = inst(7);
+            let held = &map[&(
+                crate::model::SourceKey::of(&template),
+                template.category.clone(),
+                0,
+                7,
+            )];
+            assert_eq!(held.price_exponent, -6, "a held entry still updates");
+        }
+
+        let mut proc = TobProcessor::new(tape(false));
+        let ctx = |role| tob_ctx(&arbiter, &instruments, role, TEST_PUB);
+        proc.on_datagram(
+            &tob_datagram(
+                0,
+                &[
+                    enc_manifest_summary(1, 1),
+                    enc_instrument_def_v3(41, 1, "INST-41", 1),
+                ],
+            ),
+            &ctx(PortRole::Refdata),
+        );
+        proc.on_datagram(
+            &tob_datagram(1, &[enc_tob_quote(41, 1, 1_000)]),
+            &ctx(PortRole::Mktdata),
+        );
+        let out = drain_all(&mut rx);
+        assert!(
+            out.is_empty(),
+            "a refused instrument emits nothing: {out:?}"
+        );
+        assert!(proc.state.def(TEST_PUB, 41).is_none());
+    }
+
+    /// A receiver refuses a new definition once its publishers hold its total between them, and
+    /// still takes an update to one held.
+    #[test]
+    fn a_receiver_refuses_new_definitions_past_its_total() {
+        use crate::ingest::codec::InstrumentDefinition;
+        let def = |id: u32| InstrumentDefinition {
+            tick_size: 0,
+            instrument_id: id,
+            source_id: None,
+            symbol: "X".into(),
+            asset_class: 0,
+            price_exponent: -2,
+            qty_exponent: -2,
+            manifest_seq: 1,
+        };
+        let mut pp = super::PerPublisher::<InstrumentDefinition>::default();
+        let per = crate::ingest::subscriber::MAX_DEFINITIONS_PER_PUBLISHER as u32;
+        let publishers = (super::MAX_DEFINITIONS_PER_RECEIVER as u32).div_ceil(per);
+        for p in 0..publishers {
+            let state = pp.get(IpAddr::from([10, 0, 0, p as u8]));
+            state.on_manifest(true, 1, u32::MAX);
+            for id in 0..per {
+                state.on_instrument_definition(def(id));
+            }
+        }
+        let next = IpAddr::from([10, 0, 0, 200]);
+        pp.get(next).on_manifest(true, 1, u32::MAX);
+        let refused = || {
+            metrics()
+                .instruments_refused
+                .with_label_values(&["ReceiverCap", "receiver_cap"])
+                .get()
+        };
+        let before = refused();
+        assert!(!pp.admits(next, &def(1), "ReceiverCap"));
+        assert_eq!(refused(), before + 1);
+        assert!(pp.admits(IpAddr::from([10, 0, 0, 0]), &def(1), "ReceiverCap"));
+    }
+
     /// `upsert_instrument` is idempotent for matching exponents and last-writer-wins for
     /// conflicting ones (exercising the warn path; the warn itself is not asserted).
     #[test]
@@ -6956,7 +7204,7 @@ mod tests {
         };
 
         // First insert.
-        upsert_instrument(&instruments, &base);
+        assert!(upsert_instrument(&instruments, &base));
         {
             let map = instruments.lock().unwrap();
             assert_eq!(map.len(), 1);
@@ -6968,7 +7216,7 @@ mod tests {
         }
 
         // Second insert with identical exponents — idempotent, still one entry.
-        upsert_instrument(&instruments, &base);
+        assert!(upsert_instrument(&instruments, &base));
         assert_eq!(instruments.lock().unwrap().len(), 1);
 
         // Third insert with DIFFERENT exponents — exercises the divergence warn path.
@@ -6978,7 +7226,7 @@ mod tests {
             qty_exponent: -5,
             ..base.clone()
         };
-        upsert_instrument(&instruments, &conflicting);
+        assert!(upsert_instrument(&instruments, &conflicting));
         {
             let map = instruments.lock().unwrap();
             assert_eq!(map.len(), 1, "still one entry after conflicting write");
@@ -7032,16 +7280,19 @@ mod tests {
     fn upsert_stamps_the_symbol_verdict() {
         use crate::symbol::SymbolVerdict;
         let instruments: crate::model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
-        upsert_instrument(&instruments, &verdict_instrument("VerdictClean", "BTC"));
+        assert!(upsert_instrument(
+            &instruments,
+            &verdict_instrument("VerdictClean", "BTC")
+        ));
         assert_eq!(
             stored(&instruments, "VerdictClean").symbol_verdict,
             SymbolVerdict::Clean
         );
 
-        upsert_instrument(
+        assert!(upsert_instrument(
             &instruments,
             &verdict_instrument("VerdictZwsp", "BTC\u{200B}"),
-        );
+        ));
         let entry = stored(&instruments, "VerdictZwsp");
         assert_eq!(entry.symbol_verdict, SymbolVerdict::OutsideAllowlist);
         assert_eq!(
@@ -7055,19 +7306,22 @@ mod tests {
     fn upsert_reuses_the_verdict_for_an_unchanged_symbol() {
         let instruments: crate::model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let inst = verdict_instrument("VerdictReuse", "BTC\u{200B}");
-        upsert_instrument(&instruments, &inst);
-        upsert_instrument(&instruments, &inst);
+        assert!(upsert_instrument(&instruments, &inst));
+        assert!(upsert_instrument(&instruments, &inst));
         assert_eq!(unservable("VerdictReuse", "outside_allowlist"), 1);
     }
 
     #[test]
     fn upsert_recomputes_when_the_symbol_changes() {
         let instruments: crate::model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
-        upsert_instrument(&instruments, &verdict_instrument("VerdictChange", "BTC"));
-        upsert_instrument(
+        assert!(upsert_instrument(
+            &instruments,
+            &verdict_instrument("VerdictChange", "BTC")
+        ));
+        assert!(upsert_instrument(
             &instruments,
             &verdict_instrument("VerdictChange", "BTC\u{0007}"),
-        );
+        ));
         assert_eq!(
             stored(&instruments, "VerdictChange").symbol_verdict,
             crate::symbol::SymbolVerdict::OutsideAllowlist
