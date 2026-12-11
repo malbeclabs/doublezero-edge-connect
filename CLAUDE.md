@@ -154,6 +154,21 @@ Modules are grouped by role under `src/`:
   ⚠️ `openapi.json` must describe `routes::ROUTES` exactly — paths, each route's parameters (the
   table's third column, plus `client`) and every `ProblemKind` slug — and `selfdesc`'s tests fail
   on any drift, so a route or parameter change edits the document in the same PR.
+  `reference` + `reference_routes` are the **reference surface**, `/{venue}/api/v3/{route}`: the
+  same snapshot under the structure of Binance's spot REST API, a translation that adds no state.
+  `routes::route` tries `ROUTES` first and sends only a path of that shape there, so the reference
+  paths stay out of `ROUTES` and `/openapi.json`, which describe the native API. ⚠️ **Every answer
+  on such a path carries a `{"code", "msg"}` body with one of that API's own codes**, the server's
+  own `404`/`405`/`429`/`500` included (`server_problem` and `shed_response` choose by the request's
+  path), because its clients branch on `code` and an unknown code or a problem body breaks them; a
+  head that does not parse has no path and keeps the problem. A path that is no route is never
+  cached, and an unknown venue only when spelled as a venue id can be, so a path a CDN normalizes
+  cannot store a `404` under a live key. A venue is on the surface only when every allowlist entry
+  of its id sets `reference`, and the loader then requires **one** quote currency across them
+  (`MarketDataSnapshot::reference_currency`): a reference symbol is the venue symbol plus that
+  currency verbatim (`kPEPEUSDC`), and only a venue symbol of `[A-Za-z0-9]+` takes part, so one of
+  several currencies could not be stripped. Public text about this surface never claims
+  compatibility with that API or its clients.
 - **root** — `model` (shared wire types/clocks/snapshots) and `main`.
 - **`integrations/hummingbot/`** — a Python adapter outside the crate, a consumer of PROTOCOL.md like any other. `use_doublezero` replaces a Hummingbot connector class's private `_create_order_book_data_source` when a V2 script is imported, which Hummingbot does before it builds connectors, so that connector's books and trades come from the normalized WebSocket. ⚠️ Only a pair's first book may reach Hummingbot as a `SNAPSHOT`: its tracker replays its last 32 diffs over every later snapshot whatever their update ids (`OrderBookMessage.__lt__` makes the `bisect` return 0), so re-baselines go out as diffs and the hourly REST snapshot is never requested. Because it depends on a private method, `.github/workflows/hummingbot.yml` runs its tests and an end-to-end script in each supported Hummingbot release's image.
 - **`integrations/nautilus/`** — no adapter, only an end-to-end test: `.github/workflows/nautilus.yml` runs each supported NautilusTrader release's stock Python Binance data client against the built bridge's `sinks::binance`, fed by a stub publisher, so a change anywhere on that path is checked against a real consumer.

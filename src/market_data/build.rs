@@ -541,6 +541,7 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
                 source_id,
                 category,
                 channels,
+                ..
             } => Some(Retired {
                 code: f.code.clone(),
                 venue: f.venue.clone(),
@@ -555,6 +556,15 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
         })
         .collect();
 
+    let mut reference: Vec<(Arc<str>, Arc<str>)> = Vec::new();
+    for f in &allow.feeds {
+        if !reference.iter().any(|(v, _)| *v == f.venue) {
+            if let Some(currency) = allow.reference_currency(&f.venue) {
+                reference.push((f.venue.clone(), currency.clone()));
+            }
+        }
+    }
+
     st.seq += 1;
     SnapshotParts {
         seq: st.seq,
@@ -568,6 +578,7 @@ pub fn assemble(c: Copied, allow: &Allowlist, st: &mut BuildState, now_ns: u64) 
             .into_iter()
             .map(|(venue, codes)| VenueParts { venue, codes })
             .collect(),
+        reference,
     }
 }
 
@@ -832,6 +843,7 @@ fn unbuilt(interval: Duration) -> MarketDataSnapshot {
         channels: Vec::new(),
         retired: Vec::new(),
         venues: Vec::new(),
+        reference: Vec::new(),
     })
 }
 
@@ -1153,6 +1165,41 @@ mod tests {
             .expect("the allowlisted instrument is in");
         assert_eq!(&*e.venue, "hyperliquid");
         assert_eq!(&*e.quote_currency, "USDC");
+    }
+
+    #[test]
+    fn the_snapshot_carries_each_reference_venues_currency() {
+        let snap = MarketDataSnapshot::from_parts(assemble(
+            copy_stores(&stores(), &allow(ALLOW)),
+            &allow(ALLOW),
+            &mut state(),
+            T0,
+        ));
+        assert_eq!(snap.reference_venues().count(), 0);
+        let flagged = ALLOW
+            .replace(
+                r#""status": "active""#,
+                r#""status": "active", "reference": true"#,
+            )
+            .replace(
+                r#""instruments": ["SOL"]"#,
+                r#""instruments": ["SOL"], "reference": true, "quote_currency": "USDC""#,
+            );
+        let a = allow(&flagged);
+        let snap = MarketDataSnapshot::from_parts(assemble(
+            copy_stores(&stores(), &a),
+            &a,
+            &mut state(),
+            T0,
+        ));
+        assert_eq!(
+            snap.reference_venues().collect::<Vec<_>>(),
+            ["hyperliquid", "phoenix"]
+        );
+        assert_eq!(snap.reference_currency("hyperliquid"), Some("USDC"));
+        // Retired, it keeps the currency its entry writes.
+        assert_eq!(snap.reference_currency("phoenix"), Some("USDC"));
+        assert_eq!(snap.reference_currency("kalshi"), None);
     }
 
     #[test]

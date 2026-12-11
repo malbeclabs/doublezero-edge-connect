@@ -179,6 +179,7 @@ mod tests {
             asset_class: None,
             example_symbol: example.map(Arc::from),
             status,
+            reference: false,
             registry_scope: None,
         }
     }
@@ -202,6 +203,7 @@ mod tests {
             source_id: None,
             category: None,
             channels: Vec::new(),
+            quote_currency: None,
         }
     }
 
@@ -583,9 +585,9 @@ mod tests {
         responses.push(route(&get(&q(&format!("symbol={FRESH}"))), &down));
         let cfg = testing::route_config();
         for kind in ProblemKind::ALL {
-            responses.push(server_problem(kind, &cfg));
+            responses.push(server_problem(kind, &Request::default(), &cfg));
         }
-        responses.push(shed_response(&cfg));
+        responses.push(shed_response(&Request::default(), &cfg));
 
         let mut codes = Vec::new();
         for r in &responses {

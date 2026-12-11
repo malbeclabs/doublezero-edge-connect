@@ -147,9 +147,9 @@ impl ServerConfig {
     }
 }
 
-/// A server error answer: [`routes::server_problem`]'s body, never cached.
-pub(crate) fn own_error(kind: ProblemKind, cfg: &RouteConfig) -> FtResponse {
-    let mut resp = routes::server_problem(kind, cfg);
+/// A server error answer: [`routes::server_problem`]'s body for `req`'s path, never cached.
+pub(crate) fn own_error(kind: ProblemKind, req: &Request, cfg: &RouteConfig) -> FtResponse {
+    let mut resp = routes::server_problem(kind, req, cfg);
     no_store(&mut resp);
     resp
 }
@@ -515,7 +515,7 @@ async fn serve(mut stream: TcpStream, slot: Slot, mut shed: bool) {
             _ if shed => {
                 metrics().market_data_shed.inc();
                 let req = parsed.map(|(r, _)| r).unwrap_or_default();
-                let mut resp = routes::shed_response(&cfg.routes);
+                let mut resp = routes::shed_response(&req, &cfg.routes);
                 no_store(&mut resp);
                 (req, resp, false)
             }
@@ -529,7 +529,9 @@ async fn serve(mut stream: TcpStream, slot: Slot, mut shed: bool) {
                     .market_data_framing_refused
                     .with_label_values(&[why])
                     .inc();
-                (Request::default(), own_error(kind, &cfg.routes), false)
+                let req = Request::default();
+                let resp = own_error(kind, &req, &cfg.routes);
+                (req, resp, false)
             }
             Ok((req, trailing)) => {
                 served += 1;
@@ -543,7 +545,7 @@ async fn serve(mut stream: TcpStream, slot: Slot, mut shed: bool) {
                     routes::route(&req, &ctx)
                 } else {
                     // `finish` adds `Allow`.
-                    own_error(ProblemKind::MethodNotAllowed, &cfg.routes)
+                    own_error(ProblemKind::MethodNotAllowed, &req, &cfg.routes)
                 };
                 (req, resp, keep)
             }
@@ -599,7 +601,7 @@ fn headers_ok(resp: &mut FtResponse, req: &Request, cfg: &RouteConfig) -> bool {
         status = resp.status,
         "market data: a header value holds a line break; answering 500"
     );
-    *resp = own_error(ProblemKind::InternalError, cfg);
+    *resp = own_error(ProblemKind::InternalError, req, cfg);
     routes::finish(resp, req, cfg);
     false
 }
@@ -720,6 +722,7 @@ mod tests {
             channels: Vec::new(),
             retired: Vec::new(),
             venues: Vec::new(),
+            reference: Vec::new(),
         })
     }
 
@@ -741,7 +744,7 @@ mod tests {
 
     /// The server's own answer for `kind`, as the test servers render it.
     fn own(kind: ProblemKind) -> FtResponse {
-        routes::server_problem(kind, &testing::route_config())
+        routes::server_problem(kind, &Request::default(), &testing::route_config())
     }
 
     fn spawn_with(cfg: ServerConfig) -> SocketAddr {
@@ -1166,6 +1169,49 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_path_gets_reference_bodies_from_the_server() {
+        const PING: &str = "/hyperliquid/api/v3/ping";
+        let json = |r: &Resp| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap();
+        let mut c = Client::new(testing::spawn(snapshot()));
+        c.send(format!("POST {PING} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes());
+        let r = c.read(false);
+        assert_eq!(r.status, 405);
+        assert_eq!(r.header("content-type"), Some("application/json"));
+        assert_eq!(r.header("allow"), Some("GET, HEAD"));
+        assert_eq!(r.header("cache-control"), Some("no-store"));
+        assert_eq!(json(&r)["code"], -1020);
+        // This snapshot is ready and puts no venue on the surface.
+        let r = c.get(PING);
+        assert_eq!(r.status, 404);
+        assert_eq!(json(&r)["code"], -1020);
+        // A head that does not parse has no path, so it keeps the problem body.
+        let r = refused(
+            testing::spawn(snapshot()),
+            format!("GET {PING} HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(r.header("content-type"), Some("application/problem+json"));
+
+        // Two held, so the second shed connection stays under the drop-unread limit even while
+        // the first one's slot is still being released.
+        let addr = spawn_with(ServerConfig {
+            max_conns: 2,
+            ..base()
+        });
+        let mut held = [Client::new(addr), Client::new(addr)];
+        for c in &mut held {
+            c.busy(b"GET /nope HT");
+        }
+        let r = Client::new(addr).get(PING);
+        assert_eq!(r.status, 429);
+        assert_eq!(r.header("content-type"), Some("application/json"));
+        assert_eq!(r.header("retry-after"), Some("1"));
+        assert_eq!(json(&r)["code"], -1003);
+        let r = Client::new(addr).get("/nope");
+        assert_eq!(r.status, 429);
+        assert_eq!(r.header("content-type"), Some("application/problem+json"));
+    }
+
+    #[test]
     fn head_has_no_body() {
         let mut c = Client::new(testing::spawn(snapshot()));
         c.send(b"HEAD /nope HTTP/1.1\r\nHost: x\r\n\r\n");
@@ -1212,7 +1258,10 @@ mod tests {
         assert!(r.closes());
         assert_eq!(r.header("retry-after"), Some("1"));
         assert_eq!(r.header("cache-control"), Some("no-store"));
-        assert_eq!(r.body, routes::shed_response(&testing::route_config()).body);
+        assert_eq!(
+            r.body,
+            routes::shed_response(&Request::default(), &testing::route_config()).body
+        );
         over.assert_closed();
 
         // The held connection is still served.
