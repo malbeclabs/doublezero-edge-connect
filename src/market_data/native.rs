@@ -494,14 +494,25 @@ pub fn unknown_instrument(venue: &str, hints: &[(InstrumentView, bool)], links: 
     }
 }
 
-/// The ambiguous-symbol problem: every candidate in key order, each with a quote link by its own
-/// id, and the attribution.
+/// The most candidates an ambiguous-symbol problem lists. The catalog is fed from an unauthenticated
+/// wire, so the number of instruments one symbol names is not bounded by anything a venue does, and
+/// this body is public and cached.
+pub const MAX_CANDIDATES: usize = 16;
+
+/// The ambiguous-symbol problem: the first [`MAX_CANDIDATES`] candidates in key order, each with a
+/// quote link by its own id, how many there are in all, and the attribution.
 pub fn ambiguous_instrument(venue: &str, candidates: &[InstrumentView], links: &Links) -> Problem {
     debug_assert!(
         candidates.len() >= 2,
         "a 409 needs two candidates to choose between"
     );
+    let total = candidates.len();
     let mut sorted: Vec<&InstrumentView> = candidates.iter().collect();
+    // Only the listed ones are sorted, so a symbol named many times costs a linear pass.
+    if total > MAX_CANDIDATES {
+        sorted.select_nth_unstable_by(MAX_CANDIDATES, |a, b| a.id.cmp(&b.id));
+        sorted.truncate(MAX_CANDIDATES);
+    }
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
     let candidates: Vec<Value> = sorted
         .into_iter()
@@ -517,6 +528,7 @@ pub fn ambiguous_instrument(venue: &str, candidates: &[InstrumentView], links: &
         detail: "The symbol names more than one instrument; request one by id.".into(),
         extensions: vec![
             ("candidates", Value::Array(candidates)),
+            ("candidates_total", json!(total)),
             ("attribution", links.attribution_json(venue)),
         ],
     }
@@ -1234,7 +1246,31 @@ mod tests {
             assert_eq!(decode(encoded), id);
         }
         assert_eq!(body["attribution"]["venue"], "hyperliquid");
-        assert_eq!(body.as_object().unwrap().len(), 7);
+        assert_eq!(body["candidates_total"], 2);
+        assert_eq!(body.as_object().unwrap().len(), 8);
+    }
+
+    /// The list is capped, and `candidates_total` says how many the symbol names.
+    #[test]
+    fn candidates_are_capped_with_the_total() {
+        // Given in reverse, so the first sixteen have to be selected, not just taken.
+        let given: Vec<InstrumentView> = (0..20u8)
+            .rev()
+            .map(|channel| {
+                let mut i = inst("BTC", 3);
+                i.id.channel = channel;
+                i
+            })
+            .collect();
+        let body: Value = serde_json::from_slice(
+            &ambiguous_instrument("hyperliquid", &given, &links()).to_json(None),
+        )
+        .unwrap();
+        let c = body["candidates"].as_array().unwrap();
+        assert_eq!(c.len(), MAX_CANDIDATES);
+        assert_eq!(body["candidates_total"], 20);
+        assert_eq!(c[0]["instrument"]["id"], "1:hl-perps:0:3");
+        assert_eq!(c[15]["instrument"]["id"], "1:hl-perps:15:3");
     }
 
     #[test]
