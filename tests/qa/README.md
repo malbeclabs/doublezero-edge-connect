@@ -39,7 +39,9 @@ matched in the JSON, never a substring of the human table.
 - **T1.3** the `doublezero1` tunnel interface exists and is **UP** on the host.
 - **T1.4** `status --json` fields are populated (`doublezero_ip`, `current_device`,
   `tunnel_dst`) — an "up" session with no device/IP is suspect.
-- **T1.5** `doublezero latency --json` measures a device latency > 0 — proof the
+- **T1.5** `doublezero latency --json` reports a device that is `reachable` **and**
+  has an `avg_latency_ns` > 0 (the CLI reports an average for unreachable devices
+  too, so the average alone proves nothing) — proof the
   tunnel actually carries traffic (data-plane analog of the doublezero QA's
   ping-through-tunnel). Skip with `DZ_QA_SKIP_LATENCY=1`.
 - **T1.6** the Prometheus metrics endpoint (relayed on via `METRICS_BIND`) serves
@@ -112,7 +114,14 @@ DZ_SECRET=DZ_…  bash tests/qa/connect_e2e.sh --env mainnet-beta
 Before installing, the harness **reclaims what it owns**: a leftover `dz-qa-*`
 container from an earlier run is `doublezero disconnect`-ed and removed. Any other
 `doublezero1` on the host — a host-installed client or a non-QA container — may be a
-real user's live connection, so the run **skips** rather than touch it. On exit it always tears down — `doublezero disconnect`, then removes the
+real user's live connection, so the run never touches it: it **fails** ("host not
+clean") on the intended dedicated runner, where such a tunnel can only be a leak
+that an operator must clear — a skip would exit 0 on every later run and stay green
+while testing nothing — and **skips** only with `DZ_QA_SHARED_HOST=1`. The installer
+runs with `DZ_STOP_HOST_DAEMON=0 DZ_INSTALL_CLI=0`, so it never stops or disables a
+host `doublezerod` or installs the `doublezero-edge` package, neither of which
+teardown could undo; a host daemon holding the liveness port makes the install
+refuse instead. On exit it always tears down — `doublezero disconnect`, then removes the
 container **and the pulled image** (`DZ_QA_REMOVE_IMAGE=0` to keep it) — so the
 server is left ready for the next QA run.
 
@@ -122,7 +131,8 @@ server is left ready for the next QA run.
 |-----|---------|---------|
 | `DZ_SECRET` | *(required)* | `DZ_`-prefixed token or a keypair file path, whose identity has an access pass onchain for the host's public IP in the chosen env. |
 | `--env` | *(required)* | `testnet` or `mainnet-beta`. |
-| `DZ_INSTALL_BASE_URL` | `https://get.doublezero.xyz` | Origin of the one-liner. Override to smoke-test a preview origin. |
+| `DZ_INSTALL_BASE_URL` | `https://get.doublezero.xyz` | Origin of the one-liner. Override to smoke-test a preview origin — **manual runs only**; the workflow offers no input for it, since it is code that runs as root. |
+| `DZ_QA_SHARED_HOST` | `0` | `1` on a deliberately shared host: a `doublezero1` the run cannot attribute to a `dz-qa-*` container skips the run instead of failing it. |
 | `DZ_QA_CLIENT_IP` | *(unset)* | If set, passed as `DZ_CLIENT_IP` so the installer's access-pass pre-check is **strict** (a confirmed miss aborts instead of warn-and-continue). |
 | `DZ_QA_EXPECT_FEED` | `0` | `1` enables Tier 2 (host must be subscribed to a market-data group). |
 | `DZ_QA_EXPECT_SHREDS` | `0` | `1` enables T3.2 (host must be subscribed to an `edge-solana-*` group). |
@@ -172,8 +182,8 @@ The harness guards against this:
    - **skips** if a `doublezero-qaagent` is running — that signals the doublezero
      *client* QA infra is active, and we won't tear its connection out from under
      it (coordinate via the flock / a dedicated runner instead);
-   - otherwise reclaims only its own leftovers (`dz-qa-*` containers), and
-     **skips** if a `doublezero1` remains after that: holding the lock and seeing no
+   - otherwise reclaims only its own leftovers (`dz-qa-*` containers), and — with
+     `DZ_QA_SHARED_HOST=1` — **skips** if a `doublezero1` remains after that: holding the lock and seeing no
      qaagent does not make a tunnel ours, so the harness never disconnects a
      host-installed client or deletes an interface it cannot attribute to a QA run.
 
@@ -186,3 +196,27 @@ The harness guards against this:
 `.github/workflows/qa.connect.yml` runs this on a self-hosted runner, on
 `workflow_dispatch` (pick `both` / `testnet` / `mainnet-beta`) and a schedule. It
 is **not** a PR check.
+
+### Setup and security
+
+The job runs as root on a host that holds a **mainnet** signing key for the length
+of a run, in a public repository. What it runs must therefore be reviewed code, and
+nothing else may reach that host or those secrets. All of the following is required
+before the first run; the workflow enforces only the first two itself.
+
+- **The secrets are environment secrets, never repository secrets.** Create the
+  `edge-connect-qa` environment with **required reviewers** and a deployment-branch
+  policy of **`main` only**, and store `DZ_QA_TESTNET_SECRET`, `DZ_QA_MAINNET_SECRET`,
+  `DZ_QA_CLIENT_IP`, `DZ_QA_NOACCESS_SECRET` and `SLACK_WEBHOOK` there. A run from any
+  other branch then cannot read them, and every run waits for an approval.
+- **The job refuses any ref but `main`** (`if: github.ref == 'refs/heads/main'`), as
+  a second line should the environment's branch policy be loosened.
+- **No free-text input.** The one-liner origin is fixed to production in CI, since
+  a dispatch input that picks a URL picks the script run as root beside the key.
+- **The runner sits in a runner group restricted to this repository and to this
+  workflow** (`selected workflows: .github/workflows/qa.connect.yml@refs/heads/main`),
+  so no other workflow — including one a fork's pull request adds — can schedule
+  onto the `edge-connect-qa` label.
+- **Register the runner `--ephemeral`**, so each job gets a freshly registered
+  runner and nothing one job leaves in the runner's work directory survives into
+  the next.

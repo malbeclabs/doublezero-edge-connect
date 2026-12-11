@@ -56,6 +56,12 @@ DZ_QA_NEGATIVE="${DZ_QA_NEGATIVE:-0}"
 # Teardown removes the pulled image too (default on) to leave the QA server clean
 # and make the next run re-exercise the pull. Set 0 to keep it (faster iteration).
 DZ_QA_REMOVE_IMAGE="${DZ_QA_REMOVE_IMAGE:-1}"
+# A doublezero1 this run cannot attribute to a dz-qa-* container is never touched.
+# On the intended dedicated runner it can only be a leak (a failed run whose
+# disconnect didn't take), so it FAILS the run — a skip would exit 0 on every later
+# run and report green while testing nothing. Set 1 on a deliberately shared host,
+# where a foreign tunnel is expected, to skip instead.
+DZ_QA_SHARED_HOST="${DZ_QA_SHARED_HOST:-0}"
 
 # Isolation: a dedicated container name + non-default ports so this QA never
 # clobbers a real edge-connect on the host and never fights for :8081/:9090.
@@ -184,7 +190,10 @@ reclaim_host() {
     done
     [ -n "$gone" ] && { info "reclaim: leftover QA connection removed."; return 0; }
   fi
-  skip "doublezero1 is present and not owned by a dz-qa-* container — a non-QA DoubleZero connection is live on this host; not touching it."
+  if [ "$DZ_QA_SHARED_HOST" = 1 ]; then
+    skip "doublezero1 is present and not owned by a dz-qa-* container — a non-QA DoubleZero connection is live on this shared host; not touching it."
+  fi
+  die "host not clean: doublezero1 is present and not owned by a dz-qa-* container. Not touching it — on a dedicated QA runner this is a leaked tunnel from an earlier run; an operator must disconnect it (or set DZ_QA_SHARED_HOST=1 if this host is shared on purpose)."
 }
 reclaim_host
 
@@ -276,7 +285,29 @@ wait_a1() {
   return 1
 }
 
-status_json() { $SUDO docker exec "$DZ_NAME" doublezero status --json 2>/dev/null; }
+# json_doc: strip anything the CLI prints before the JSON document (its "a new
+# version is available" notice has landed on stdout in some releases).
+json_doc() { local t="$1"; printf '%s' "${t#"${t%%[\[\{]*}"}"; }
+status_json() { local out; out="$($SUDO docker exec "$DZ_NAME" doublezero status --json 2>/dev/null)" || return 1; json_doc "$out"; }
+# latency_ok_json <json>: 0 iff some device is reachable with a positive average.
+# `doublezero latency` also reports avg_latency_ns for unreachable devices, so the
+# average alone proves nothing.
+latency_ok_json() {
+  local rest="$1" obj
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$rest" | jq -e 'any(.[]?; .reachable == true and (.avg_latency_ns // 0) > 0)' >/dev/null 2>&1
+    return
+  fi
+  while [[ "$rest" =~ \{[^{}]*\} ]]; do
+    obj="${BASH_REMATCH[0]}"
+    if [[ "$obj" =~ \"reachable\"[[:space:]]*:[[:space:]]*true ]] \
+       && [[ "$obj" =~ \"avg_latency_ns\"[[:space:]]*:[[:space:]]*[1-9] ]]; then
+      return 0
+    fi
+    rest="${rest#*"$obj"}"
+  done
+  return 1
+}
 # status_is_up: 0 iff the tunnel session is up. Schema mirrors the doublezero qaagent
 # (e2e/internal/rpc/agent.go, IsStatusUp); the live values are the ones the installer
 # and entrypoint accept (scripts/connect.sh dz_connected, docker-entrypoint.sh): a
@@ -328,6 +359,11 @@ run_installer() {
   (
     export DZ_SECRET DZ_NAME
     export DZ_ENV="$DZ_QA_ENV" DZ_ASSUME_YES=1
+    # DZ_ASSUME_YES=1 would also stop+disable a host doublezerod and install the
+    # doublezero-edge package, neither of which teardown undoes. Decline both: a
+    # host daemon then makes the installer refuse, which is the right outcome on a
+    # QA runner, and the CLI is not under test here.
+    export DZ_STOP_HOST_DAEMON=0 DZ_INSTALL_CLI=0
     export WS_BIND="0.0.0.0:${WS_QA_PORT}" METRICS_BIND="127.0.0.1:${METRICS_QA_PORT}"
     [ -n "$DZ_QA_CLIENT_IP" ] && export DZ_CLIENT_IP="$DZ_QA_CLIENT_IP"
     bash "$SCRIPT"
@@ -424,16 +460,12 @@ if [ "${DZ_QA_SKIP_LATENCY:-0}" = 1 ]; then
 else
   latency_ok=""
   for _ in $(seq 1 "$LATENCY_TIMEOUT"); do
-    lat="$($SUDO docker exec "$DZ_NAME" doublezero latency --json 2>/dev/null || true)"
-    if command -v jq >/dev/null 2>&1; then
-      printf '%s' "$lat" | jq -e 'any(.[]?; (.avg_latency_ns // 0) > 0)' >/dev/null 2>&1 && { latency_ok=1; break; }
-    else
-      [[ "$lat" =~ \"avg_latency_ns\"[[:space:]]*:[[:space:]]*[1-9][0-9]* ]] && { latency_ok=1; break; }
-    fi
+    lat="$(json_doc "$($SUDO docker exec "$DZ_NAME" doublezero latency --json 2>/dev/null || true)")"
+    latency_ok_json "$lat" && { latency_ok=1; break; }
     sleep 1
   done
-  [ -n "$latency_ok" ] || fail "T1.5 FAILED: no device latency measured within ${LATENCY_TIMEOUT}s (tunnel not carrying traffic?)."
-  pass "T1.5: device latency measured (tunnel carries traffic)."
+  [ -n "$latency_ok" ] || fail "T1.5 FAILED: no reachable device with a measured latency within ${LATENCY_TIMEOUT}s (tunnel not carrying traffic?)."
+  pass "T1.5: a reachable device has a measured latency (tunnel carries traffic)."
 fi
 
 # T1.6 metrics + liveness endpoint (proves the bridge process itself, not just the

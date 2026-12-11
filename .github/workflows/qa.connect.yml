@@ -13,10 +13,6 @@ on:
         type: choice
         default: both
         options: [both, testnet, mainnet-beta]
-      install_base_url:
-        description: Origin of the one-liner (blank = https://get.doublezero.xyz)
-        type: string
-        default: ""
       expect_feed:
         description: Also assert the market-data product path (Tier 2 — only if the runner host is subscribed to a feed)
         type: boolean
@@ -43,9 +39,19 @@ concurrency:
 
 jobs:
   qa:
-    # A runner dedicated to edge-connect QA — NOT one of the doublezero QA hosts.
-    # Register a self-hosted runner with the `edge-connect-qa` label on the
-    # provisioned host (see tests/qa/README.md).
+    # Runs as root next to a mainnet signing key, so only reviewed code may run:
+    # - the secrets live in the `edge-connect-qa` environment, not at repo level. The
+    #   environment must have required reviewers and a deployment-branch policy of
+    #   `main` only, so a pushed branch cannot read them and every run is approved;
+    # - this guard refuses any other ref even if that environment is misconfigured;
+    # - there is no free-text input: the harness always runs the production
+    #   one-liner (a preview origin is a manual run, see tests/qa/README.md).
+    if: github.ref == 'refs/heads/main'
+    environment: edge-connect-qa
+    # A runner dedicated to edge-connect QA — NOT one of the doublezero QA hosts —
+    # in a runner group restricted to this workflow on this repository, so no other
+    # workflow (a fork's pull request included) can schedule onto it. Register it
+    # `--ephemeral` with the `edge-connect-qa` label (see tests/qa/README.md).
     runs-on: [self-hosted, linux, x64, edge-connect-qa]
     # Job-level so the failure step's `if` can see it (a step's own env is not
     # visible to its own `if`).
@@ -64,10 +70,8 @@ jobs:
         env:
           DZ_SECRET: ${{ secrets.DZ_QA_TESTNET_SECRET }}
           DZ_QA_CLIENT_IP: ${{ secrets.DZ_QA_CLIENT_IP }}
-          DZ_INSTALL_BASE_URL: ${{ inputs.install_base_url }}
           DZ_QA_EXPECT_FEED: ${{ inputs.expect_feed && '1' || '0' }}
         run: |
-          [ -n "${DZ_INSTALL_BASE_URL:-}" ] || unset DZ_INSTALL_BASE_URL
           bash tests/qa/connect_e2e.sh --env testnet
 
       - name: QA mainnet-beta
@@ -78,10 +82,8 @@ jobs:
         env:
           DZ_SECRET: ${{ secrets.DZ_QA_MAINNET_SECRET }}
           DZ_QA_CLIENT_IP: ${{ secrets.DZ_QA_CLIENT_IP }}
-          DZ_INSTALL_BASE_URL: ${{ inputs.install_base_url }}
           DZ_QA_EXPECT_FEED: ${{ inputs.expect_feed && '1' || '0' }}
         run: |
-          [ -n "${DZ_INSTALL_BASE_URL:-}" ] || unset DZ_INSTALL_BASE_URL
           bash tests/qa/connect_e2e.sh --env mainnet-beta
 
       # Tier 0 harness self-test: an unprovisioned secret must NOT connect. Guards
@@ -91,10 +93,8 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.negative }}
         env:
           DZ_SECRET: ${{ secrets.DZ_QA_NOACCESS_SECRET }}
-          DZ_INSTALL_BASE_URL: ${{ inputs.install_base_url }}
           DZ_QA_NEGATIVE: "1"
         run: |
-          [ -n "${DZ_INSTALL_BASE_URL:-}" ] || unset DZ_INSTALL_BASE_URL
           bash tests/qa/connect_e2e.sh --env testnet
 
       - name: Notify Slack on failure
