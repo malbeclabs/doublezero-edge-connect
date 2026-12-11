@@ -642,6 +642,12 @@ mod tests {
                     let errors = self.errors(&p["schema"], &json!(percent_decode(v)));
                     assert!(errors.is_empty(), "{at}: {k}: {errors}");
                 }
+                for (name, p) in &params {
+                    let sent = query
+                        .split('&')
+                        .any(|pair| pair.split('=').next() == Some(name));
+                    assert!(sent || p["required"] != true, "{at}: {name} is required");
+                }
             }
             let op = &self.doc["paths"][path][method.to_ascii_lowercase()];
             let documented = op["responses"]
@@ -736,7 +742,10 @@ mod tests {
                 routes::{finish, route, server_problem, shed_response},
                 server::{Request, RequestCtx},
                 snapshot::MarketDataSnapshot,
-                testing::{self, AMBIGUOUS, FILLING_VENUE, FRESH, NOT_WARM, RETIRED, VENUE},
+                testing::{
+                    self, AMBIGUOUS, FILLING_VENUE, FRESH, HALTED, NOT_WARM, QUIET, RETIRED, STALE,
+                    VENUE,
+                },
             },
             model::now_ns,
         };
@@ -791,6 +800,9 @@ mod tests {
             q(&format!("symbol={FRESH}&client=docs")),
             q("symbol=%42TC"),
             q("id=1:hl-perps:0:1"),
+            q(&format!("symbol={QUIET}")),
+            q(&format!("symbol={STALE}")),
+            q(&format!("symbol={HALTED}")),
             q(&format!("symbol={NOT_WARM}")),
             q(&format!("symbol={AMBIGUOUS}")),
             q(&format!("symbol={RETIRED}")),
