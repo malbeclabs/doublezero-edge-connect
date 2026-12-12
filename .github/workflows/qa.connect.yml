@@ -39,13 +39,19 @@ concurrency:
 
 jobs:
   qa:
-    # Runs as root next to a mainnet signing key, so only reviewed code may run:
-    # - the secrets live in the `edge-connect-qa` environment, not at repo level. The
-    #   environment must have required reviewers and a deployment-branch policy of
-    #   `main` only, so a pushed branch cannot read them and every run is approved;
-    # - this guard refuses any other ref even if that environment is misconfigured;
-    # - there is no free-text input: the harness always runs the production
-    #   one-liner (a preview origin is a manual run, see tests/qa/README.md).
+    # Runs as root next to a mainnet signing key, so only reviewed code may run.
+    # The ONLY control that protects the secrets is the `edge-connect-qa`
+    # environment: it must exist before this file reaches main, with required
+    # reviewers and a deployment-branch policy of `main` only, and the secrets must
+    # be environment secrets, never repository secrets. GitHub creates an
+    # environment a job names on first use, with no protection at all, so a missing
+    # environment fails open. Nothing in this file can make up for that: a run
+    # dispatched from a branch executes that branch's copy, which can edit anything
+    # here.
+    # The `if:` below is therefore not a security control. It only skips a run
+    # dispatched from another ref, which the branch policy would refuse anyway.
+    # There is no free-text input: the harness always runs the production one-liner
+    # (a preview origin is a manual run, see tests/qa/README.md).
     if: github.ref == 'refs/heads/main'
     environment: edge-connect-qa
     # A runner dedicated to edge-connect QA — NOT one of the doublezero QA hosts —

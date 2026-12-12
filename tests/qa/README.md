@@ -202,15 +202,21 @@ is **not** a PR check.
 The job runs as root on a host that holds a **mainnet** signing key for the length
 of a run, in a public repository. What it runs must therefore be reviewed code, and
 nothing else may reach that host or those secrets. All of the following is required
-before the first run; the workflow enforces only the first two itself.
+before the first run, and none of it is enforced by the workflow file: a run
+dispatched from a branch executes that branch's copy of the file, which can drop any
+check written in it.
 
 - **The secrets are environment secrets, never repository secrets.** Create the
   `edge-connect-qa` environment with **required reviewers** and a deployment-branch
   policy of **`main` only**, and store `DZ_QA_TESTNET_SECRET`, `DZ_QA_MAINNET_SECRET`,
   `DZ_QA_CLIENT_IP`, `DZ_QA_NOACCESS_SECRET` and `SLACK_WEBHOOK` there. A run from any
-  other branch then cannot read them, and every run waits for an approval.
-- **The job refuses any ref but `main`** (`if: github.ref == 'refs/heads/main'`), as
-  a second line should the environment's branch policy be loosened.
+  other branch then cannot read them, and every run waits for an approval. This is
+  the **only** control protecting the secrets, and it has to exist **before** the
+  workflow reaches `main`: GitHub creates an environment a job names on first use,
+  with no protection, so a missing environment fails open.
+- The job's `if: github.ref == 'refs/heads/main'` is **not** one of these controls. It
+  only skips a run dispatched from another ref, which the branch policy refuses
+  anyway.
 - **No free-text input.** The one-liner origin is fixed to production in CI, since
   a dispatch input that picks a URL picks the script run as root beside the key.
 - **The runner sits in a runner group restricted to this repository and to this
