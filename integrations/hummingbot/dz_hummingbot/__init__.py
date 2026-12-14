@@ -8,11 +8,25 @@ import importlib
 import logging
 from dataclasses import dataclass
 from typing import Callable, Iterable, Optional
+from urllib.parse import urlsplit
 
 DEFAULT_URL = "ws://127.0.0.1:8081"
 
 # Named under `hummingbot.connector` for the reason `client.logger` is.
 logger = logging.getLogger("hummingbot.connector.dz_hummingbot")
+
+
+def _redacted_url(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+        if parts.scheme in ("ws", "wss") and host:
+            if ":" in host:
+                host = f"[{host}]"
+            return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
+    except ValueError:
+        pass
+    return "<invalid WebSocket URL>"
 
 
 def _hyperliquid_funding(coin: str) -> dict:
@@ -63,7 +77,7 @@ def _install(name: str, spec: _Connector, url: str) -> None:
         venue = original(connector)
         if connector.name != name:  # the same class serves the venue's testnet
             return venue
-        logger.info(f"{name} reads its order books and trades from edge-connect at {url}")
+        logger.info(f"{name} reads its order books and trades from edge-connect at {_redacted_url(url)}")
         args = (connector.trading_pairs, connector, venue, url, spec.source_name, connector._web_assistants_factory)
         if spec.funding_subscription is None:
             return DoubleZeroOrderBookDataSource(*args)

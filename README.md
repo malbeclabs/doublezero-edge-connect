@@ -387,15 +387,13 @@ irreversible within the history window.
 > value is fine — a form post cannot set an arbitrary header, so requiring one is enough). The
 > `doublezero-edge` commands send it for you; a raw `curl` needs `-H 'X-DZ-Admin-Request: 1'`.
 >
-> **`GET /admin/diagnostics` is read-only, needs no header, and is the most informative route
+> **`GET /admin/diagnostics` is read-only, needs no `X-DZ-Admin-Request` header, and is the most informative route
 > here** — it reports the device, metro and network this host landed on, every subscribed group
 > code and the subscription rows' multicast IPs, the DoubleZero devices' codes and IPs from the
 > latency probe, all four configured binds, and the resolved feed-registry origin. On the loopback default that is the same audience that could already run
-> `doublezero status` on the host. Two ways it widens: a non-loopback bind hands it to anyone who
-> can reach the port, and DNS rebinding reaches it too (a page served from a name re-pointed at
-> loopback is same-origin, so the header above does not stop it *reading*). Refusing a `Host` that
-> names a DNS name would close the second at the cost of `--admin-url http://myhost.local:9098`;
-> the read is left open deliberately. Nothing on this surface can change the tunnel.
+> `doublezero status` on the host. On loopback binds, admin accepts only `localhost`, `127.0.0.1` or
+> `[::1]` in `Host`, with the bound port. A non-loopback bind exposes diagnostics to anyone who
+> can reach the port. Nothing on this surface can change the tunnel.
 
 ### When nothing is being served (`doublezero-edge diagnose`)
 

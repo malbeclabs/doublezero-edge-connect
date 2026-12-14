@@ -1300,11 +1300,8 @@ Modules are grouped by role under `src/`:
   the subscription rows' multicast IPs, the probed devices' codes and IPs, all four binds and the
   feed-registry URL. On the loopback default that is the same audience that could already run
   `doublezero status`; a non-loopback bind
-  hands it to anyone who can reach the port, and **DNS rebinding** reaches it too (a page served from
-  a name re-pointed at `127.0.0.1` is same-origin, so the CSRF header below does not stop it
-  *reading*). Refusing a `Host` that names a DNS name would close that at the cost of
-  `--admin-url http://myhost.local:9098`; the read is left open deliberately and the trade is stated
-  here, in the flag's doc and in the module docs rather than left to be inferred. The other two
+  hands it to anyone who can reach the port. Loopback binds require a loopback Host and matching
+  port. The other two
   routes are `/admin/channels`: `GET` reports the channel filter in force plus,
   per enabled row, which publishers/channels it **admits** — explicitly *not* the running receiver
   set (this surface has no handle on the reconciler's `active` map or `SharedFeedHealth`, so a `note`

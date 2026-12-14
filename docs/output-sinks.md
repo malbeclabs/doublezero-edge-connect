@@ -14,6 +14,10 @@ sink can't stall ingest. Every flag also reads from the env var shown.
 | **Kalshi-compatible** (`sinks::kalshi`) | **on, at loopback** | on unless `--kalshi-ws-bind` is empty; **not** subscription-gated | `--kalshi-ws-bind` (`KALSHI_WS_BIND`, default `127.0.0.1:8084`) |
 | **Metrics** (`sinks::metrics`) | **off** | on when `--metrics-bind` is non-empty | `--metrics-bind` (`METRICS_BIND`, default empty) |
 
+All four WebSocket sinks accept clients that omit `Origin`. To admit browser clients, set
+`DZ_WS_ALLOWED_ORIGINS` in the bridge process to a comma-separated list of HTTP or HTTPS
+origins (for example, `https://dashboard.example`). The default list is empty.
+
 The metrics endpoint is active when its key config value is non-empty. The WebSocket sink and the
 query API both ship a non-empty default bind (so each is *configured* unless you clear it), but the
 **subscription reconciler** only *activates* either one once this host is actually subscribed to a
@@ -489,8 +493,8 @@ needs harder to run than `curl`.
 
 `GET /admin/diagnostics` is read-only but is the most informative route here (device/metro names,
 subscribed group codes and their multicast IPs, the probed devices' codes and IPs, every
-configured bind, the feed-registry URL). It is
-unauthenticated like the rest of the surface, and DNS rebinding can read it — a page served from a
-name re-pointed at `127.0.0.1` is same-origin, so the header above does not stop a *read*. Refusing
-a `Host` that names a DNS name would close that at the cost of `--admin-url http://myhost.local:9098`;
-the read is left open deliberately. Nothing on this surface can change the tunnel.
+configured bind, the feed-registry URL). A non-loopback bind exposes it to anyone who can reach the port.
+
+On loopback binds, admin and the query API require `Host` to name `127.0.0.1`, `[::1]`, or
+`localhost` with the bound port. The query API also accepts `host.docker.internal` with that port.
+Other or missing hosts receive HTTP 403. Metrics accepts service hostnames on every bind.

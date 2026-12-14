@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old way. PROTOCOL.md records the same note beside the deprecation.
 
 ### Security
+- WebSocket sinks check `Origin` and bound handshakes and inbound messages, loopback API and admin
+  listeners validate `Host`, and Hummingbot logs only the WebSocket URL scheme, host, and port.
 - **The image workflows build without a write token.** The Dockerfile ran in the job that pushed
   to GHCR with `packages: write`. A read-only job now builds each variant, and a separate job
   pushes it after checking the commit is on `main`. That change kept image names and tags, and only a

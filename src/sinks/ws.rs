@@ -842,7 +842,7 @@ async fn serve_client(
     books: BookSnapshot,
     cfg: WsConfig,
 ) -> Result<()> {
-    let ws = tokio_tungstenite::accept_async(stream).await?;
+    let ws = super::handshake::accept(stream).await?;
     let (mut write, mut read) = ws.split();
 
     // Per-client state. Empty `subs` = firehose (receive every venue/symbol).
@@ -2006,6 +2006,69 @@ mod tests {
         let (srv, tx, addr, _) =
             spawn_server_shared(instruments, Arc::new(Mutex::new(books)), None).await;
         (srv, tx, addr)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn forbidden_origin_receives_403_on_upgrade() {
+        let (server, _tx, addr) = spawn_server(HashMap::new(), BookReplay::default()).await;
+        crate::sinks::handshake::tests::assert_origin_forbidden(addr, "/").await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn inbound_text_is_bounded_to_64_kib_even_when_fragmented() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::protocol::frame::{
+            coding::{Data, OpCode},
+            Frame,
+        };
+
+        let (server, _tx, addr) = spawn_server(HashMap::new(), BookReplay::default()).await;
+        let mut ping = String::from(r#"{"method":"ping"}"#);
+        ping.push_str(&" ".repeat(64 * 1024 - ping.len()));
+        for fragmented in [false, true] {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+                .await
+                .unwrap();
+            ws.send(WsMessage::text(ping.clone())).await.unwrap();
+            let reply = next_text(&mut ws, Duration::from_secs(2)).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&reply).unwrap()["channel"],
+                "pong"
+            );
+
+            if fragmented {
+                ws.send(WsMessage::Frame(Frame::message(
+                    ping.clone(),
+                    OpCode::Data(Data::Text),
+                    false,
+                )))
+                .await
+                .unwrap();
+                ws.send(WsMessage::Frame(Frame::message(
+                    " ",
+                    OpCode::Data(Data::Continue),
+                    true,
+                )))
+                .await
+                .unwrap();
+            } else {
+                ws.send(WsMessage::text(format!("{ping} "))).await.unwrap();
+            }
+            timeout(Duration::from_secs(2), async {
+                while let Some(Ok(message)) = ws.next().await {
+                    assert!(!message.is_text(), "oversized command received a reply");
+                    if message.is_close() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("oversized message must close the connection");
+        }
+        server.abort();
     }
 
     /// [`spawn_server`] keeping the caller's handle on the replay map, so a test can advance the

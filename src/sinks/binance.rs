@@ -41,9 +41,8 @@ use tracing::{info, warn};
 use super::{
     http::{parse_query_params, percent_decode},
     hyperliquid::{
-        finish_close, inbound_allowed, inbound_limits, json, ms_or_now, ClientGuard,
-        CLOSE_HANDSHAKE_TIMEOUT, HANDSHAKE_TIMEOUT, HEARTBEAT, IDLE_TIMEOUT, MAX_CLIENTS,
-        PREPARED_CAPACITY,
+        finish_close, inbound_allowed, json, ms_or_now, ClientGuard, CLOSE_HANDSHAKE_TIMEOUT,
+        HEARTBEAT, IDLE_TIMEOUT, MAX_CLIENTS, PREPARED_CAPACITY,
     },
 };
 use crate::{
@@ -673,25 +672,21 @@ fn refuse_handshake(status: StatusCode, body: &str) -> ErrorResponse {
 )]
 async fn accept(stream: TcpStream) -> Result<(WebSocketStream<TcpStream>, Route)> {
     let mut resolved = None;
-    let ws = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        tokio_tungstenite::accept_hdr_async_with_config(
-            stream,
-            |request: &Request, response: Response| match route(
-                request.uri().path(),
-                request.uri().query(),
-            ) {
-                Ok(r) => {
-                    resolved = Some(r);
-                    Ok(response)
-                }
-                Err((status, body)) => Err(refuse_handshake(status, body)),
-            },
-            Some(inbound_limits()),
-        ),
+    let ws = super::handshake::accept_with_route(
+        stream,
+        super::handshake::MAX_FRAME,
+        |request: &Request, response: Response| match route(
+            request.uri().path(),
+            request.uri().query(),
+        ) {
+            Ok(r) => {
+                resolved = Some(r);
+                Ok(response)
+            }
+            Err((status, body)) => Err(refuse_handshake(status, body)),
+        },
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("handshake timed out"))??;
+    .await?;
     let route = resolved.ok_or_else(|| anyhow::anyhow!("handshake accepted without a route"))?;
     Ok((ws, route))
 }
@@ -1556,6 +1551,14 @@ mod tests {
         let (tx, _rx) = broadcast::channel::<Arc<FeedMessage>>(16);
         let srv = tokio::spawn(serve(listener, tx.clone()));
         (tx, addr, srv)
+    }
+
+    #[tokio::test]
+    async fn forbidden_origin_receives_403_on_upgrade() {
+        let (_tx, addr, server) = spawn().await;
+        crate::sinks::handshake::tests::assert_origin_forbidden(addr, "/spot/ws").await;
+        crate::sinks::handshake::tests::assert_origin_forbidden(addr, "/stream").await;
+        server.abort();
     }
 
     async fn next_text<S>(ws: &mut S, within: Duration) -> Option<Value>

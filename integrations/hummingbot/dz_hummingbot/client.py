@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+import traceback
 from typing import Awaitable, Callable, Optional
 
 import aiohttp
@@ -10,6 +11,8 @@ import aiohttp
 from hummingbot.core.web_assistant.connections.data_types import WSJSONRequest
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.core.web_assistant.ws_assistant import WSAssistant
+
+from . import _redacted_url
 
 HEARTBEAT_SECONDS = 20.0
 # An order-level re-baseline of a deep market is one frame of several MB; Hummingbot's default cap is 4 MB.
@@ -30,8 +33,13 @@ class EdgeConnectClient:
 
     def __init__(self, url: str, api_factory: WebAssistantsFactory):
         self.url = url
+        self._safe_url = _redacted_url(url)
         self._api_factory = api_factory
         self._ws: Optional[WSAssistant] = None
+
+    @property
+    def safe_url(self) -> str:
+        return self._safe_url
 
     @property
     def connected(self) -> bool:
@@ -52,13 +60,15 @@ class EdgeConnectClient:
                 async for response in ws.iter_messages():
                     if response is not None and isinstance(response.data, dict):
                         on_message(response.data)
-                logger.warning(f"edge-connect at {self.url} closed the connection")
+                logger.warning(f"edge-connect at {self._safe_url} closed the connection")
             except asyncio.CancelledError:
                 stopping = True
                 raise
             except Exception as e:
-                # A failure that is not the transport's is a handling bug, so it gets a traceback.
-                logger.warning(f"edge-connect at {self.url}: {e!r}", exc_info=not isinstance(e, TRANSPORT_ERRORS))
+                message = f"edge-connect at {self._safe_url}: {type(e).__name__}"
+                if not isinstance(e, TRANSPORT_ERRORS):
+                    message += "\n" + "".join(traceback.format_tb(e.__traceback__)).rstrip()
+                logger.warning(message)
             finally:
                 if self._ws is ws:  # a restarted run may already hold the next connection
                     self._ws = None
@@ -75,4 +85,4 @@ class EdgeConnectClient:
                 await self._ws.send(WSJSONRequest(payload={"method": method, "subscription": subscription}))
             except SEND_ERRORS as e:
                 # The next connection resubscribes everything.
-                logger.warning(f"edge-connect at {self.url}: {method} {subscription} not sent: {e!r}")
+                logger.warning(f"edge-connect at {self._safe_url}: {method} {subscription} not sent: {type(e).__name__}")

@@ -16,6 +16,9 @@ contract.
 - **WebSocket**, one JSON object per **text** frame (no framing/batching). Plain `ws://`
   (no TLS - this service is intended for a trusted/local network; terminate TLS at a reverse
   proxy if you must expose it).
+- The bridge allows 10 seconds for the upgrade and accepts inbound frames and messages up to
+  64 KiB on the normalized sink. Native clients can omit `Origin`. A supplied `Origin` must
+  match `DZ_WS_ALLOWED_ORIGINS` (empty by default) or the upgrade receives HTTP 403.
 - The server **pushes** market data. A consumer may optionally **subscribe** to narrow the
   feed to specific venues/symbols; with no subscription it receives everything
   (see [Subscriptions](#subscriptions--filtering)).

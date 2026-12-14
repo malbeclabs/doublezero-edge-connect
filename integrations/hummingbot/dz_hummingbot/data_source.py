@@ -132,7 +132,7 @@ class DoubleZeroOrderBookDataSource(OrderBookTrackerDataSource):
             read = self._catalog_read_at
             if (refusal is None and trading_pair in self._added and read is not None
                     and time.monotonic() - max(read, asked) >= ADDED_PAIR_TIMEOUT_SECONDS):
-                refusal = (f"edge-connect at {self._client.url} served no book for {trading_pair} within "
+                refusal = (f"edge-connect at {self._client.safe_url} served no book for {trading_pair} within "
                            f"{ADDED_PAIR_TIMEOUT_SECONDS:g} s: {self._waiting_on(symbol)}")
             if refusal is not None:
                 if trading_pair in self._added:
@@ -147,7 +147,7 @@ class DoubleZeroOrderBookDataSource(OrderBookTrackerDataSource):
     def _refusal(self, trading_pair: str, symbol: str) -> Optional[str]:
         markets = self._markets.get(symbol, ())
         if symbol in self._refused:
-            return f"edge-connect at {self._client.url} refused {trading_pair}: {self._refused[symbol]}"
+            return f"edge-connect at {self._client.safe_url} refused {trading_pair}: {self._refused[symbol]}"
         if len(markets) > 1:
             return (f"{len(markets)} edge-connect {self._source_name} markets share the symbol {symbol!r}; "
                     f"{trading_pair} cannot be served from one of them")
@@ -156,7 +156,7 @@ class DoubleZeroOrderBookDataSource(OrderBookTrackerDataSource):
     def _waiting_on(self, symbol: str) -> str:
         served = self._served.get(self._pairs.get(symbol))
         if not self._client.connected:
-            return f"not connected to {self._client.url}"
+            return f"not connected to {self._client.safe_url}"
         if symbol not in self._carried:
             return f"edge-connect carries no {self._source_name} market named {symbol!r}"
         if any(key[0] in self._down for key in self._markets.get(symbol, ())):
@@ -265,7 +265,7 @@ class DoubleZeroOrderBookDataSource(OrderBookTrackerDataSource):
             return
         if method == "subscribe" and symbol in self._pairs:
             self._refused[symbol] = msg.get("error")
-        self.logger().error(f"edge-connect at {self._client.url} refused {method} {subscription}: {msg.get('error')}")
+        self.logger().error(f"edge-connect at {self._client.safe_url} refused {method} {subscription}: {msg.get('error')}")
 
     def _on_book(self, msg: Dict[str, Any]):
         symbol = msg["symbol"]
