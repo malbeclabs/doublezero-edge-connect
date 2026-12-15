@@ -101,6 +101,7 @@ DZ_SECRET=DZ_… DZ_NAME=Custom-Container-Name curl -fsSL https://get.doublezero
 | `DZ_CHANNELS` | *(all)* | Channels to ingest, scoped per group code (`code=id,id;code=id`, e.g. `edge-kalshi-sports-mbp=10,11`). An unmentioned feed ingests every channel. Only applies to a feed whose publisher derives a port per channel — an excluded channel's socket is never bound, so its traffic never reaches userspace. Ids are validated against the loaded registry at startup; an unknown id or code, or a narrowing of a feed whose publishers share one base port, is refused rather than silently filtering nothing. Can also be changed at runtime — see the admin surface below. |
 | `DZ_FEED_REGISTRY_URL` | hosted URL (**image default**) | URL to fetch the feed registry document from at startup — the image sets this to `https://get.doublezero.xyz/feeds/doublezero-edge-feeds-latest.json`. On any failure (unreachable, malformed, an unsupported `version`, a validation error) the built-in document is used instead and a warning is logged — never fatal. See [Feed registry](#feed-registry) below for how to tell which document actually loaded. |
 | `DZ_FEED_REGISTRY` | *(built-in)* | Path to a feed registry document, for an air-gapped/locked-down host. The bridge tries `DZ_FEED_REGISTRY_URL` first when it's non-empty, so the installer clears the image's default URL for you whenever you set this without also setting a URL of your own — otherwise the file would be silently shadowed. **This path is read inside the container**, so the installer only forwards it when it can also bind-mount the same file from the host at the identical path (read-only); if the host path doesn't exist it aborts before starting the container rather than passing a path that would silently resolve to nothing. Unlike the URL origin, a bad or missing document here is **fatal** at container startup — it is an explicit operator instruction. |
+| `DZ_WS_ALLOWED_ORIGINS` | empty | Additional browser origins for all WebSocket sinks, comma-separated (e.g. `https://dashboard.example`). All installers relay this value. From the CLI use `--ws-allowed-origins`. |
 | `DZ_ADMIN_BIND` | `127.0.0.1:9098` | Bind address for the **admin surface** — the runtime-mutation path (`DZ_CHANNELS` replaced without a restart, `doublezero connect`/`disconnect` re-run) plus `GET /admin/diagnostics`, the one surface that answers when nothing is subscribed (see [Admin surface](#admin-surface) below). On by default, at loopback; **this surface has no authentication**, and under the container's host networking a wildcard bind is genuinely reachable off the host, so if you override this, stay on loopback — never a bare wildcard. Setting it empty disables it on the bridge, but the installer drops empty values, so that takes a hand-written `docker run`. Loopback alone does not stop a browser page on the same host from POSTing here, so every `POST` also requires an `X-DZ-Admin-Request` header (any value); the `doublezero-edge` commands send it automatically. |
 | `DZ_SHRED_*` | *(auto)* | Solana shred forwarder config (`DZ_SHRED_DEDUP_MODE`, `DZ_SHRED_FORWARD`, `DZ_SHRED_RPC_URL`, …). Forwarding activates on discovery of `edge-solana-*` groups; these tune it. See [shred forwarding](docs/shred-forwarding.md). |
 | `DZ_ASSUME_YES` | `0` | Skip confirmation prompts (e.g. the Docker install prompt) and imply "yes" to the `doublezero-edge` CLI install offer too. |
@@ -266,6 +267,8 @@ Any engine that speaks WebSocket + JSON consumes it with a thin (~50-100 line) a
 wire contract is in **[PROTOCOL.md](PROTOCOL.md)** (see
 [Consuming the feed](PROTOCOL.md#consuming-the-feed-any-engine)).
 
+WebSocket clients can omit `Origin` or send an HTTP or HTTPS origin on `localhost`, `127.0.0.1`, `[::1]`, or `host.docker.internal` at any port. A non-loopback listener also accepts an origin whose authority matches the request's `Host` after default-port normalization. Add any other browser origin with `--ws-allowed-origins`.
+
 Already have a **Hyperliquid** client? A second sink serves the same data in Hyperliquid's own schema (`l2Book`, `l4Book`, `trades`, `bbo`) at `ws://127.0.0.1:8082`, so pointing that client's WebSocket endpoint at it needs no adapter work. On by default at loopback: `HL_WS_BIND=0.0.0.0:8082` serves a client on another host (no TLS or authentication: firewall the port), and `HL_WS_BIND=""` turns it off. See [Output sinks](docs/output-sinks.md#hyperliquid-compatible-sink) for what it does and does not deliver.
 
 Already have a **Binance** client, such as NautilusTrader's or CCXT's? A sink serves the Binance feeds' quotes and trades in Binance's own schema (`bookTicker`, `aggTrade`, `trade`): USD-M perpetuals at `ws://127.0.0.1:8083/usdsm` and spot at `ws://127.0.0.1:8083/spot`. On by default at loopback: `BINANCE_WS_BIND=0.0.0.0:8083` serves a client on another host (no TLS or authentication: firewall the port), and `BINANCE_WS_BIND=""` turns it off. See [Output sinks](docs/output-sinks.md#binance-compatible-sink) for the client configuration and what the feed cannot supply.
@@ -387,15 +390,14 @@ irreversible within the history window.
 > value is fine — a form post cannot set an arbitrary header, so requiring one is enough). The
 > `doublezero-edge` commands send it for you; a raw `curl` needs `-H 'X-DZ-Admin-Request: 1'`.
 >
-> **`GET /admin/diagnostics` is read-only, needs no header, and is the most informative route
+> **`GET /admin/diagnostics` is read-only, needs no `X-DZ-Admin-Request` header, and is the most informative route
 > here** — it reports the device, metro and network this host landed on, every subscribed group
 > code and the subscription rows' multicast IPs, the DoubleZero devices' codes and IPs from the
 > latency probe, all four configured binds, and the resolved feed-registry origin. On the loopback default that is the same audience that could already run
-> `doublezero status` on the host. Two ways it widens: a non-loopback bind hands it to anyone who
-> can reach the port, and DNS rebinding reaches it too (a page served from a name re-pointed at
-> loopback is same-origin, so the header above does not stop it *reading*). Refusing a `Host` that
-> names a DNS name would close the second at the cost of `--admin-url http://myhost.local:9098`;
-> the read is left open deliberately. Nothing on this surface can change the tunnel.
+> `doublezero status` on the host. On loopback binds, admin accepts only `localhost`, `127.0.0.1` or
+> `[::1]` in `Host`, with or without a port. A reverse proxy in front of loopback `/admin` or `/v1`
+> must send a loopback host such as `Host: localhost`. A forwarded port may differ from the bound port. A non-loopback bind exposes diagnostics to anyone who
+> can reach the port. Nothing on this surface can change the tunnel.
 
 ### When nothing is being served (`doublezero-edge diagnose`)
 

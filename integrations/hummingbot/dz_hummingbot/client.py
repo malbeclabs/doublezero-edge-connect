@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
+import re
 import time
+import traceback
 from typing import Awaitable, Callable, Optional
 
 import aiohttp
@@ -10,6 +12,8 @@ import aiohttp
 from hummingbot.core.web_assistant.connections.data_types import WSJSONRequest
 from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFactory
 from hummingbot.core.web_assistant.ws_assistant import WSAssistant
+
+from . import _redacted_url
 
 HEARTBEAT_SECONDS = 20.0
 # An order-level re-baseline of a deep market is one frame of several MB; Hummingbot's default cap is 4 MB.
@@ -20,6 +24,8 @@ STABLE_SESSION_SECONDS = 30.0
 TRANSPORT_ERRORS = (OSError, asyncio.TimeoutError, aiohttp.ClientError, aiohttp.WebSocketError)
 # What a send on a closing connection raises; Hummingbot's raises RuntimeError once it has read the close.
 SEND_ERRORS = (*TRANSPORT_ERRORS, RuntimeError)
+# Leave trailing log punctuation outside the URL match.
+_WS_URL = re.compile(r"""wss?://[^\s<>]+(?<!['"),:])""", re.IGNORECASE)
 
 # Hummingbot's logging resets disable every logger outside the names its config covers.
 logger = logging.getLogger("hummingbot.connector.dz_hummingbot.client")
@@ -30,12 +36,34 @@ class EdgeConnectClient:
 
     def __init__(self, url: str, api_factory: WebAssistantsFactory):
         self.url = url
+        self._safe_url = _redacted_url(url)
         self._api_factory = api_factory
         self._ws: Optional[WSAssistant] = None
 
     @property
+    def safe_url(self) -> str:
+        return self._safe_url
+
+    @property
     def connected(self) -> bool:
         return self._ws is not None
+
+    @staticmethod
+    def _error_detail(error: Exception) -> str:
+        detail = type(error).__name__
+        if isinstance(error, aiohttp.WSServerHandshakeError):
+            detail += f": HTTP {error.status}"
+        elif isinstance(error, OSError):
+            if error.errno is not None:
+                detail += f": errno {error.errno}"
+            if error.strerror:
+                detail += f": {error.strerror}"
+        return detail
+
+    def _scrub(self, message: str) -> str:
+        if self.url:
+            message = message.replace(self.url, self._safe_url)
+        return _WS_URL.sub(lambda match: _redacted_url(match.group()), message)
 
     async def run(self, on_connect: Callable[[], Awaitable[None]], on_message: Callable[[dict], None],
                   on_disconnect: Callable[[bool], None]):
@@ -52,13 +80,15 @@ class EdgeConnectClient:
                 async for response in ws.iter_messages():
                     if response is not None and isinstance(response.data, dict):
                         on_message(response.data)
-                logger.warning(f"edge-connect at {self.url} closed the connection")
+                logger.warning(f"edge-connect at {self._safe_url} closed the connection")
             except asyncio.CancelledError:
                 stopping = True
                 raise
             except Exception as e:
-                # A failure that is not the transport's is a handling bug, so it gets a traceback.
-                logger.warning(f"edge-connect at {self.url}: {e!r}", exc_info=not isinstance(e, TRANSPORT_ERRORS))
+                message = f"edge-connect at {self._safe_url}: {self._error_detail(e)}"
+                if not isinstance(e, TRANSPORT_ERRORS):
+                    message += "\n" + "".join(traceback.format_exception(type(e), e, e.__traceback__)).rstrip()
+                logger.warning(self._scrub(message))
             finally:
                 if self._ws is ws:  # a restarted run may already hold the next connection
                     self._ws = None
@@ -75,4 +105,5 @@ class EdgeConnectClient:
                 await self._ws.send(WSJSONRequest(payload={"method": method, "subscription": subscription}))
             except SEND_ERRORS as e:
                 # The next connection resubscribes everything.
-                logger.warning(f"edge-connect at {self.url}: {method} {subscription} not sent: {e!r}")
+                message = f"edge-connect at {self._safe_url}: {method} {subscription} not sent: {self._error_detail(e)}"
+                logger.warning(self._scrub(message))

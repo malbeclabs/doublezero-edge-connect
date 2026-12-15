@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old way. PROTOCOL.md records the same note beside the deprecation.
 
 ### Security
+- **WebSocket sinks validate origins and loopback HTTP listeners validate the host.**
+  On upgrade, set `--ws-allowed-origins` or `DZ_WS_ALLOWED_ORIGINS` for external origins
+  unless they match the host on a non-loopback bind. Configure reverse proxies in front of loopback
+  `/v1` or `/admin` to send a loopback host such as `Host: localhost`. WebSocket sinks also bound
+  handshake time and inbound message size. Hummingbot logs redact WebSocket URLs to scheme, host,
+  and port while keeping error diagnostics.
 - **The image workflows build without a write token.** The Dockerfile ran in the job that pushed
   to GHCR with `packages: write`. A read-only job now builds each variant, and a separate job
   pushes it after checking the commit is on `main`. That change kept image names and tags, and only a

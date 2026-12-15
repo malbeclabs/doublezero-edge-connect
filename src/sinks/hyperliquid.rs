@@ -68,22 +68,12 @@ const MAX_SUBS: usize = 256;
 const MAX_INBOUND_PER_MIN: u32 = 600;
 pub(super) const HEARTBEAT: Duration = Duration::from_secs(20);
 pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Capacity of the prepared-frame fan-out. A constant like every other limit here — this sink has no
 /// operator-tunable behaviour — and set well above the backbone's own shipped default, so this hop is
 /// never the one that drops a batch a client would otherwise have kept.
 pub(super) const PREPARED_CAPACITY: usize = 4096;
 /// Shortest interval between one client's `l4Book` re-bootstraps — see `rebootstrap`.
 const REBOOTSTRAP_MIN_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Cap on an inbound frame. Control frames here are tens of bytes; tungstenite's 64 MiB default would
-/// let `MAX_CLIENTS` peers buffer gigabytes before a single byte is parsed. Read-path only, so the
-/// sink's own large `l4Book` snapshots are unaffected.
-pub(super) fn inbound_limits() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
-    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(64 * 1024))
-        .max_frame_size(Some(64 * 1024))
-}
 
 /// Longest client text echoed back in an error frame, so a hostile client cannot amplify its own
 /// input into our output.
@@ -1019,6 +1009,7 @@ pub async fn serve(
         books.clone(),
         wanted.clone(),
     ));
+    let listener_is_loopback = super::handshake::listener_is_loopback(&listener);
     loop {
         // Never propagate an accept error: `main` would leave this sink off until restart over a
         // transient `ECONNABORTED`/`EMFILE`.
@@ -1045,7 +1036,7 @@ pub async fn serve(
         let wanted = wanted.clone();
         tokio::spawn(async move {
             let _guard = guard;
-            if let Err(e) = serve_client(stream, rx, books, wanted).await {
+            if let Err(e) = serve_client(stream, listener_is_loopback, rx, books, wanted).await {
                 warn!(%peer, "hl sink client ended: {e}");
             }
         });
@@ -1251,18 +1242,12 @@ fn frames(
 
 async fn serve_client(
     stream: TcpStream,
+    listener_is_loopback: bool,
     mut rx: broadcast::Receiver<Arc<Prepared>>,
     books: BookSnapshot,
     wanted: Wanted,
 ) -> Result<()> {
-    // The client slot is taken before this point, and the idle reaper only starts after it, so a peer
-    // that connects and never handshakes would hold one of `MAX_CLIENTS` indefinitely.
-    let ws = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        tokio_tungstenite::accept_async_with_config(stream, Some(inbound_limits())),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("handshake timed out"))??;
+    let ws = super::handshake::accept(stream, listener_is_loopback).await?;
     let (mut write, mut read) = ws.split();
     let mut subs: Vec<Sub> = Vec::new();
     let mut wants = WantGuard::new(wanted);
@@ -2416,6 +2401,13 @@ mod tests {
         let (tx, _rx) = broadcast::channel::<Arc<FeedMessage>>(16);
         let srv = tokio::spawn(serve(listener, tx.clone(), replay(books)));
         (tx, addr, srv)
+    }
+
+    #[tokio::test]
+    async fn forbidden_origin_receives_403_on_upgrade() {
+        let (_tx, addr, server) = spawn(Vec::new()).await;
+        crate::sinks::handshake::tests::assert_origin_forbidden(addr, "/").await;
+        server.abort();
     }
 
     async fn next_text<S>(ws: &mut S, within: Duration) -> Option<String>

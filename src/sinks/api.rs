@@ -162,9 +162,10 @@ pub async fn serve(
         arbiter,
         quote_map,
     });
-    http::serve_loop(
+    http::serve_loop_with_policy(
         listener,
         MAX_CONNS,
+        http::HostPolicy::LoopbackAndDockerHost,
         Arc::new(move |req: &Request| handle(&state, req)),
     )
     .await
@@ -1724,6 +1725,28 @@ mod tests {
             .await;
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn loopback_api_validates_host() {
+        let (instruments, depth, books, history, health, filter, enabled) = empty_state();
+        let base = spawn(instruments, depth, books, history, health, filter, enabled).await;
+        let client = reqwest::Client::new();
+        for (host, status) in [
+            ("localhost", 200),
+            ("localhost:19099", 200),
+            ("127.0.0.1:19099", 200),
+            ("rebound.example:9099", 403),
+            ("host.docker.internal", 200),
+        ] {
+            let response = client
+                .get(format!("{base}/v1/products"))
+                .header("Host", host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{host}");
+        }
     }
 
     // -----------------------------------------------------------------------------------------
