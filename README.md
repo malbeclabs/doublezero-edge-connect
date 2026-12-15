@@ -267,7 +267,7 @@ Any engine that speaks WebSocket + JSON consumes it with a thin (~50-100 line) a
 wire contract is in **[PROTOCOL.md](PROTOCOL.md)** (see
 [Consuming the feed](PROTOCOL.md#consuming-the-feed-any-engine)).
 
-WebSocket clients can omit `Origin` or send an HTTP or HTTPS origin on `localhost`, `127.0.0.1` or `[::1]` at any port. A non-loopback listener also accepts an origin whose authority matches the request's `Host` after default-port normalization. Add any other browser origin with `--ws-allowed-origins`.
+WebSocket clients can omit `Origin` or send an HTTP or HTTPS origin on `localhost`, `127.0.0.1`, `[::1]`, or `host.docker.internal` at any port. A non-loopback listener also accepts an origin whose authority matches the request's `Host` after default-port normalization. Add any other browser origin with `--ws-allowed-origins`.
 
 Already have a **Hyperliquid** client? A second sink serves the same data in Hyperliquid's own schema (`l2Book`, `l4Book`, `trades`, `bbo`) at `ws://127.0.0.1:8082`, so pointing that client's WebSocket endpoint at it needs no adapter work. On by default at loopback: `HL_WS_BIND=0.0.0.0:8082` serves a client on another host (no TLS or authentication: firewall the port), and `HL_WS_BIND=""` turns it off. See [Output sinks](docs/output-sinks.md#hyperliquid-compatible-sink) for what it does and does not deliver.
 

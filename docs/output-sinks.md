@@ -15,7 +15,7 @@ sink can't stall ingest. Every flag also reads from the env var shown.
 | **Metrics** (`sinks::metrics`) | **off** | on when `--metrics-bind` is non-empty | `--metrics-bind` (`METRICS_BIND`, default empty) |
 
 All four WebSocket sinks accept clients that omit `Origin`, and HTTP or HTTPS origins on
-`localhost`, `127.0.0.1` or `[::1]` at any port. On a non-loopback bind, the origin may
+`localhost`, `127.0.0.1`, `[::1]`, or `host.docker.internal` at any port. On a non-loopback bind, the origin may
 also match the request's `Host` (case-insensitive, with default ports normalized).
 For other browser origins, set `--ws-allowed-origins` to a comma-separated list such as
 `https://dashboard.example,https://tools.example:8443`. All three installers pass through

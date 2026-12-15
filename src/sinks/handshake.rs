@@ -78,8 +78,10 @@ fn origin_allowed(request: &Request, allowed: &[reqwest::Url], listener_is_loopb
     let Some(origin) = value.to_str().ok().and_then(normalized_origin) else {
         return false;
     };
-    if matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
-        || allowed.contains(&origin)
+    if matches!(
+        origin.host_str(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "host.docker.internal")
+    ) || allowed.contains(&origin)
     {
         return true;
     }
@@ -236,11 +238,16 @@ pub(super) mod tests {
             "http://localhost:9999",
             "http://127.0.0.1:8081",
             "http://[::1]:8082",
+            "http://host.docker.internal:8082",
+            "https://host.docker.internal:8443",
+            "http://HOST.DOCKER.INTERNAL:8082",
+            "http://host.docker.internal",
         ] {
             request
                 .headers_mut()
                 .insert("origin", origin.parse().unwrap());
-            assert!(origin_allowed(&request, &[], true));
+            assert!(origin_allowed(&request, &[], true), "{origin}");
+            assert!(origin_allowed(&request, &[], false), "{origin}");
         }
     }
 
@@ -266,6 +273,11 @@ pub(super) mod tests {
             "https://dashboard.example/",
             "https://dashboard.example?x",
             "https://dashboard.example#x",
+            "http://host.docker.internal.example:8082",
+            "http://not-host.docker.internal:8082",
+            "http://host.docker.internal.:8082",
+            "ws://host.docker.internal:8082",
+            "http://host.docker.internal:8082/",
         ] {
             request
                 .headers_mut()
