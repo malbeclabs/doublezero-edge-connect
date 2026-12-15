@@ -1728,15 +1728,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loopback_api_admits_the_docker_host_and_refuses_an_arbitrary_host() {
+    async fn loopback_api_validates_host() {
         let (instruments, depth, books, history, health, filter, enabled) = empty_state();
         let base = spawn(instruments, depth, books, history, health, filter, enabled).await;
-        let port = reqwest::Url::parse(&base).unwrap().port().unwrap();
         let client = reqwest::Client::new();
-        for (host, status) in [("host.docker.internal", 200), ("other.example", 403)] {
+        for (host, status) in [
+            ("localhost", 200),
+            ("localhost:19099", 200),
+            ("127.0.0.1:19099", 200),
+            ("rebound.example:9099", 403),
+            ("host.docker.internal", 200),
+        ] {
             let response = client
                 .get(format!("{base}/v1/products"))
-                .header("Host", format!("{host}:{port}"))
+                .header("Host", host)
                 .send()
                 .await
                 .unwrap();

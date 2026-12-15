@@ -1031,6 +1031,10 @@ Modules are grouped by role under `src/`:
   wraparound-safe u16 sequence comparison (`is_later`). One instance tracks **one publisher** — the
   per-publisher map lives in `processor.rs` (`PerPublisher`), keeping this state machine
   single-publisher and unit-testable.
+- All WebSocket sinks admit a missing `Origin` or an HTTP(S) origin on `localhost`, `127.0.0.1`
+  or `[::1]` at any port. Non-loopback binds also admit a matching `Host` authority after
+  default-port normalization. `--ws-allowed-origins` adds comma-separated origins, and
+  all three installers relay `DZ_WS_ALLOWED_ORIGINS`.
 - **`sinks/ws.rs`** — fans the broadcast out to clients (on by default at `127.0.0.1:8081`, loopback
   because it has no authentication; disable with an empty `--ws-bind`). **Serializes each message once, not per client:** a single serializer task reads the
   `Arc<FeedMessage>` backbone, stamps one shared `ws_send_ts_ns`, renders the JSON once, and
@@ -1300,8 +1304,8 @@ Modules are grouped by role under `src/`:
   the subscription rows' multicast IPs, the probed devices' codes and IPs, all four binds and the
   feed-registry URL. On the loopback default that is the same audience that could already run
   `doublezero status`; a non-loopback bind
-  hands it to anyone who can reach the port. Loopback binds require a loopback Host and matching
-  port. The other two
+  hands it to anyone who can reach the port. Loopback binds require a loopback `Host` with an optional port
+  that may differ from the bound port. The query API also admits `host.docker.internal`. The other two
   routes are `/admin/channels`: `GET` reports the channel filter in force plus,
   per enabled row, which publishers/channels it **admits** — explicitly *not* the running receiver
   set (this surface has no handle on the reconciler's `active` map or `SharedFeedHealth`, so a `note`

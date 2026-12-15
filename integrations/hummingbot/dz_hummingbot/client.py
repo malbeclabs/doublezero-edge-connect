@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import time
 import traceback
 from typing import Awaitable, Callable, Optional
@@ -23,6 +24,8 @@ STABLE_SESSION_SECONDS = 30.0
 TRANSPORT_ERRORS = (OSError, asyncio.TimeoutError, aiohttp.ClientError, aiohttp.WebSocketError)
 # What a send on a closing connection raises; Hummingbot's raises RuntimeError once it has read the close.
 SEND_ERRORS = (*TRANSPORT_ERRORS, RuntimeError)
+# Leave trailing log punctuation outside the URL match.
+_WS_URL = re.compile(r"""wss?://[^\s<>]+(?<!['"),:])""", re.IGNORECASE)
 
 # Hummingbot's logging resets disable every logger outside the names its config covers.
 logger = logging.getLogger("hummingbot.connector.dz_hummingbot.client")
@@ -45,6 +48,23 @@ class EdgeConnectClient:
     def connected(self) -> bool:
         return self._ws is not None
 
+    @staticmethod
+    def _error_detail(error: Exception) -> str:
+        detail = type(error).__name__
+        if isinstance(error, aiohttp.WSServerHandshakeError):
+            detail += f": HTTP {error.status}"
+        elif isinstance(error, OSError):
+            if error.errno is not None:
+                detail += f": errno {error.errno}"
+            if error.strerror:
+                detail += f": {error.strerror}"
+        return detail
+
+    def _scrub(self, message: str) -> str:
+        if self.url:
+            message = message.replace(self.url, self._safe_url)
+        return _WS_URL.sub(lambda match: _redacted_url(match.group()), message)
+
     async def run(self, on_connect: Callable[[], Awaitable[None]], on_message: Callable[[dict], None],
                   on_disconnect: Callable[[bool], None]):
         """Calls `on_disconnect(stopping)` when a session ends, `stopping` when `run` itself is cancelled."""
@@ -65,10 +85,10 @@ class EdgeConnectClient:
                 stopping = True
                 raise
             except Exception as e:
-                message = f"edge-connect at {self._safe_url}: {type(e).__name__}"
+                message = f"edge-connect at {self._safe_url}: {self._error_detail(e)}"
                 if not isinstance(e, TRANSPORT_ERRORS):
-                    message += "\n" + "".join(traceback.format_tb(e.__traceback__)).rstrip()
-                logger.warning(message)
+                    message += "\n" + "".join(traceback.format_exception(type(e), e, e.__traceback__)).rstrip()
+                logger.warning(self._scrub(message))
             finally:
                 if self._ws is ws:  # a restarted run may already hold the next connection
                     self._ws = None
@@ -85,4 +105,5 @@ class EdgeConnectClient:
                 await self._ws.send(WSJSONRequest(payload={"method": method, "subscription": subscription}))
             except SEND_ERRORS as e:
                 # The next connection resubscribes everything.
-                logger.warning(f"edge-connect at {self._safe_url}: {method} {subscription} not sent: {type(e).__name__}")
+                message = f"edge-connect at {self._safe_url}: {method} {subscription} not sent: {self._error_detail(e)}"
+                logger.warning(self._scrub(message))

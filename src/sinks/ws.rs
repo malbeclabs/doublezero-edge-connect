@@ -413,6 +413,7 @@ pub async fn serve(
         });
     }
 
+    let listener_is_loopback = super::handshake::listener_is_loopback(&listener);
     loop {
         let (stream, peer) = listener.accept().await?;
         // Connection limit: reject (drop the TCP stream) once at capacity.
@@ -444,7 +445,18 @@ pub async fn serve(
         };
         tokio::spawn(async move {
             let _guard = guard;
-            if let Err(e) = serve_client(stream, rx, loss, instruments, depth, books, cfg).await {
+            if let Err(e) = serve_client(
+                stream,
+                listener_is_loopback,
+                rx,
+                loss,
+                instruments,
+                depth,
+                books,
+                cfg,
+            )
+            .await
+            {
                 warn!(%peer, "client ended: {e}");
             }
         });
@@ -833,8 +845,10 @@ where
     Ok(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_client(
     stream: TcpStream,
+    listener_is_loopback: bool,
     mut rx: broadcast::Receiver<Arc<PreparedFrame>>,
     mut loss: watch::Receiver<u64>,
     instruments: InstrumentSnapshot,
@@ -842,7 +856,7 @@ async fn serve_client(
     books: BookSnapshot,
     cfg: WsConfig,
 ) -> Result<()> {
-    let ws = super::handshake::accept(stream).await?;
+    let ws = super::handshake::accept(stream, listener_is_loopback).await?;
     let (mut write, mut read) = ws.split();
 
     // Per-client state. Empty `subs` = firehose (receive every venue/symbol).
@@ -3161,6 +3175,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
@@ -3256,6 +3271,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(defs)),
@@ -3376,6 +3392,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
@@ -3496,6 +3513,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
@@ -3618,6 +3636,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
@@ -3715,6 +3734,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
@@ -3812,6 +3832,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
@@ -3893,6 +3914,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
@@ -3983,6 +4005,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
@@ -4108,6 +4131,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(HashMap::new())),
@@ -4247,6 +4271,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             super::serve_client(
                 stream,
+                true,
                 prepared_rx,
                 loss_rx,
                 Arc::new(Mutex::new(HashMap::new())),

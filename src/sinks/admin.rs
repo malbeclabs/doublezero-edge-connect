@@ -67,8 +67,9 @@
 //! decision as the rest of this surface, and it is the most *informative* route here: device and
 //! metro names, the tunnel name, every subscribed group code, the subscription rows' multicast IPs,
 //! all four configured binds, and the feed-registry origin URL. On the loopback default that is the
-//! same audience that could already run `doublezero status`. Loopback binds require a loopback Host and matching
-//! port. A non-loopback bind exposes the inventory to anyone who can reach the port.
+//! same audience that could already run `doublezero status`. Loopback binds require a loopback `Host`
+//! (port optional and need not match the bound port). A non-loopback bind exposes the inventory to
+//! anyone who can reach the port.
 
 use std::sync::{Arc, Mutex};
 
@@ -474,7 +475,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loopback_admin_refuses_the_docker_host() {
+    async fn loopback_admin_validates_host() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = AdminConfig {
@@ -484,13 +485,22 @@ mod tests {
             binds: Binds::default(),
         };
         let task = tokio::spawn(serve(listener, config));
-        let response = reqwest::Client::new()
-            .get(format!("http://{addr}/admin/channels"))
-            .header("Host", format!("host.docker.internal:{}", addr.port()))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 403);
+        let client = reqwest::Client::new();
+        for (host, status) in [
+            ("localhost", 200),
+            ("localhost:19099", 200),
+            ("127.0.0.1:19099", 200),
+            ("rebound.example:9099", 403),
+            ("host.docker.internal", 403),
+        ] {
+            let response = client
+                .get(format!("http://{addr}/admin/channels"))
+                .header("Host", host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{host}");
+        }
         task.abort();
     }
 

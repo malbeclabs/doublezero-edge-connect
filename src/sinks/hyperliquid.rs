@@ -1009,6 +1009,7 @@ pub async fn serve(
         books.clone(),
         wanted.clone(),
     ));
+    let listener_is_loopback = super::handshake::listener_is_loopback(&listener);
     loop {
         // Never propagate an accept error: `main` would leave this sink off until restart over a
         // transient `ECONNABORTED`/`EMFILE`.
@@ -1035,7 +1036,7 @@ pub async fn serve(
         let wanted = wanted.clone();
         tokio::spawn(async move {
             let _guard = guard;
-            if let Err(e) = serve_client(stream, rx, books, wanted).await {
+            if let Err(e) = serve_client(stream, listener_is_loopback, rx, books, wanted).await {
                 warn!(%peer, "hl sink client ended: {e}");
             }
         });
@@ -1241,11 +1242,12 @@ fn frames(
 
 async fn serve_client(
     stream: TcpStream,
+    listener_is_loopback: bool,
     mut rx: broadcast::Receiver<Arc<Prepared>>,
     books: BookSnapshot,
     wanted: Wanted,
 ) -> Result<()> {
-    let ws = super::handshake::accept(stream).await?;
+    let ws = super::handshake::accept(stream, listener_is_loopback).await?;
     let (mut write, mut read) = ws.split();
     let mut subs: Vec<Sub> = Vec::new();
     let mut wants = WantGuard::new(wanted);

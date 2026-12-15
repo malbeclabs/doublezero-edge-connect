@@ -14,9 +14,13 @@ sink can't stall ingest. Every flag also reads from the env var shown.
 | **Kalshi-compatible** (`sinks::kalshi`) | **on, at loopback** | on unless `--kalshi-ws-bind` is empty; **not** subscription-gated | `--kalshi-ws-bind` (`KALSHI_WS_BIND`, default `127.0.0.1:8084`) |
 | **Metrics** (`sinks::metrics`) | **off** | on when `--metrics-bind` is non-empty | `--metrics-bind` (`METRICS_BIND`, default empty) |
 
-All four WebSocket sinks accept clients that omit `Origin`. To admit browser clients, set
-`DZ_WS_ALLOWED_ORIGINS` in the bridge process to a comma-separated list of HTTP or HTTPS
-origins (for example, `https://dashboard.example`). The default list is empty.
+All four WebSocket sinks accept clients that omit `Origin`, and HTTP or HTTPS origins on
+`localhost`, `127.0.0.1` or `[::1]` at any port. On a non-loopback bind, the origin may
+also match the request's `Host` (case-insensitive, with default ports normalized).
+For other browser origins, set `--ws-allowed-origins` to a comma-separated list such as
+`https://dashboard.example,https://tools.example:8443`. All three installers pass through
+`DZ_WS_ALLOWED_ORIGINS`. The default list is empty. Supply only the scheme and authority.
+A path, query, fragment, userinfo, duplicate `Origin` or `Origin: null` receives HTTP 403.
 
 The metrics endpoint is active when its key config value is non-empty. The WebSocket sink and the
 query API both ship a non-empty default bind (so each is *configured* unless you clear it), but the
@@ -381,7 +385,8 @@ up front.
 **Loopback (`127.0.0.1:9099`) by default, and that default is load-bearing.** The container runs host
 networking, so a wildcard bind here would be genuinely reachable off the host — and this surface has
 **no authentication and no TLS**, same as the rest of the service surface. Terminate at a reverse
-proxy if it must be exposed beyond a trusted network.
+proxy if it must be exposed beyond a trusted network. Configure the proxy to send a loopback
+`Host` header to this listener.
 
 Activation mirrors the WebSocket sink exactly: *configured* by a non-empty `--api-bind`
 (`--api-bind ""` disables it outright), *activated* by the subscription reconciler only once this
@@ -496,5 +501,8 @@ subscribed group codes and their multicast IPs, the probed devices' codes and IP
 configured bind, the feed-registry URL). A non-loopback bind exposes it to anyone who can reach the port.
 
 On loopback binds, admin and the query API require `Host` to name `127.0.0.1`, `[::1]`, or
-`localhost` with the bound port. The query API also accepts `host.docker.internal` with that port.
-Other or missing hosts receive HTTP 403. Metrics accepts service hostnames on every bind.
+`localhost`. The query API also accepts `host.docker.internal` for Docker Desktop.
+The port is optional and may differ from the listener port, as with SSH local forwarding.
+Caddy forwards the client's `Host` by default. In front of a loopback `/v1` or `/admin`,
+set `header_up Host localhost` in the `reverse_proxy` block so the upstream receives
+`Host: localhost`. A forwarded public hostname receives `403 Forbidden`. Metrics accepts service hostnames on every bind.

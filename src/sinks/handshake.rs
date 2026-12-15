@@ -1,7 +1,7 @@
-use std::{sync::LazyLock, time::Duration};
+use std::{sync::OnceLock, time::Duration};
 
 use anyhow::{Context, Result};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{
     tungstenite::{
         handshake::server::{Callback, ErrorResponse, NoCallback, Request},
@@ -11,14 +11,25 @@ use tokio_tungstenite::{
     WebSocketStream,
 };
 
+// Bound how long a stalled upgrade can occupy a client slot.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+// Cap inbound frames and messages to bound memory while allowing large outbound books.
 pub(super) const MAX_FRAME: usize = 64 * 1024;
 
-static ALLOWED_ORIGINS: LazyLock<Vec<String>> = LazyLock::new(|| {
-    parse_allowed_origins(&std::env::var("DZ_WS_ALLOWED_ORIGINS").unwrap_or_default())
-});
+static ALLOWED_ORIGINS: OnceLock<Vec<reqwest::Url>> = OnceLock::new();
 
-fn parse_allowed_origins(raw: &str) -> Vec<String> {
+/// Configure additional origins before starting any WebSocket sinks. Only the first call takes effect.
+pub fn init_allowed_origins(raw: &str) {
+    ALLOWED_ORIGINS.get_or_init(|| parse_allowed_origins(raw));
+}
+
+pub(super) fn listener_is_loopback(listener: &TcpListener) -> bool {
+    listener
+        .local_addr()
+        .map_or(true, |addr| addr.ip().is_loopback())
+}
+
+fn parse_allowed_origins(raw: &str) -> Vec<reqwest::Url> {
     let mut allowed = Vec::new();
     for (index, entry) in raw.split(',').map(str::trim).enumerate() {
         if entry.is_empty() {
@@ -28,14 +39,14 @@ fn parse_allowed_origins(raw: &str) -> Vec<String> {
             Some(origin) => allowed.push(origin),
             None => tracing::warn!(
                 entry = index + 1,
-                "ignoring invalid DZ_WS_ALLOWED_ORIGINS entry"
+                "ignoring invalid DZ_WS_ALLOWED_ORIGINS entry (expected an HTTP or HTTPS origin)"
             ),
         }
     }
     allowed
 }
 
-fn normalized_origin(value: &str) -> Option<String> {
+fn normalized_origin(value: &str) -> Option<reqwest::Url> {
     let url = reqwest::Url::parse(value).ok()?;
     let default_port = match url.scheme() {
         "http" => ":80",
@@ -44,25 +55,42 @@ fn normalized_origin(value: &str) -> Option<String> {
     };
     let origin = url.origin().ascii_serialization();
     let value = value.strip_suffix(default_port).unwrap_or(value);
-    value.eq_ignore_ascii_case(&origin).then_some(origin)
+    value.eq_ignore_ascii_case(&origin).then_some(url)
 }
 
-fn origin_allowed(request: &Request, allowed: &[String]) -> bool {
+fn origin_allowed(request: &Request, allowed: &[reqwest::Url], listener_is_loopback: bool) -> bool {
     let mut origins = request.headers().get_all("origin").iter();
     let Some(value) = origins.next() else {
+        // Native non-browser clients can omit Origin.
         return true;
     };
-    origins.next().is_none()
-        && !allowed.is_empty()
-        && value
-            .to_str()
-            .ok()
-            .and_then(normalized_origin)
-            .is_some_and(|origin| allowed.contains(&origin))
+    if origins.next().is_some() {
+        return false;
+    }
+    let Some(origin) = value.to_str().ok().and_then(normalized_origin) else {
+        return false;
+    };
+    if matches!(origin.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        || allowed.contains(&origin)
+    {
+        return true;
+    }
+    if listener_is_loopback {
+        return false;
+    }
+    let mut hosts = request.headers().get_all("host").iter();
+    let Some(host) = hosts.next().and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    hosts.next().is_none()
+        && normalized_origin(&format!("{}://{host}", origin.scheme())).as_ref() == Some(&origin)
 }
 
-pub(super) async fn accept(stream: TcpStream) -> Result<WebSocketStream<TcpStream>> {
-    accept_with_route(stream, MAX_FRAME, NoCallback).await
+pub(super) async fn accept(
+    stream: TcpStream,
+    listener_is_loopback: bool,
+) -> Result<WebSocketStream<TcpStream>> {
+    accept_with_route(stream, listener_is_loopback, MAX_FRAME, NoCallback).await
 }
 
 #[allow(
@@ -71,6 +99,7 @@ pub(super) async fn accept(stream: TcpStream) -> Result<WebSocketStream<TcpStrea
 )]
 pub(super) async fn accept_with_route(
     stream: TcpStream,
+    listener_is_loopback: bool,
     max_frame: usize,
     route: impl Callback + Unpin,
 ) -> Result<WebSocketStream<TcpStream>> {
@@ -82,7 +111,12 @@ pub(super) async fn accept_with_route(
         tokio_tungstenite::accept_hdr_async_with_config(
             stream,
             |request: &Request, response| {
-                if !origin_allowed(request, &ALLOWED_ORIGINS) {
+                let allowed = ALLOWED_ORIGINS.get_or_init(|| {
+                    parse_allowed_origins(
+                        &std::env::var("DZ_WS_ALLOWED_ORIGINS").unwrap_or_default(),
+                    )
+                });
+                if !origin_allowed(request, allowed, listener_is_loopback) {
                     let mut refusal = ErrorResponse::new(None);
                     *refusal.status_mut() = StatusCode::FORBIDDEN;
                     return Err(refusal);
@@ -116,23 +150,80 @@ pub(super) mod tests {
 
     #[test]
     fn allowed_origins_keep_only_valid_normalized_entries() {
-        assert_eq!(
-            parse_allowed_origins(" , HTTP://one.example:80 ,https://two.example:443, https://x/, x, null,, https://three.example:444 "),
-            ["http://one.example", "https://two.example", "https://three.example:444"]
+        let allowed = parse_allowed_origins(
+            " , HTTP://one.example:80 ,https://two.example:443, https://x/, x, null,, https://three.example:444 ",
         );
+        let origins: Vec<_> = allowed
+            .iter()
+            .map(|url| url.origin().ascii_serialization())
+            .collect();
+        assert_eq!(
+            origins,
+            [
+                "http://one.example",
+                "https://two.example",
+                "https://three.example:444"
+            ]
+        );
+    }
+
+    #[test]
+    fn same_authority_requires_a_non_loopback_bind() {
+        let mut request = Request::default();
+        request
+            .headers_mut()
+            .insert("origin", "https://feed.example".parse().unwrap());
+        assert!(!origin_allowed(&request, &[], false));
+        request
+            .headers_mut()
+            .append("host", "feed.example".parse().unwrap());
+        request
+            .headers_mut()
+            .append("host", "feed.example".parse().unwrap());
+        assert!(!origin_allowed(&request, &[], false));
+        for (origin, host, expected) in [
+            ("https://feed.example", "FEED.example:443", true),
+            ("http://feed.example:80", "feed.example", true),
+            ("https://feed.example:8000", "feed.example:8000", true),
+            ("https://feed.example:8000", "feed.example", false),
+            ("https://feed.example", "feed.example:80", false),
+            ("https://feed.example", "foreign.example", false),
+            ("https://feed.example", "feed.example/", false),
+        ] {
+            request
+                .headers_mut()
+                .insert("origin", origin.parse().unwrap());
+            request.headers_mut().insert("host", host.parse().unwrap());
+            assert_eq!(
+                origin_allowed(&request, &[], false),
+                expected,
+                "{origin} {host}"
+            );
+            assert!(!origin_allowed(&request, &[], true));
+        }
+        for origin in [
+            "http://localhost:9999",
+            "http://127.0.0.1:8081",
+            "http://[::1]:8082",
+        ] {
+            request
+                .headers_mut()
+                .insert("origin", origin.parse().unwrap());
+            assert!(origin_allowed(&request, &[], true));
+        }
     }
 
     #[test]
     fn origin_must_match_one_complete_allowed_origin() {
         let allowed = [normalized_origin("HTTPS://Dashboard.example:443").unwrap()];
         let mut request = Request::default();
-        assert!(origin_allowed(&request, &[]));
+        assert!(origin_allowed(&request, &[], true));
         for value in ["https://dashboard.example", "https://DASHBOARD.example:443"] {
             request
                 .headers_mut()
                 .insert("origin", value.parse().unwrap());
-            assert!(origin_allowed(&request, &allowed));
-            assert!(!origin_allowed(&request, &[]));
+            assert!(origin_allowed(&request, &allowed, true));
+            assert!(!origin_allowed(&request, &[], true));
         }
         for value in [
             "null",
@@ -148,14 +239,14 @@ pub(super) mod tests {
             request
                 .headers_mut()
                 .insert("origin", value.parse().unwrap());
-            assert!(!origin_allowed(&request, &allowed), "{value}");
+            assert!(!origin_allowed(&request, &allowed, true), "{value}");
         }
         request
             .headers_mut()
-            .insert("origin", allowed[0].parse().unwrap());
+            .insert("origin", "https://dashboard.example".parse().unwrap());
         request
             .headers_mut()
-            .append("origin", allowed[0].parse().unwrap());
-        assert!(!origin_allowed(&request, &allowed));
+            .append("origin", "https://dashboard.example".parse().unwrap());
+        assert!(!origin_allowed(&request, &allowed, true));
     }
 }

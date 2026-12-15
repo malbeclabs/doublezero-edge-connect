@@ -108,6 +108,10 @@ struct Args {
     #[arg(long, env = "WS_BIND", default_value = "127.0.0.1:8081")]
     ws_bind: String,
 
+    /// Comma-separated HTTP or HTTPS origins allowed on all WebSocket sinks.
+    #[arg(long, env = "DZ_WS_ALLOWED_ORIGINS", default_value = "")]
+    ws_allowed_origins: String,
+
     /// Server heartbeat (WS Ping) interval in seconds.
     #[arg(long, env = "WS_HEARTBEAT_SECS", default_value_t = 20)]
     ws_heartbeat_secs: u64,
@@ -864,7 +868,12 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let args = Args::parse();
+    let mut args = Args::parse();
+    sinks::handshake::init_allowed_origins(&args.ws_allowed_origins);
+    // Invalid origin entries can contain credentials. Keep the raw list out of startup logs.
+    if !args.ws_allowed_origins.is_empty() {
+        args.ws_allowed_origins = "<redacted>".into();
+    }
     info!(?args, "starting doublezero-edge-connect");
 
     // The profile check reads only the parsed arguments, and runs before the registry loads (a URL

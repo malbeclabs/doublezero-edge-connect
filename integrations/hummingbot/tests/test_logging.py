@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import hummingbot
 
 from dz_hummingbot import _redacted_url, data_source
@@ -53,10 +54,10 @@ class RedactedUrlTest(unittest.IsolatedAsyncioTestCase):
     url = "wss://unique-user:unique-password@feed.example/private-path?token=secret#frag-value"
 
     def setUp(self):
-        factory = AsyncMock()
-        self.ws = factory.get_ws_assistant.return_value
+        self.factory = AsyncMock()
+        self.ws = self.factory.get_ws_assistant.return_value
         self.ws.disconnect.side_effect = asyncio.CancelledError()
-        self.client = EdgeConnectClient(self.url, factory)
+        self.client = EdgeConnectClient(self.url, self.factory)
 
     def assert_redacted(self, logs):
         warnings = "\n".join(logs.output)
@@ -93,9 +94,26 @@ class RedactedUrlTest(unittest.IsolatedAsyncioTestCase):
                 self.assert_redacted(logs)
                 self.assertEqual(self.ws.connect.call_args.kwargs["ws_url"], self.url)
 
+    async def test_failed_connection_scrubs_normalized_urls_in_tracebacks(self):
+        for configured, reported in [
+            (self.url, self.url.split("#")[0]),
+            (self.url.replace("feed.example", "FEED.example:443"), self.url.split("#")[0]),
+        ]:
+            with self.subTest(configured=configured):
+                client = EdgeConnectClient(configured, self.factory)
+                self.ws.connect.side_effect = ValueError(f"Could not open {reported!r}")
+                with self.assertLogs("hummingbot.connector.dz_hummingbot.client", "WARNING") as logs:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await client.run(AsyncMock(), None, None)
+                self.assertIn("ValueError: Could not open 'wss://feed.example'", logs.output[0])
+                self.assert_redacted(logs)
+
     async def test_on_message_error_logs_the_failing_frame(self):
         def handle_message(message):
-            raise KeyError(self.url)
+            try:
+                raise ValueError(self.url)
+            except ValueError as error:
+                raise KeyError("BTC") from error
 
         self.ws.iter_messages = MagicMock()
         self.ws.iter_messages.return_value.__aiter__.return_value = [MagicMock(data={})]
@@ -105,7 +123,32 @@ class RedactedUrlTest(unittest.IsolatedAsyncioTestCase):
         warning = logs.records[0].getMessage()
         self.assertTrue(warning.startswith("edge-connect at wss://feed.example: KeyError\n"))
         self.assertIn("in handle_message", warning)
+        self.assertIn("KeyError: 'BTC'", warning)
+        self.assertIn("ValueError: wss://feed.example", warning)
         self.assert_redacted(logs)
+
+    async def test_transport_errors_keep_status_and_os_details_for_run_and_send(self):
+        refused = OSError(61, f"Connection refused at {self.url}")
+        for error, expected in [
+            (aiohttp.WSServerHandshakeError(None, (), status=403, message=self.url), "HTTP 403"),
+            (aiohttp.ClientConnectorError(MagicMock(), refused), "errno 61: Connection refused at wss://feed.example"),
+            (refused, "errno 61: Connection refused at wss://feed.example"),
+        ]:
+            with self.subTest(error=type(error).__name__):
+                self.ws.connect.side_effect = error
+                with self.assertLogs("hummingbot.connector.dz_hummingbot.client", "WARNING") as logs:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await self.client.run(AsyncMock(), None, None)
+                self.assertIn(expected, logs.records[0].getMessage())
+                self.assert_redacted(logs)
+
+                self.client._ws = self.ws
+                self.ws.send.side_effect = error
+                with self.assertLogs("hummingbot.connector.dz_hummingbot.client", "WARNING") as logs:
+                    await self.client.send("subscribe", {})
+                self.assertIn(expected, logs.records[0].getMessage())
+                self.assert_redacted(logs)
+                self.client._ws = None
 
     async def test_send_error_logs_the_origin_and_exception_type(self):
         self.client._ws = self.ws

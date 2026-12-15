@@ -35,7 +35,7 @@
 pub mod admin;
 pub mod api;
 pub mod binance;
-mod handshake;
+pub mod handshake;
 pub mod http;
 pub mod hyperliquid;
 pub mod kalshi;

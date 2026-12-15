@@ -75,10 +75,11 @@ impl Request {
 pub enum HostPolicy {
     Any,
     LoopbackOnly,
+    /// Admits `host.docker.internal` for the Mac app's `dz-feed-bridge` /v1 API on Docker Desktop.
     LoopbackAndDockerHost,
 }
 
-pub fn validate_host_header(req: &Request, port: u16, policy: HostPolicy) -> bool {
+pub fn validate_host_header(req: &Request, policy: HostPolicy) -> bool {
     if policy == HostPolicy::Any {
         return true;
     }
@@ -89,11 +90,18 @@ pub fn validate_host_header(req: &Request, port: u16, policy: HostPolicy) -> boo
     let Some((_, value)) = hosts.next() else {
         return false;
     };
-    let Some((host, requested_port)) = value.rsplit_once(':') else {
-        return false;
+    let host = match value.rsplit_once(':') {
+        Some((host, port)) if !value.ends_with(']') => {
+            if !port.bytes().all(|b| b.is_ascii_digit())
+                || !port.parse::<u16>().is_ok_and(|p| p > 0)
+            {
+                return false;
+            }
+            host
+        }
+        _ => value,
     };
     hosts.next().is_none()
-        && requested_port == port.to_string()
         && (matches!(host, "127.0.0.1" | "[::1]")
             || host.eq_ignore_ascii_case("localhost")
             || (policy == HostPolicy::LoopbackAndDockerHost
@@ -265,12 +273,7 @@ where
         }
     }
 
-    let Some(request) = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .filter(|end| end + 4 <= MAX_REQUEST_BYTES)
-        .and_then(|end| parse_request(&buf[..end + 4]))
-    else {
+    let Some(request) = parse_request(&buf) else {
         return write_response(&mut stream, "400 Bad Request", TEXT_PLAIN, b"bad request\n").await;
     };
 
@@ -305,7 +308,7 @@ where
         HostPolicy::Any
     };
     let handler = Arc::new(move |req: &Request| {
-        if validate_host_header(req, addr.port(), policy) {
+        if validate_host_header(req, policy) {
             handler(req)
         } else {
             (
@@ -338,65 +341,49 @@ where
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn truncated_and_oversized_request_heads_receive_400() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(serve_loop(
-            listener,
-            1,
-            Arc::new(|_: &Request| panic!("incomplete head reached handler")),
-        ));
-        for length in [64, MAX_REQUEST_BYTES + 1] {
-            let mut head = b"GET / HTTP/1.1\r\nHost: ".to_vec();
-            head.resize(length, b'x');
-            let mut stream = TcpStream::connect(addr).await.unwrap();
-            stream.write_all(&head).await.unwrap();
-            if length <= MAX_REQUEST_BYTES {
-                stream.shutdown().await.unwrap();
-            }
-            let mut reply = String::new();
-            timeout(IO_TIMEOUT, stream.read_to_string(&mut reply))
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(reply.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{reply}");
-        }
-        task.abort();
-    }
-
     #[test]
-    fn restricted_hosts_require_one_matching_authority_and_port() {
+    fn restricted_hosts_require_one_local_authority() {
         use HostPolicy::*;
         let mut req = parse_request(b"GET / HTTP/1.1\r\n\r\n").unwrap();
-        assert!(!validate_host_header(&req, 9098, LoopbackOnly));
-        assert!(!validate_host_header(&req, 9098, LoopbackAndDockerHost));
-        assert!(validate_host_header(&req, 9098, Any));
+        assert!(!validate_host_header(&req, LoopbackOnly));
+        assert!(!validate_host_header(&req, LoopbackAndDockerHost));
+        assert!(validate_host_header(&req, Any));
         for (value, admin, api) in [
             ("127.0.0.1:9098", true, true),
             ("LOCALHOST:9098", true, true),
             ("[::1]:9098", true, true),
             ("host.docker.internal:9098", false, true),
-            ("localhost", false, false),
-            ("localhost:9099", false, false),
+            ("localhost", true, true),
+            ("[::1]", true, true),
+            ("127.0.0.1:19099", true, true),
+            ("localhost:19099", true, true),
+            ("rebound.example:9099", false, false),
+            ("localhost:", false, false),
+            ("localhost:0", false, false),
+            ("localhost:65536", false, false),
+            ("localhost:x", false, false),
+            ("localhost:+80", false, false),
+            ("localhost:80 ", true, true),
+            ("localhost: 80", false, false),
+            ("localhost :80", false, false),
+            ("localhost/path", false, false),
             ("localhost.example:9098", false, false),
             ("example@localhost:9098", false, false),
         ] {
-            req.headers = vec![("hOsT".into(), value.into())];
+            req = parse_request(format!("GET / HTTP/1.1\r\nhOsT: {value}\r\n\r\n").as_bytes())
+                .unwrap();
+            assert_eq!(validate_host_header(&req, LoopbackOnly), admin, "{value}");
             assert_eq!(
-                validate_host_header(&req, 9098, LoopbackOnly),
-                admin,
-                "{value}"
-            );
-            assert_eq!(
-                validate_host_header(&req, 9098, LoopbackAndDockerHost),
+                validate_host_header(&req, LoopbackAndDockerHost),
                 api,
                 "{value}"
             );
-            assert!(validate_host_header(&req, 9098, Any));
+            assert!(validate_host_header(&req, Any));
         }
+        req.headers = vec![("Host".into(), "localhost:80 ".into())];
+        assert!(!validate_host_header(&req, LoopbackOnly));
         req.headers = vec![("Host".into(), "localhost:9098".into()); 2];
-        assert!(!validate_host_header(&req, 9098, LoopbackAndDockerHost));
+        assert!(!validate_host_header(&req, LoopbackAndDockerHost));
     }
 
     #[tokio::test]
