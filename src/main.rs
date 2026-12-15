@@ -869,11 +869,9 @@ async fn main() -> Result<()> {
         .init();
 
     let mut args = Args::parse();
-    sinks::handshake::init_allowed_origins(&args.ws_allowed_origins);
-    // Invalid origin entries can contain credentials. Keep the raw list out of startup logs.
-    if !args.ws_allowed_origins.is_empty() {
-        args.ws_allowed_origins = "<redacted>".into();
-    }
+    // Log only parsed origins so rejected entries (which may carry credentials) stay out of logs.
+    args.ws_allowed_origins =
+        sinks::handshake::init_allowed_origins(&args.ws_allowed_origins).join(",");
     info!(?args, "starting doublezero-edge-connect");
 
     // The profile check reads only the parsed arguments, and runs before the registry loads (a URL

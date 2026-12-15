@@ -18,9 +18,17 @@ pub(super) const MAX_FRAME: usize = 64 * 1024;
 
 static ALLOWED_ORIGINS: OnceLock<Vec<reqwest::Url>> = OnceLock::new();
 
-/// Configure additional origins before starting any WebSocket sinks. Only the first call takes effect.
-pub fn init_allowed_origins(raw: &str) {
-    ALLOWED_ORIGINS.get_or_init(|| parse_allowed_origins(raw));
+/// Configure additional origins before starting any WebSocket sinks and return the canonical
+/// origins loaded. Only the first call takes effect.
+pub fn init_allowed_origins(raw: &str) -> Vec<String> {
+    serialized_origins(ALLOWED_ORIGINS.get_or_init(|| parse_allowed_origins(raw)))
+}
+
+fn serialized_origins(origins: &[reqwest::Url]) -> Vec<String> {
+    origins
+        .iter()
+        .map(|url| url.origin().ascii_serialization())
+        .collect()
 }
 
 pub(super) fn listener_is_loopback(listener: &TcpListener) -> bool {
@@ -150,21 +158,44 @@ pub(super) mod tests {
 
     #[test]
     fn allowed_origins_keep_only_valid_normalized_entries() {
-        let allowed = parse_allowed_origins(
-            " , HTTP://one.example:80 ,https://two.example:443, https://x/, x, null,, https://three.example:444 ",
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Log::default();
+        let writer = log.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
         );
-        let origins: Vec<_> = allowed
-            .iter()
-            .map(|url| url.origin().ascii_serialization())
-            .collect();
+
+        let allowed = parse_allowed_origins(
+            " , HTTP://one.example:80 ,https://user:secret-pass@bad.example,https://two.example:443, https://x/, x, null,, https://three.example:444 ",
+        );
         assert_eq!(
-            origins,
+            serialized_origins(&allowed),
             [
                 "http://one.example",
                 "https://two.example",
                 "https://three.example:444"
             ]
         );
+        let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("entry=3"), "{output}");
+        assert!(!output.contains("secret-pass"), "{output}");
+        assert!(!output.contains("bad.example"), "{output}");
     }
 
     #[test]
