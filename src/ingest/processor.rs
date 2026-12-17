@@ -298,8 +298,7 @@ pub(crate) fn upsert_instrument(
         inst.instrument_id,
     );
     let mut map = crate::model::lock(instruments);
-    let previous = map.get(&key);
-    let symbol_verdict = match previous {
+    let symbol_verdict = match map.get(&key) {
         Some(prev) if prev.symbol == inst.symbol => prev.symbol_verdict,
         _ => {
             let v = crate::symbol::verdict(&inst.symbol);
@@ -309,7 +308,7 @@ pub(crate) fn upsert_instrument(
             v
         }
     };
-    if let Some(prev) = previous {
+    if let Some(prev) = map.get(&key) {
         if prev.price_exponent != inst.price_exponent || prev.qty_exponent != inst.qty_exponent {
             warn!(
                 venue = %inst.venue,
@@ -362,8 +361,12 @@ fn note_unservable_symbol(inst: &NormalizedInstrument, v: crate::symbol::SymbolV
     }
 }
 
-/// Remove a retired `(SourceKey, category, channel, instrument_id)` from the catalog
-/// so it no longer appears in connect-time replay or `/v1/products`.
+/// Remove one `(venue, category, channel, instrument_id)` entry from the shared snapshot,
+/// the inverse of [`upsert_instrument`], which only ever inserts. Anything that stops naming an
+/// identity (chiefly a Source ID change in `reveal_if_needed`'s `previous.is_some()` branch) must
+/// call this explicitly, or the stale entry sits in the connect-time replay snapshot for the life
+/// of the process. It describes a publisher that no longer carries this data, alongside the
+/// correct one, with nothing on the wire saying which is current.
 pub(crate) fn remove_instrument(
     instruments: &crate::model::InstrumentSnapshot,
     source: &SourceKey,
@@ -12761,7 +12764,7 @@ mod tests {
         assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 20);
 
         let board = ChannelBoard::new();
-        let mut mbo = MboProcessor::new(Default::default(), tape(false))
+        let mut mbo = MboProcessor::new(Arc::new(Mutex::new(HashMap::new())), tape(false))
             .with_channel_board(Some(board.clone()));
         mbo.on_datagram(
             &datagram(&[enc_instrument_def(0, "INST-0", 1)]),
@@ -12815,7 +12818,7 @@ mod tests {
         assert_eq!(cell(&board, 0, PUB_A).live_at_ns, 30);
 
         let board = ChannelBoard::new();
-        let mut mbo = MboProcessor::new(Default::default(), tape(false))
+        let mut mbo = MboProcessor::new(Arc::new(Mutex::new(HashMap::new())), tape(false))
             .with_channel_board(Some(board.clone()));
         mbo.on_datagram(
             &datagram(&[enc_instrument_def(0, "INST-0", 1)]),
@@ -13053,7 +13056,7 @@ mod tests {
         assert!(v.list_complete);
 
         let board = ChannelBoard::new();
-        let mut mbo = MboProcessor::new(Default::default(), tape(false))
+        let mut mbo = MboProcessor::new(Arc::new(Mutex::new(HashMap::new())), tape(false))
             .with_channel_board(Some(board.clone()));
         mbo.on_datagram(
             &datagram(&[
@@ -13095,7 +13098,7 @@ mod tests {
         let (arbiter, _rx, instruments) = mbp_harness();
         let ctx = |role| board_ctx(&arbiter, &instruments, role, PUB_A, 1);
         let board = ChannelBoard::new();
-        let mut mbo = MboProcessor::new(Default::default(), tape(false))
+        let mut mbo = MboProcessor::new(Arc::new(Mutex::new(HashMap::new())), tape(false))
             .with_channel_board(Some(board.clone()));
         mbo.on_datagram(
             &datagram(&[
@@ -13252,7 +13255,7 @@ mod tests {
         let (arbiter, _rx, instruments) = mbp_harness();
         let ctx = |role| board_ctx(&arbiter, &instruments, role, PUB_A, 1);
         let board = ChannelBoard::new();
-        let mut mbo = MboProcessor::new(Default::default(), tape(false))
+        let mut mbo = MboProcessor::new(Arc::new(Mutex::new(HashMap::new())), tape(false))
             .with_channel_board(Some(board.clone()));
         mbo.on_datagram(
             &datagram(&[

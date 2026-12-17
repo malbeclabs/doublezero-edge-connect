@@ -680,6 +680,7 @@ pub type InstrumentSnapshot = Arc<Mutex<InstrumentCatalog>>;
 
 type InstrumentKey = (SourceKey, Arc<str>, u8, u32);
 
+/// Exposes `Deref` without `DerefMut` so every change bumps `revision` and `/v1/products` cannot silently serve stale rows.
 #[derive(Default)]
 pub struct InstrumentCatalog {
     entries: HashMap<InstrumentKey, NormalizedInstrument>,

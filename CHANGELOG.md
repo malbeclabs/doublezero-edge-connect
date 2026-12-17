@@ -62,8 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocked every unrelated pull request until now.
 
 ### Fixed
-- Paginated `/v1/products` requests reuse a sorted catalog snapshot until instrument definitions
-  change, avoiding a full catalog copy and sort on each page (#272).
+- **Paging `/v1/products` no longer stalls WebSocket delivery.** Each page copied and sorted the full instrument catalog and allocated strings to count ambiguous symbols, blocking subscribers on large catalogs. The API now reuses a revision-keyed sorted snapshot until instrument definitions change (#272).
 - **The market-data API judges each channel by what its publishers currently list.** It judged every definition it had ever received, so a stale or forged entry could hold a market-by-price channel cold or make a real symbol answer `409` until restart, and a channel could read warm on a dead publisher's state or a zero-instrument manifest. Now only a channel's live publishers count, or the most recently live one when none is, and a zero-instrument manifest completes a channel only where the registry lists it for a per-channel row or a sibling channel lists something. An instrument not yet listed answers `not-warm`; one the current lists leave out answers a new uncached `404`, `not-listed`.
 - **Log lines escape venue-supplied symbols.** A symbol holding a line break or control character could split or garble a warning.
 - **The image builds again.** Since the `market_data_load` test target was declared in

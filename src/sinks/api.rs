@@ -2,8 +2,8 @@
 //! already-computed state every other part of the bridge maintains — the instrument catalog
 //! (`InstrumentSnapshot`), the MBO depth and MBP book replay maps (`DepthSnapshot`/`BookSnapshot`),
 //! the latest top-of-book quotes (`QuoteMap`, with `--quote-map`), `history::Store`'s rolling
-//! one-hour candles/prints, and `ingest::health::FeedHealth`'s per-venue liveness. It caches
-//! the sorted product catalog by revision and reads per-product status and book data live.
+//! one-hour candles/prints, and `ingest::health::FeedHealth`'s per-venue liveness. The API mutates
+//! none of this shared state. This module owns the derived `product_catalog` cache.
 //!
 //! Connection handling and response writing are the shared [`crate::sinks::http`] scaffolding (no
 //! HTTP framework dependency, matching every other hand-rolled sink in this crate); this module only
@@ -106,6 +106,9 @@ const GRANULARITIES: &[(&str, u64)] = &[
 
 type CatalogRows = Arc<[(NormalizedInstrument, bool)]>;
 
+/// Shared read-only state the query API answers from. The ingest pipeline and other owners
+/// mutate the shared handles, including `history::Store` through its ingest call. The API
+/// only reads through them. `product_catalog` is a derived cache owned by this module.
 struct ApiState {
     instruments: InstrumentSnapshot,
     product_catalog: Mutex<Option<(u64, CatalogRows)>>,
