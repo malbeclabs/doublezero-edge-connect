@@ -51,7 +51,7 @@ fn port_role(role: u8) -> PortRole {
 fn replay_mbo(recs: &[(IpAddr, u8, Vec<u8>)]) -> Vec<Value> {
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, TRADE_DEDUP_WINDOW)));
-    let instruments = Arc::new(Mutex::new(HashMap::new()));
+    let instruments = Default::default();
     let depth = Arc::new(Mutex::new(HashMap::new()));
     // Trades off, as the live MBO row is (`feeds::FEEDS`): its `OrderExecute` prints carry no venue
     // trade id, so they bypass the arbiter's dedup window — see `mbo_prints_carry_no_venue_trade_id`.
@@ -123,7 +123,7 @@ fn read_combined(path: &str) -> Vec<(IpAddr, u8, Vec<u8>)> {
 fn replay(recs: &[(IpAddr, u8, Vec<u8>)]) -> Vec<Value> {
     let (tx, mut rx) = broadcast::channel(1 << 16);
     let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, TRADE_DEDUP_WINDOW)));
-    let instruments = Arc::new(Mutex::new(HashMap::new()));
+    let instruments = Default::default();
     let mut p = TobProcessor::new(Arc::new(AtomicBool::new(true)));
     for (ip, role, datagram) in recs {
         let ctx = DatagramCtx {

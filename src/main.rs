@@ -976,7 +976,7 @@ async fn main() -> Result<()> {
     // The shared pre-broadcast arbiter: every ingest input (each multicast receiver and the WS
     // input) emits through this one instance, so cross-transport duplicates collapse on one
     // per-(venue, symbol) floor before fan-out. Output sinks subscribe to `tx` directly.
-    let instruments: model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+    let instruments: model::InstrumentSnapshot = Default::default();
     let depth: model::DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
     let books: model::BookSnapshot = Arc::new(Mutex::new(model::BookReplay::default()));
     // The latest top-of-book quote and trade per instrument (`--quote-map`). Only created when the

@@ -2,8 +2,8 @@
 //! already-computed state every other part of the bridge maintains — the instrument catalog
 //! (`InstrumentSnapshot`), the MBO depth and MBP book replay maps (`DepthSnapshot`/`BookSnapshot`),
 //! the latest top-of-book quotes (`QuoteMap`, with `--quote-map`), `history::Store`'s rolling
-//! one-hour candles/prints, and `ingest::health::FeedHealth`'s per-venue liveness. It reads all of
-//! it; it owns none of it and mutates nothing here.
+//! one-hour candles/prints, and `ingest::health::FeedHealth`'s per-venue liveness. It caches
+//! the sorted product catalog by revision and reads per-product status and book data live.
 //!
 //! Connection handling and response writing are the shared [`crate::sinks::http`] scaffolding (no
 //! HTTP framework dependency, matching every other hand-rolled sink in this crate); this module only
@@ -104,11 +104,11 @@ const GRANULARITIES: &[(&str, u64)] = &[
     ("ONE_DAY", 86_400),
 ];
 
-/// Shared read-only state the query API answers from. Every field is a handle already owned and
-/// mutated elsewhere (the ingest pipeline, `history::Store`'s ingest call) — this module only reads
-/// through them.
+type CatalogRows = Arc<[(NormalizedInstrument, bool)]>;
+
 struct ApiState {
     instruments: InstrumentSnapshot,
+    product_catalog: Mutex<Option<(u64, CatalogRows)>>,
     depth: DepthSnapshot,
     books: BookSnapshot,
     history: Arc<Mutex<history::Store>>,
@@ -153,6 +153,7 @@ pub async fn serve(
 ) -> Result<()> {
     let state = Arc::new(ApiState {
         instruments,
+        product_catalog: Default::default(),
         depth,
         books,
         history,
@@ -317,34 +318,36 @@ fn depth_is_ambiguous(state: &ApiState, source_id: u16, symbol: &Arc<str>) -> bo
 // GET /v1/products, GET /v1/products/{id}
 // ---------------------------------------------------------------------------------------------
 
-fn products_list(state: &ApiState, req: &Request) -> Response {
-    // Snapshot the catalog into an owned `Vec` and drop the lock immediately — `product_entry`
-    // (via `feed_kind_for`) takes the `books` then `depth` locks per instrument, and this map is
-    // also the one the ingest hot path's `upsert_instrument` writes on every refdata burst. Holding
-    // this guard across ~3 lock acquisitions per instrument (here, times a catalog that can run into
-    // the thousands) would contend against ingest for the whole response build; the same discipline
-    // `sinks/ws.rs::replay_scoped` documents (take-then-drop before any further work).
-    let mut instruments: Vec<NormalizedInstrument> = {
+fn product_catalog(state: &ApiState) -> CatalogRows {
+    // Serialize rebuilds without holding the ingest lock during sorting or rendering.
+    let mut cached = crate::model::lock(&state.product_catalog);
+    let (revision, mut instruments) = {
         let map = crate::model::lock(&state.instruments);
-        map.values().cloned().collect()
+        let revision = map.revision();
+        if let Some((cached_revision, rows)) = cached.as_ref() {
+            if *cached_revision == revision {
+                return Arc::clone(rows);
+            }
+        }
+        (revision, map.values().cloned().collect::<Vec<_>>())
     };
-    // The backing map is a `HashMap`, so its iteration order is unspecified and shuffles between
-    // calls. Sort deterministically by `(channel, instrument_id)` so every client benefits, not
-    // just one that happens to sort client-side.
-    instruments.sort_by_key(|i| (i.channel, i.instrument_id));
-    let mut counts: HashMap<(String, String), usize> = HashMap::new();
+    sort_catalog(&mut instruments);
+    let mut counts = HashMap::with_capacity(instruments.len());
     for i in &instruments {
         *counts
-            .entry((i.venue.to_string(), i.symbol.to_string()))
+            .entry((i.venue.as_ref(), i.symbol.as_ref()))
             .or_insert(0) += 1;
     }
+    let ambiguous: Vec<_> = instruments
+        .iter()
+        .map(|i| counts[&(i.venue.as_ref(), i.symbol.as_ref())] > 1)
+        .collect();
+    let rows: CatalogRows = instruments.into_iter().zip(ambiguous).collect();
+    *cached = Some((revision, Arc::clone(&rows)));
+    rows
+}
 
-    // `limit`/`cursor` page the catalog — the same shape the emulated tool's own paginated list
-    // endpoints use. Unset `limit` keeps today's behaviour (every product, one response, no
-    // `cursor` field): a page size is never imposed unless the caller asks for one. Pagination
-    // needs a stable order to walk — the catalog is a `HashMap` with no order of its own.
-    sort_catalog(&mut instruments);
-
+fn products_list(state: &ApiState, req: &Request) -> Response {
     let limit = match req.query("limit") {
         None => None,
         Some(s) => match s.parse::<usize>() {
@@ -360,8 +363,9 @@ fn products_list(state: &ApiState, req: &Request) -> Response {
         },
     };
 
+    let instruments = product_catalog(state);
     let total = instruments.len();
-    let page: &[NormalizedInstrument] = {
+    let page = {
         let start = offset.min(total);
         match limit {
             None => &instruments[start..],
@@ -379,14 +383,7 @@ fn products_list(state: &ApiState, req: &Request) -> Response {
 
     let products: Vec<Value> = page
         .iter()
-        .map(|i| {
-            let ambiguous = counts
-                .get(&(i.venue.to_string(), i.symbol.to_string()))
-                .copied()
-                .unwrap_or(1)
-                > 1;
-            product_entry(state, i, ambiguous)
-        })
+        .map(|(i, ambiguous)| product_entry(state, i, *ambiguous))
         .collect();
 
     let mut body = json!({ "products": products });
@@ -1655,7 +1652,7 @@ mod tests {
 
     fn empty_state() -> EmptyState {
         (
-            Arc::new(Mutex::new(HashMap::new())),
+            Default::default(),
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(Mutex::new(crate::model::BookReplay::default())),
             Arc::new(Mutex::new(Store::new())),
@@ -1923,6 +1920,115 @@ mod tests {
             paginated_ids, unpaginated_ids,
             "accumulating every page must equal the unpaginated response"
         );
+    }
+
+    #[test]
+    fn products_list_reuses_catalog_until_ingest_changes_it() {
+        use crate::{
+            ingest::processor::{remove_instrument, upsert_instrument},
+            model::{lock, SourceKey},
+        };
+
+        let (instruments, depth, books, history, health, filter, enabled) = empty_state();
+        let state = ApiState {
+            instruments,
+            product_catalog: Default::default(),
+            depth,
+            books,
+            history,
+            health,
+            filter,
+            enabled,
+            arbiter: test_arbiter(),
+            quote_map: None,
+        };
+        let get = |params: &[(&str, &str)]| {
+            let req = Request {
+                method: "GET".into(),
+                path: "/v1/products".into(),
+                params: params.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+                headers: Vec::new(),
+                content_length: 0,
+            };
+            let (status, _, body) = handle(&state, &req);
+            assert_eq!(status, "200 OK");
+            serde_json::from_slice::<Value>(&body).unwrap()
+        };
+        let cached = || lock(&state.product_catalog).as_ref().unwrap().clone();
+        let first = inst(3, "KALSHI", "AAA", 2, 41, -4, -2);
+        let mut last = inst(3, "KALSHI", "AAA", 3, 99, -4, -2);
+        let middle = inst(3, "KALSHI", "BBB", 2, 42, -4, -2);
+
+        for instrument in [&last, &first, &middle] {
+            upsert_instrument(&state.instruments, instrument);
+        }
+        let page1 = get(&[("limit", "2")]);
+        let (revision, rows) = cached();
+        assert_eq!(page1["products"][0]["product_id"], "KALSHI:AAA#2.41");
+        assert_eq!(page1["products"][1]["product_id"], "KALSHI:BBB");
+        assert_eq!(page1["cursor"], "2");
+
+        let page2 = get(&[("limit", "2"), ("cursor", "2")]);
+        assert_eq!(page2["products"][0]["product_id"], "KALSHI:AAA#3.99");
+        assert_eq!(page2["products"].as_array().unwrap().len(), 1);
+        assert!(page2.get("cursor").is_none());
+        assert!(Arc::ptr_eq(&rows, &cached().1));
+        assert_eq!(
+            get(&[])["products"],
+            json!([
+                page1["products"][0],
+                page1["products"][1],
+                page2["products"][0]
+            ])
+        );
+
+        upsert_instrument(&state.instruments, &last);
+        assert_eq!(lock(&state.instruments).revision(), revision);
+        assert_eq!(get(&[("limit", "2"), ("cursor", "2")]), page2);
+        assert!(Arc::ptr_eq(&rows, &cached().1));
+
+        let added = inst(3, "KALSHI", "CCC", 4, 100, -4, -2);
+        upsert_instrument(&state.instruments, &added);
+        assert_eq!(get(&[])["products"][3]["product_id"], "KALSHI:CCC");
+        let (insert_revision, inserted_rows) = cached();
+        assert!(insert_revision > revision);
+        assert!(!Arc::ptr_eq(&rows, &inserted_rows));
+
+        last.tick_size = 5;
+        upsert_instrument(&state.instruments, &last);
+        assert_eq!(get(&[])["products"][2]["tick_size"], 5);
+        let (update_revision, updated_rows) = cached();
+        assert!(update_revision > insert_revision);
+        assert!(!Arc::ptr_eq(&inserted_rows, &updated_rows));
+
+        let remove_last = || {
+            remove_instrument(
+                &state.instruments,
+                &SourceKey::of(&last),
+                &last.category,
+                last.channel,
+                last.instrument_id,
+            );
+        };
+        remove_last();
+        let remaining = get(&[]);
+        assert_eq!(remaining["products"].as_array().unwrap().len(), 3);
+        assert_eq!(remaining["products"][0]["product_id"], "KALSHI:AAA");
+        assert_eq!(remaining["products"][2]["product_id"], "KALSHI:CCC");
+        let (remove_revision, removed_rows) = cached();
+        assert!(remove_revision > update_revision);
+        assert!(!Arc::ptr_eq(&updated_rows, &removed_rows));
+
+        remove_last();
+        assert_eq!(lock(&state.instruments).revision(), remove_revision);
+        assert_eq!(get(&[]), remaining);
+        assert!(Arc::ptr_eq(&removed_rows, &cached().1));
+
+        lock(&state.instruments).retain(|_, instrument| instrument.channel != 2);
+        assert_eq!(get(&[]), json!({ "products": [&remaining["products"][2]] }));
+        let (purge_revision, purged_rows) = cached();
+        assert_eq!(purge_revision, remove_revision + 1);
+        assert!(!Arc::ptr_eq(&removed_rows, &purged_rows));
     }
 
     /// Two IDs under one label at the same identity sort the same whatever order the map yields them.
@@ -2745,6 +2851,7 @@ mod tests {
 
         let state = ApiState {
             instruments,
+            product_catalog: Default::default(),
             depth,
             books,
             history,
@@ -2824,6 +2931,7 @@ mod tests {
         );
         let state = ApiState {
             instruments,
+            product_catalog: Default::default(),
             depth,
             books,
             history,
@@ -2876,6 +2984,7 @@ mod tests {
         );
         let state = ApiState {
             instruments,
+            product_catalog: Default::default(),
             depth,
             books,
             history,
@@ -2927,6 +3036,7 @@ mod tests {
         );
         let state = ApiState {
             instruments,
+            product_catalog: Default::default(),
             depth,
             books,
             history,
@@ -2988,6 +3098,7 @@ mod tests {
         }
         let state = ApiState {
             instruments,
+            product_catalog: Default::default(),
             depth,
             books,
             history,
@@ -3088,6 +3199,7 @@ mod tests {
         }
         let state = ApiState {
             instruments,
+            product_catalog: Default::default(),
             depth,
             books,
             history,
@@ -4421,7 +4533,7 @@ mod tests {
     /// `an_ambiguous_product_id_lists_its_candidates` below). `resolve` only ever reads the map's
     /// *values*, so this is a faithful fixture regardless of the identity key's structure.
     fn colliding_snapshot() -> InstrumentSnapshot {
-        let mut map = HashMap::new();
+        let mut map = crate::model::InstrumentCatalog::default();
         map.insert(
             ("KALSHI".into(), "default".into(), 2u8, 41u32),
             inst(3, "KALSHI", "KXBTCPERP", 2, 41, -4, -2),
@@ -4490,6 +4602,7 @@ mod tests {
         let (instruments, depth, books, history, health, filter, enabled) = empty_state();
         let state = ApiState {
             instruments,
+            product_catalog: Default::default(),
             depth,
             books,
             history,
@@ -5152,6 +5265,7 @@ mod tests {
         let (instruments, depth, books, history, health, filter, enabled) = empty_state();
         let state = Arc::new(ApiState {
             instruments: instruments.clone(),
+            product_catalog: Default::default(),
             depth,
             books,
             history: history.clone(),
@@ -5251,6 +5365,7 @@ mod tests {
         }
         let state = ApiState {
             instruments,
+            product_catalog: Default::default(),
             depth,
             books,
             history,
@@ -5314,6 +5429,7 @@ mod tests {
         let (instruments, depth, books, history, health, filter, enabled) = empty_state();
         let state = ApiState {
             instruments,
+            product_catalog: Default::default(),
             depth,
             books,
             history,

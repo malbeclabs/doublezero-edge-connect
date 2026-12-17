@@ -369,10 +369,7 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        sync::{Arc, Mutex},
-    };
+    use std::sync::{Arc, Mutex};
 
     use tokio::sync::broadcast;
 
@@ -402,7 +399,7 @@ mod tests {
     use crate::{ingest::arbiter::Arbiter, model::NormalizedInstrument};
 
     fn instruments_with(symbol: &str) -> InstrumentSnapshot {
-        let map = Arc::new(Mutex::new(HashMap::new()));
+        let map: InstrumentSnapshot = Default::default();
         map.lock().unwrap().insert(
             (phoenix_venue().into(), PHOENIX_CATEGORY.into(), 0u8, 1u32),
             NormalizedInstrument {
@@ -503,7 +500,7 @@ mod tests {
     #[test]
     fn trade_without_instrument_dropped() {
         let (arbiter, mut rx) = arbiter_with_rx();
-        let instruments: InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        let instruments: InstrumentSnapshot = Default::default();
         let v = venue(&["SOL"]);
         v.handle_text(
             &trades_frame("SOL", "1", "bid", 1.0, 100.0, "1775578550"),

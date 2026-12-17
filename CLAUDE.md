@@ -48,8 +48,8 @@ defaults to `warn,doublezero_edge_connect=info` (our crate at `info`, deps quiet
 
 A WS-server task plus **one receiver task per publisher of each active feed** share a single
 `tokio::sync::broadcast` channel of `Arc<FeedMessage>` (the fan-out backbone — `Arc`-wrapped so a
-per-subscriber delivery is a refcount bump, not a deep clone of the message) and a `Mutex<HashMap>`
-instrument snapshot. `main.rs` selects the *candidate* feeds (`--feed`, or all of
+per-subscriber delivery is a refcount bump, not a deep clone of the message) and a mutex-protected
+`InstrumentCatalog`. `main.rs` selects the *candidate* feeds (`--feed`, or all of
 `ingest::feeds::FEEDS` by default), builds the shared `Arbiter` around the broadcast `Sender`, and
 hands everything to the **subscription reconciler** (`ingest::reconcile`), which is the single
 activation authority: it decides *which* of those feeds (plus the WS sink and the shred forwarder)

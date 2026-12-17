@@ -5,7 +5,6 @@
 mod common;
 
 use std::{
-    collections::HashMap,
     net::{IpAddr, Ipv4Addr},
     sync::{atomic::AtomicBool, Arc, Mutex},
     time::Duration,
@@ -221,7 +220,7 @@ async fn race_btc(empty_trades_replay: bool) {
     feeds::init_built_in();
     let (tx, _rx) = broadcast::channel(4096);
     let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, TRADE_DEDUP_WINDOW)));
-    let instruments: InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+    let instruments: InstrumentSnapshot = Default::default();
     let listener = api::bind("127.0.0.1:0").await.unwrap();
     let api = listener.local_addr().unwrap().to_string();
     tokio::spawn(api::serve(

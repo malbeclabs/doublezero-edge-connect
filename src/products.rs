@@ -290,7 +290,7 @@ mod tests {
     }
 
     fn snapshot(defs: Vec<NormalizedInstrument>) -> InstrumentSnapshot {
-        let mut map = std::collections::HashMap::new();
+        let mut map = crate::model::InstrumentCatalog::default();
         for d in defs {
             map.insert(
                 (
