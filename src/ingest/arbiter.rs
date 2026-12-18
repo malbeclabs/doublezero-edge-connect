@@ -5379,7 +5379,7 @@ mod tests {
         );
         let (tx, _rx) = broadcast::channel(64);
         let replay: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
-        let catalog: InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        let catalog: InstrumentSnapshot = Default::default();
         let mut a = Arbiter::new(tx, 8);
         a.set_depth_replay(replay.clone());
         a.set_instrument_catalog(catalog.clone());

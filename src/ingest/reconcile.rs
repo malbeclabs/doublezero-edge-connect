@@ -971,8 +971,6 @@ impl Reconciler {
             .iter()
             .any(|k| matches!(k, FeedKind::MarketByPrice | FeedKind::MarketByOrder));
 
-        // The catalog: a bare HashMap<(venue, category, channel, instrument_id), _>, keyed on this
-        // departing row's own universe — see the doc above.
         let category = category_arc(feed.category);
         if !keep_catalog_and_history {
             crate::model::lock(&self.cfg.instruments)

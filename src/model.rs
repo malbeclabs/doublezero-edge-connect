@@ -512,7 +512,7 @@ pub struct NormalizedBook {
 /// Carries the same `(channel, instrument_id)` identity pair as [`NormalizedBook`], so a consumer
 /// joins a book to its definition on the identity rather than on `symbol` — which collides across
 /// markets on venues with long tickers (see the `NormalizedBook` docs).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NormalizedInstrument {
     pub venue: Arc<str>,
     /// The upstream source this message came from — the registry name for `source_id`. Always equal to
@@ -676,8 +676,59 @@ impl FeedMessage {
 /// registry's default category), both write the same entry (last-writer-wins). Those feeds are
 /// expected to agree on precision; `upsert_instrument` in `processor.rs` warns if their exponents
 /// diverge.
-pub type InstrumentSnapshot =
-    Arc<Mutex<HashMap<(SourceKey, Arc<str>, u8, u32), NormalizedInstrument>>>;
+pub type InstrumentSnapshot = Arc<Mutex<InstrumentCatalog>>;
+
+type InstrumentKey = (SourceKey, Arc<str>, u8, u32);
+
+/// Exposes `Deref` without `DerefMut` so every change bumps `revision` and `/v1/products` cannot silently serve stale rows.
+#[derive(Default)]
+pub struct InstrumentCatalog {
+    entries: HashMap<InstrumentKey, NormalizedInstrument>,
+    revision: u64,
+}
+
+impl InstrumentCatalog {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn insert(&mut self, key: InstrumentKey, instrument: NormalizedInstrument) {
+        use std::collections::hash_map::Entry;
+
+        match self.entries.entry(key) {
+            Entry::Occupied(entry) if entry.get() == &instrument => return,
+            Entry::Occupied(mut entry) => {
+                entry.insert(instrument);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(instrument);
+            }
+        }
+        self.revision += 1;
+    }
+
+    pub fn remove(&mut self, key: &InstrumentKey) {
+        if self.entries.remove(key).is_some() {
+            self.revision += 1;
+        }
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&InstrumentKey, &NormalizedInstrument) -> bool) {
+        let before = self.entries.len();
+        self.entries.retain(|key, instrument| keep(key, instrument));
+        if self.entries.len() != before {
+            self.revision += 1;
+        }
+    }
+}
+
+impl std::ops::Deref for InstrumentCatalog {
+    type Target = HashMap<InstrumentKey, NormalizedInstrument>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
 
 /// Latest order-book `depth` snapshot per `(SourceKey, symbol)`, derived from the Market-by-Order feed
 /// and shared with the WebSocket server so it can replay the current book to a newly-connecting
@@ -1315,6 +1366,41 @@ pub fn now_mono_ns() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instrument_catalog_revision_tracks_removals() {
+        let mut catalog = InstrumentCatalog::default();
+        let mut instrument = NormalizedInstrument {
+            venue: "V".into(),
+            source_name: "V".into(),
+            source_id: 1,
+            symbol: "BTC".into(),
+            channel: 0,
+            instrument_id: 1,
+            category: "c".into(),
+            price_exponent: -2,
+            qty_exponent: -4,
+            tick_size: 0,
+            asset_class: 0,
+            symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
+        };
+        let key = SourceKey::of(&instrument);
+        for id in [1, 2] {
+            instrument.instrument_id = id;
+            catalog.insert((key.clone(), "c".into(), 0, id), instrument.clone());
+        }
+        let revision = catalog.revision();
+
+        catalog.remove(&(key, "c".into(), 0, 3));
+        assert_eq!(catalog.revision(), revision);
+        catalog.retain(|_, _| true);
+        assert_eq!(catalog.revision(), revision);
+        assert_eq!(catalog.len(), 2);
+
+        catalog.retain(|_, _| false);
+        assert_eq!(catalog.revision(), revision + 1);
+        assert!(catalog.is_empty());
+    }
 
     #[test]
     fn an_instrument_keeps_its_symbol_verdict_off_the_wire() {
