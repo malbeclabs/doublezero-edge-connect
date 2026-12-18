@@ -1,0 +1,111 @@
+name: qa.connect
+
+# Live end-to-end QA: run the CDN-published one-liner exactly as a user would and
+# assert the client installs and connects on testnet and mainnet (see
+# tests/qa/README.md). Unlike shell-tests.yml (hermetic bats), this needs a real
+# Linux/amd64 host with Docker + GRE + an onchain access pass, so it runs on a
+# self-hosted runner and is NEVER a PR check.
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: Which environment(s) to QA
+        type: choice
+        default: both
+        options: [both, testnet, mainnet-beta]
+      expect_feed:
+        description: Also assert the market-data product path (Tier 2 — only if the runner host is subscribed to a feed)
+        type: boolean
+        default: false
+      negative:
+        description: Run ONLY the Tier 0 negative self-test (unprovisioned secret must NOT connect) instead of the normal QA
+        type: boolean
+        default: false
+  # Enable the schedule ONLY once a dedicated runner + secrets exist. Keep it in a
+  # different window than the doublezero QA cron (0 14 * * 1-5) so the two never
+  # overlap on a shared host (see tests/qa/README.md "Isolation").
+  # schedule:
+  #   - cron: "0 9 * * 1-5"
+
+# Least-privilege: this workflow only reads the repo.
+permissions:
+  contents: read
+
+# Intra-repo mutex so two edge-connect QA runs never overlap. The host-level
+# `flock` in the harness is the cross-repo backstop.
+concurrency:
+  group: qa-connect
+  cancel-in-progress: false
+
+jobs:
+  qa:
+    # Runs as root next to a mainnet signing key, so only reviewed code may run.
+    # The ONLY control that protects the secrets is the `edge-connect-qa`
+    # environment: it must exist before this file reaches main, with required
+    # reviewers and a deployment-branch policy of `main` only, and the secrets must
+    # be environment secrets, never repository secrets. GitHub creates an
+    # environment a job names on first use, with no protection at all, so a missing
+    # environment fails open. Nothing in this file can make up for that: a run
+    # dispatched from a branch executes that branch's copy, which can edit anything
+    # here.
+    # The `if:` below is therefore not a security control. It only skips a run
+    # dispatched from another ref, which the branch policy would refuse anyway.
+    # There is no free-text input: the harness always runs the production one-liner
+    # (a preview origin is a manual run, see tests/qa/README.md).
+    if: github.ref == 'refs/heads/main'
+    environment: edge-connect-qa
+    # A runner dedicated to edge-connect QA — NOT one of the doublezero QA hosts —
+    # in a runner group restricted to this workflow on this repository, so no other
+    # workflow (a fork's pull request included) can schedule onto it. Register it
+    # `--ephemeral` with the `edge-connect-qa` label (see tests/qa/README.md).
+    runs-on: [self-hosted, linux, x64, edge-connect-qa]
+    # Job-level so the failure step's `if` can see it (a step's own env is not
+    # visible to its own `if`).
+    env:
+      SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: QA testnet
+        if: >-
+          !inputs.negative
+          && (github.event_name != 'workflow_dispatch'
+              || inputs.env == 'both' || inputs.env == 'testnet')
+        env:
+          DZ_SECRET: ${{ secrets.DZ_QA_TESTNET_SECRET }}
+          DZ_QA_CLIENT_IP: ${{ secrets.DZ_QA_CLIENT_IP }}
+          DZ_QA_EXPECT_FEED: ${{ inputs.expect_feed && '1' || '0' }}
+        run: |
+          bash tests/qa/connect_e2e.sh --env testnet
+
+      - name: QA mainnet-beta
+        if: >-
+          !inputs.negative
+          && (github.event_name != 'workflow_dispatch'
+              || inputs.env == 'both' || inputs.env == 'mainnet-beta')
+        env:
+          DZ_SECRET: ${{ secrets.DZ_QA_MAINNET_SECRET }}
+          DZ_QA_CLIENT_IP: ${{ secrets.DZ_QA_CLIENT_IP }}
+          DZ_QA_EXPECT_FEED: ${{ inputs.expect_feed && '1' || '0' }}
+        run: |
+          bash tests/qa/connect_e2e.sh --env mainnet-beta
+
+      # Tier 0 harness self-test: an unprovisioned secret must NOT connect. Guards
+      # against a false-green A2. Needs a secret whose IP has no access pass on
+      # testnet (DZ_QA_NOACCESS_SECRET). Runs only when explicitly requested.
+      - name: QA negative self-test
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.negative }}
+        env:
+          DZ_SECRET: ${{ secrets.DZ_QA_NOACCESS_SECRET }}
+          DZ_QA_NEGATIVE: "1"
+        run: |
+          bash tests/qa/connect_e2e.sh --env testnet
+
+      - name: Notify Slack on failure
+        if: ${{ failure() && env.SLACK_WEBHOOK != '' }}
+        run: |
+          curl -fsSL -X POST -H 'Content-type: application/json' \
+            --data "{\"text\":\":x: edge-connect connect QA failed on ${GITHUB_REF_NAME} — ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\"}" \
+            "$SLACK_WEBHOOK"
