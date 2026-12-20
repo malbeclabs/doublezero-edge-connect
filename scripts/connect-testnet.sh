@@ -8,7 +8,7 @@
 #
 # It checks for Docker (offering to install it), preps the host for GRE, loads the
 # access secret, runs the edge-connect bridge container
-# (ghcr.io/malbeclabs/doublezero-edge-connect:testnet), runs
+# (ghcr.io/malbeclabs/doublezero-edge-connect-testnet:latest), runs
 # `doublezero connect multicast`, and then serves normalized DZ Edge quotes over a
 # WebSocket (127.0.0.1:8081). The image bundles doublezerod + the doublezero CLI (it is built
 # on the thin client image), so this one container both joins the network and runs
@@ -22,7 +22,7 @@
 #   DZ_SECRET=<DZ_token|path> base64 keypair token (always prefixed with 'DZ_')
 #                             OR a path to a keypair file. If set, runs non-interactively.
 #   DZ_ENV=testnet|devnet|mainnet-beta   default: testnet
-#   DZ_IMAGE=ghcr.io/malbeclabs/doublezero-edge-connect:testnet
+#   DZ_IMAGE=ghcr.io/malbeclabs/doublezero-edge-connect-testnet:latest
 #   DZ_NAME=doublezero-edge-connect      container name
 #   DZ_FEEDS=<venue,venue>               optional: narrow ingested venues (default: all)
 #   DZ_ASSUME_YES=1                      skip confirmation prompts (e.g. Docker install)
@@ -62,7 +62,7 @@ set -euo pipefail
 # ----------------------------------------------------------------------------
 # config / defaults
 # ----------------------------------------------------------------------------
-DZ_IMAGE="${DZ_IMAGE:-ghcr.io/malbeclabs/doublezero-edge-connect:testnet}"
+DZ_IMAGE="${DZ_IMAGE:-ghcr.io/malbeclabs/doublezero-edge-connect-testnet:latest}"
 DZ_NAME="${DZ_NAME:-doublezero-edge-connect}"
 DZ_ENV="${DZ_ENV:-testnet}"
 DZ_SECRET="${DZ_SECRET:-}"
