@@ -32,8 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The image workflows build without a write token.** The Dockerfile ran in the job that pushed
   to GHCR with `packages: write`. A read-only job now builds each variant, and a separate job
   pushes it after checking the commit is on `main`. That change kept image names and tags, and only a
-  commit still at `main`'s head moves the moving tags. mainnet-beta publishing is paused for now
-  (`:mainnet-beta`, `:latest` and `:mainnet-beta-X.Y.Z` stay where they are).
+  commit still at `main`'s head moves the moving tags. The workflows no longer publish mainnet-beta:
+  `:mainnet-beta`, `:latest` and `:mainnet-beta-X.Y.Z` move only when pushed by hand.
 - **The installer publish masks its OIDC token and runs only from `main`.** `release.install-script.yml`
   masks the token it fetches for AWS, names the role session `edge-connect-<run id>` so CloudTrail ties
   each write to its run, and stops after 10 minutes. A dispatch from another branch or a tag is skipped
