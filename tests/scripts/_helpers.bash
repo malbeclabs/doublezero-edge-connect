@@ -49,6 +49,10 @@ case "$1" in
         if [ "${DZ_TEST_CONTAINER_DIES:-0}" = 1 ] && grep -q 'doublezero connect multicast' "$DOCKER_LOG"; then exit 0; fi
         echo "stubcontainerid"; exit 0 ;;
   exec) exec "$(dirname "$0")/dz-stub-exec" "$@" ;;
+  # `image inspect -f {{...RepoDigests...}}` prints $DZ_TEST_REPO_DIGESTS (one per line): the
+  # digests a pulled tag resolved to. Unset models a local build, which has none.
+  image) case "$*" in *RepoDigests*) [ -n "${DZ_TEST_REPO_DIGESTS:-}" ] && printf '%s\n' "$DZ_TEST_REPO_DIGESTS" ;; esac
+        exit 0 ;;
   *)    exit 0 ;;
 esac
 EOF

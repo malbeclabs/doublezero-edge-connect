@@ -8,7 +8,7 @@
 #
 # It checks for Docker (offering to install it), preps the host for GRE, loads the
 # access secret, runs the edge-connect bridge container
-# (ghcr.io/malbeclabs/doublezero-edge-connect:mainnet-beta), runs
+# (ghcr.io/malbeclabs/doublezero-edge-connect, pinned by digest), runs
 # `doublezero connect multicast`, and then serves normalized DZ Edge quotes over a
 # WebSocket (127.0.0.1:8081). The image bundles doublezerod + the doublezero CLI (it is built
 # on the thin client image), so this one container both joins the network and runs
@@ -22,7 +22,8 @@
 #   DZ_SECRET=<DZ_token|path> base64 keypair token (always prefixed with 'DZ_')
 #                             OR a path to a keypair file. If set, runs non-interactively.
 #   DZ_ENV=testnet|devnet|mainnet-beta   default: mainnet-beta
-#   DZ_IMAGE=ghcr.io/malbeclabs/doublezero-edge-connect:mainnet-beta
+#   DZ_IMAGE=<image ref>                 default: the mainnet-beta image, pinned by digest below.
+#                                        A tag here runs whatever it points at, unchecked.
 #   DZ_NAME=doublezero-edge-connect      container name
 #   DZ_FEEDS=<venue,venue>               optional: narrow ingested venues (default: all)
 #   DZ_ASSUME_YES=1                      skip confirmation prompts (e.g. Docker install) -- also
@@ -67,7 +68,12 @@ set -euo pipefail
 # ----------------------------------------------------------------------------
 # config / defaults
 # ----------------------------------------------------------------------------
-DZ_IMAGE="${DZ_IMAGE:-ghcr.io/malbeclabs/doublezero-edge-connect:mainnet-beta}"
+# The image is pinned by digest, which names exact bytes, so whoever can move the :mainnet-beta tag
+# cannot change what a new install runs. Only a change to this line can, and this script reaches
+# get.doublezero.xyz only from main. A mainnet-beta release updates it.
+# :mainnet-beta on 2026-12-20: revision de0ad6e, doublezero client 0.53.0-1, linux/amd64.
+DZ_IMAGE_PINNED="ghcr.io/malbeclabs/doublezero-edge-connect@sha256:72097355df8ca8a5fa3f346d5d0ddcd59b05ee7f3723c1b39270ce9555562ead"
+DZ_IMAGE="${DZ_IMAGE:-$DZ_IMAGE_PINNED}"
 DZ_NAME="${DZ_NAME:-doublezero-edge-connect}"
 DZ_ENV="${DZ_ENV:-mainnet-beta}"
 DZ_SECRET="${DZ_SECRET:-}"
@@ -713,13 +719,39 @@ esac
 # ----------------------------------------------------------------------------
 # 6. run the container (detached, long-lived: daemon + bridge)
 # ----------------------------------------------------------------------------
+# pin_image <ref>: the repo@sha256 reference to run <ref> by. That is <ref> itself if it names a
+# digest, else the digest its tag resolved to when pulled, else empty (a local build has none).
+pin_image() {
+  case "$1" in *@sha256:*) printf '%s' "$1"; return ;; esac
+  local repo="$1"
+  case "${1##*/}" in *:*) repo="${1%:*}" ;; esac
+  $SUDO docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$1" 2>/dev/null \
+    | awk -v p="$repo@sha256:" 'index($0, p) == 1 { print; exit }' || true
+}
+
+if [ "$DZ_IMAGE" != "$DZ_IMAGE_PINNED" ]; then
+  case "$DZ_IMAGE" in
+    *@sha256:*) warn "DZ_IMAGE overrides this installer's image: running $DZ_IMAGE." ;;
+    *) warn "DZ_IMAGE=$DZ_IMAGE is a tag, not a digest: this runs whatever it points at now, unchecked." ;;
+  esac
+fi
 info "Pulling $DZ_IMAGE ..."
 # A locally built image — testing a branch before it is published — has no registry to pull from,
-# so a failed pull is only fatal when there is also nothing local to run.
+# so a failed pull is only fatal when there is also nothing local to run. A digest pull is checked
+# against the digest by Docker, and a local image found by digest holds exactly those bytes.
 if ! $SUDO docker pull -q "$DZ_IMAGE" >/dev/null 2>&1; then
   $SUDO docker image inspect "$DZ_IMAGE" >/dev/null 2>&1 \
-    || die "Could not pull $DZ_IMAGE, and no local image by that name. Check the tag, or build it first: docker build -t $DZ_IMAGE ."
+    || die "Could not pull $DZ_IMAGE, and no local image by that name. To run a local build, tag it and set DZ_IMAGE to the tag: docker build -t edge-connect:dev . && DZ_IMAGE=edge-connect:dev"
   warn "Could not pull $DZ_IMAGE; using the local image of that name already present."
+fi
+# Run by digest, so the container names the exact image it runs (docker inspect shows it) and a
+# later move of the tag cannot change it.
+RUN_IMAGE="$(pin_image "$DZ_IMAGE")"
+if [ -z "$RUN_IMAGE" ]; then
+  RUN_IMAGE="$DZ_IMAGE"
+  warn "$DZ_IMAGE has no registry digest on this host (a local build?); running it by name."
+elif [ "$RUN_IMAGE" != "$DZ_IMAGE" ]; then
+  info "$DZ_IMAGE is $RUN_IMAGE"
 fi
 
 info "Starting edge-connect bridge (env=$DZ_ENV)..."
@@ -795,7 +827,7 @@ $SUDO docker run -d --name "$DZ_NAME" \
   -e DZ_ENV="$DZ_ENV" \
   "${env_args[@]}" \
   "${mount_args[@]}" \
-  "$DZ_IMAGE" >/dev/null
+  "$RUN_IMAGE" >/dev/null
 
 # wait for the daemon socket (the entrypoint logs "doublezerod ready" before the bridge starts)
 info "Waiting for the daemon..."

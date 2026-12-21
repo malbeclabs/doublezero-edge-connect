@@ -62,6 +62,9 @@ set -euo pipefail
 # ----------------------------------------------------------------------------
 # config / defaults
 # ----------------------------------------------------------------------------
+# A tag, unlike connect.sh's digest: CI republishes the testnet image on every merge to main and
+# whenever a new client lands, so a digest here would be stale within a day. The installer still
+# runs the image by the digest the tag resolved to at install time (see pin_image).
 DZ_IMAGE="${DZ_IMAGE:-ghcr.io/malbeclabs/doublezero-edge-connect-testnet:latest}"
 DZ_NAME="${DZ_NAME:-doublezero-edge-connect}"
 DZ_ENV="${DZ_ENV:-testnet}"
@@ -630,8 +633,27 @@ esac
 # ----------------------------------------------------------------------------
 # 6. run the container (detached, long-lived: daemon + bridge)
 # ----------------------------------------------------------------------------
+# pin_image <ref>: the repo@sha256 reference to run <ref> by. That is <ref> itself if it names a
+# digest, else the digest its tag resolved to when pulled, else empty (a local build has none).
+pin_image() {
+  case "$1" in *@sha256:*) printf '%s' "$1"; return ;; esac
+  local repo="$1"
+  case "${1##*/}" in *:*) repo="${1%:*}" ;; esac
+  $SUDO docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$1" 2>/dev/null \
+    | awk -v p="$repo@sha256:" 'index($0, p) == 1 { print; exit }' || true
+}
+
 info "Pulling $DZ_IMAGE ..."
 $SUDO docker pull -q "$DZ_IMAGE" >/dev/null
+# Run by digest, so the container names the exact image it runs (docker inspect shows it) and a
+# later move of the tag cannot change it.
+RUN_IMAGE="$(pin_image "$DZ_IMAGE")"
+if [ -z "$RUN_IMAGE" ]; then
+  RUN_IMAGE="$DZ_IMAGE"
+  warn "$DZ_IMAGE has no registry digest on this host (a local build?); running it by name."
+elif [ "$RUN_IMAGE" != "$DZ_IMAGE" ]; then
+  info "$DZ_IMAGE is $RUN_IMAGE"
+fi
 
 info "Starting edge-connect bridge (env=$DZ_ENV)..."
 $SUDO docker rm -f "$DZ_NAME" >/dev/null 2>&1 || true
@@ -700,7 +722,7 @@ $SUDO docker run -d --name "$DZ_NAME" \
   -e DZ_ENV="$DZ_ENV" \
   "${env_args[@]}" \
   "${mount_args[@]}" \
-  "$DZ_IMAGE" >/dev/null
+  "$RUN_IMAGE" >/dev/null
 
 # wait for the daemon socket (the entrypoint logs "doublezerod ready" before the bridge starts)
 info "Waiting for the daemon..."
