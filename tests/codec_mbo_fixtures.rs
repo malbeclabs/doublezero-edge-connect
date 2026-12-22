@@ -130,6 +130,7 @@ fn variant_name(m: &Message) -> &'static str {
         Message::OrderAdd(_) => "OrderAdd",
         Message::OrderCancel(_) => "OrderCancel",
         Message::OrderExecute(_) => "OrderExecute",
+        Message::OrderReduce(_) => "OrderReduce",
         Message::BatchBoundary(..) => "BatchBoundary",
         Message::InstrumentReset(_) => "InstrumentReset",
         Message::SnapshotBegin(_) => "SnapshotBegin",
