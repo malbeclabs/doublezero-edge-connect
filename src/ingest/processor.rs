@@ -1249,7 +1249,7 @@ pub struct MboProcessor {
     /// a subset of `books`' keys.
     emitted_symbol: HashMap<(IpAddr, u32), Arc<str>>,
     /// The wire Source ID revealed for `(publisher, instrument)` — absent until the FIRST
-    /// delta-carrying message (`OrderAdd`/`OrderCancel`/`OrderExecute`/`Trade` — the snapshot
+    /// delta-carrying message (`OrderAdd`/`OrderCancel`/`OrderExecute`/`OrderReduce`/`Trade` — the snapshot
     /// machinery carries no such field: `SnapshotBegin`/`SnapshotOrder`/`SnapshotEnd` have none)
     /// arrives for this key, frozen at that first value thereafter ("once known, it stays known").
     ///
@@ -1967,6 +1967,7 @@ impl DatagramProcessor for MboProcessor {
                     codec_mbo::Message::OrderAdd(o) => Some(o.instrument_id),
                     codec_mbo::Message::OrderCancel(o) => Some(o.instrument_id),
                     codec_mbo::Message::OrderExecute(o) => Some(o.instrument_id),
+                    codec_mbo::Message::OrderReduce(o) => Some(o.instrument_id),
                     codec_mbo::Message::Trade(t) => Some(t.instrument_id),
                     codec_mbo::Message::InstrumentReset(r) => Some(r.instrument_id),
                     _ => None,
@@ -2145,6 +2146,28 @@ impl DatagramProcessor for MboProcessor {
                         ts: o.ts,
                         kind: DeltaKind::Cancel {
                             order_id: o.order_id,
+                        },
+                    };
+                    self.apply_delta(o.instrument_id, op, ctx, &mut changed, &mut touched);
+                    self.on_reveal(
+                        ctx,
+                        o.instrument_id,
+                        o.source_id,
+                        &mut changed,
+                        &mut rebaselined,
+                        &mut cleared,
+                    );
+                }
+                codec_mbo::Message::OrderReduce(o) => {
+                    // A decrease with no trade: the book shrinks the order, and unlike an
+                    // execute there is no trade print.
+                    let op = DeltaOp {
+                        seq: o.per_instrument_seq,
+                        mktdata_seq: header.sequence,
+                        ts: o.ts,
+                        kind: DeltaKind::Reduce {
+                            order_id: o.order_id,
+                            new_qty_raw: o.new_qty_raw,
                         },
                     };
                     self.apply_delta(o.instrument_id, op, ctx, &mut changed, &mut touched);
@@ -4386,10 +4409,11 @@ mod tests {
             codec_mbo::{
                 tests::{
                     datagram, enc_end_of_session, enc_instrument_reset, enc_order_add,
-                    enc_order_cancel, enc_snapshot_begin, enc_snapshot_end, enc_snapshot_order,
+                    enc_order_cancel, enc_order_reduce, enc_snapshot_begin, enc_snapshot_end,
+                    enc_snapshot_order,
                 },
-                InstrumentReset, OrderAdd, OrderCancel, SnapshotBegin, SnapshotEnd, SnapshotOrder,
-                MSG_INSTRUMENT_DEFINITION, MSG_MANIFEST_SUMMARY, SIDE_ASK, SIDE_BID,
+                InstrumentReset, OrderAdd, OrderCancel, OrderReduce, SnapshotBegin, SnapshotEnd,
+                SnapshotOrder, MSG_INSTRUMENT_DEFINITION, MSG_MANIFEST_SUMMARY, SIDE_ASK, SIDE_BID,
             },
             codec_mbp::{self, tests as mbp_wire, SIDE_ASK as MBP_ASK, SIDE_BID as MBP_BID},
             codec_midpoint::{self, tests as midpoint_wire},
@@ -11875,6 +11899,65 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(BookAction::Delete, 4242, 0.0)]
         );
+    }
+
+    /// An `OrderReduce` (spec 3.6.0) shrinks the order in place: it is published as an `Update` to
+    /// the new size, the order keeps resting, and no trade goes out, since nothing traded. Before
+    /// the decoder knew 0x15 it skipped it, and the next delta read as a sequence gap.
+    #[test]
+    fn a_reduced_order_is_published_as_an_update_with_no_trade() {
+        let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
+        let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
+        let instruments = crate::model::InstrumentSnapshot::default();
+        let mut proc = synced_mbo_proc(&arbiter, &instruments);
+        proc.tape.store(true, std::sync::atomic::Ordering::Relaxed); // trades on, so "no trade" is a real check
+        let ctx = make_ctx(&arbiter, &instruments, PortRole::Mktdata);
+        proc.on_datagram(&datagram(&[add(1, 4242, 5_000)]), &ctx); // qty 5
+        let added = drain_books(&mut rx);
+        let full = added
+            .iter()
+            .flat_map(|b| b.changes.iter())
+            .rfind(|c| c.order_id == 4242)
+            .expect("the add publishes the order")
+            .size;
+        assert!(full > 0.0);
+        let reduce = |seq, new_qty_raw| {
+            datagram(&[enc_order_reduce(&OrderReduce {
+                instrument_id: 0,
+                source_id: 0,
+                reduce_flags: 0,
+                per_instrument_seq: seq,
+                order_id: 4242,
+                ts: 6_000,
+                new_qty_raw,
+            })])
+        };
+        proc.on_datagram(&reduce(2, 2), &ctx);
+        let msgs = drain_all(&mut rx);
+        assert!(
+            !msgs.iter().any(|m| matches!(m, FeedMessage::Trade(_))),
+            "a reduce is not a trade"
+        );
+        let books: Vec<_> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                FeedMessage::Book(b) => Some(b),
+                _ => None,
+            })
+            .collect();
+        let last = books.last().expect("a book message must be emitted");
+        assert_eq!(
+            last.changes
+                .iter()
+                .map(|c| (c.action, c.order_id, c.size))
+                .collect::<Vec<_>>(),
+            vec![(BookAction::Update, 4242, full * 2.0 / 5.0)]
+        );
+        // The reduce consumed seq 2: seq 3 applies in order, with no gap and no resync.
+        proc.on_datagram(&reduce(3, 1), &ctx);
+        let last = drain_books(&mut rx);
+        let last = last.last().expect("the second reduce applies");
+        assert_eq!(last.changes[0].size, full / 5.0);
     }
 
     /// A snapshot install re-baselines structurally: a `Clear` first, then every resting order, ids
