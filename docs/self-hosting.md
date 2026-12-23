@@ -60,7 +60,7 @@ matching `doublezero` base image:
 
 | Environment | Image | Moving tag |
 |---|---|---|
-| mainnet-beta | `ghcr.io/malbeclabs/doublezero-edge-connect` | `:mainnet-beta` (= `:latest`), paused |
+| mainnet-beta | `ghcr.io/malbeclabs/doublezero-edge-connect` | `:mainnet-beta` (= `:latest`), published by hand |
 | testnet | `ghcr.io/malbeclabs/doublezero-edge-connect-testnet` | `:latest` |
 | devnet (private) | `ghcr.io/malbeclabs/doublezero-edge-connect-devnet` | `:latest` |
 
@@ -74,8 +74,12 @@ host that pulls it, or pins a digest from it, should switch to
 `ghcr.io/malbeclabs/doublezero-edge-connect-testnet:latest`. Rerunning the `connect-testnet`
 installer does that.
 
-mainnet-beta image updates are paused: `:mainnet-beta` and `:latest` stay on the 2026-11-24
-image until image pushes use a main-only credential and the release model is settled.
+The image workflows do not publish mainnet-beta: until image pushes use a main-only credential and
+the release model is settled, `:mainnet-beta` and `:latest` move only when someone pushes them by
+hand. The `connect` installer does not follow them. It pulls and runs the digest committed in
+`scripts/connect.sh` (`DZ_IMAGE_PINNED`), so a mainnet-beta release is a reviewed change to that
+line, which the installer CDN picks up from `main`. Moving the tag alone changes nothing a new
+install runs. Hosts that pull the tag themselves get none of this, so pin those by digest too.
 
 If an image publish fails, re-run all jobs: the push job refuses an archive from an earlier attempt.
 

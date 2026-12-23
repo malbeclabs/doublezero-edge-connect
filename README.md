@@ -94,7 +94,7 @@ DZ_SECRET=DZ_… DZ_NAME=Custom-Container-Name curl -fsSL https://get.doublezero
 |-----|---------|---------|
 | `DZ_SECRET` | *(prompted)* | `DZ_`-prefixed base64 token **or** a path to a keypair file. If set, runs non-interactively. A token is injected into the container and never written to host disk; a file is bind-mounted read-only. |
 | `DZ_ENV` | per script | `mainnet-beta` \| `testnet` \| `devnet`. |
-| `DZ_IMAGE` | per script | Override the container image. |
+| `DZ_IMAGE` | per script | Override the container image. `connect` defaults to a digest committed in the script; `connect-testnet`/`connect-devnet` default to their `:latest` tag. A tag is pulled once and the container runs by the digest it resolved to, so a later move of the tag cannot change it, but nothing checks what the tag named at install time. |
 | `DZ_NAME` | `doublezero-edge-connect` | Container name. |
 | `DZ_FEEDS` | *(all)* | Comma-separated venues to narrow ingestion. Does **not** affect Solana shred forwarding. |
 | `DZ_PUBLISHER_PORTS` | *(all)* | Comma-separated publisher **base ports** (the market-data port of each block, e.g. `9201`) to narrow which mirrors of each selected feed are ingested. One receiver runs per publisher, so this caps ingest cost on a multi-publisher venue. Base ports are unique within a feed but not across feeds — pair with `DZ_FEEDS` to scope to one venue. |

@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old way. PROTOCOL.md records the same note beside the deprecation.
 
 ### Security
+- **The `connect` installer runs a pinned mainnet-beta image digest, not a moving tag.** The
+  installers pulled a GHCR tag with no digest or signature check, then ran it with host networking,
+  `NET_ADMIN` and the host's keypair. So anyone who could move `:mainnet-beta` chose what every new
+  install ran. `scripts/connect.sh` now carries the image digest (`DZ_IMAGE_PINNED`), and Docker
+  checks the pulled image against it. A mainnet-beta release now means changing that line on `main`.
+  `connect-testnet` and `connect-devnet` still default to `:latest`, which CI republishes on every
+  merge. All three installers now run the image by the digest it resolved to, and `docker inspect`
+  shows that digest. A `DZ_IMAGE` tag override still works, and `connect` warns that it is unchecked.
 - **WebSocket sinks validate origins and loopback HTTP listeners validate the host.**
   On upgrade, set `--ws-allowed-origins` or `DZ_WS_ALLOWED_ORIGINS` for external origins
   unless they match the host on a non-loopback bind. Configure reverse proxies in front of loopback
@@ -24,8 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The image workflows build without a write token.** The Dockerfile ran in the job that pushed
   to GHCR with `packages: write`. A read-only job now builds each variant, and a separate job
   pushes it after checking the commit is on `main`. That change kept image names and tags, and only a
-  commit still at `main`'s head moves the moving tags. mainnet-beta publishing is paused for now
-  (`:mainnet-beta`, `:latest` and `:mainnet-beta-X.Y.Z` stay where they are).
+  commit still at `main`'s head moves the moving tags. The workflows no longer publish mainnet-beta:
+  `:mainnet-beta`, `:latest` and `:mainnet-beta-X.Y.Z` move only when pushed by hand.
 - **The installer publish masks its OIDC token and runs only from `main`.** `release.install-script.yml`
   masks the token it fetches for AWS, names the role session `edge-connect-<run id>` so CloudTrail ties
   each write to its run, and stops after 10 minutes. A dispatch from another branch or a tag is skipped

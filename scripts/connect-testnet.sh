@@ -62,6 +62,9 @@ set -euo pipefail
 # ----------------------------------------------------------------------------
 # config / defaults
 # ----------------------------------------------------------------------------
+# A tag, unlike connect.sh's digest: CI republishes the testnet image on every merge to main and
+# whenever a new client lands, so a digest here would be stale within a day. The installer still
+# runs the image by the digest the tag resolved to at install time (see pull_pinned).
 DZ_IMAGE="${DZ_IMAGE:-ghcr.io/malbeclabs/doublezero-edge-connect-testnet:latest}"
 DZ_NAME="${DZ_NAME:-doublezero-edge-connect}"
 DZ_ENV="${DZ_ENV:-testnet}"
@@ -630,8 +633,31 @@ esac
 # ----------------------------------------------------------------------------
 # 6. run the container (detached, long-lived: daemon + bridge)
 # ----------------------------------------------------------------------------
+# pull_pinned <ref>: pull <ref> and set RUN_IMAGE to the reference to run it by: <ref> itself if
+# it names a digest, else its repository at the manifest digest this pull reported. Docker resolves
+# that digest itself, so it cannot be one left by an earlier pull. RUN_IMAGE stays empty when the
+# pull reports none. Returns the pull's status.
+pull_pinned() {
+  local out digest repo="$1"
+  RUN_IMAGE=
+  out="$($SUDO docker pull "$1")" || return
+  case "$1" in *@sha256:*) RUN_IMAGE="$1"; return 0 ;; esac
+  digest="$(printf '%s\n' "$out" | sed -n 's/^Digest: \(sha256:[0-9a-f]\{64\}\)$/\1/p' | tail -n 1)"
+  [ -n "$digest" ] || return 0
+  case "${1##*/}" in *:*) repo="${1%:*}" ;; esac
+  RUN_IMAGE="$repo@$digest"
+}
+
 info "Pulling $DZ_IMAGE ..."
-$SUDO docker pull -q "$DZ_IMAGE" >/dev/null
+# Run by digest, so the container names the exact image it runs (docker inspect shows it) and a
+# later move of the tag cannot change it.
+pull_pinned "$DZ_IMAGE" || die "Could not pull $DZ_IMAGE."
+if [ -z "$RUN_IMAGE" ]; then
+  RUN_IMAGE="$DZ_IMAGE"
+  warn "The pull of $DZ_IMAGE reported no digest; running it by name."
+elif [ "$RUN_IMAGE" != "$DZ_IMAGE" ]; then
+  info "$DZ_IMAGE is $RUN_IMAGE"
+fi
 
 info "Starting edge-connect bridge (env=$DZ_ENV)..."
 $SUDO docker rm -f "$DZ_NAME" >/dev/null 2>&1 || true
@@ -700,7 +726,7 @@ $SUDO docker run -d --name "$DZ_NAME" \
   -e DZ_ENV="$DZ_ENV" \
   "${env_args[@]}" \
   "${mount_args[@]}" \
-  "$DZ_IMAGE" >/dev/null
+  "$RUN_IMAGE" >/dev/null
 
 # wait for the daemon socket (the entrypoint logs "doublezerod ready" before the bridge starts)
 info "Waiting for the daemon..."

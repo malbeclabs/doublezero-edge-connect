@@ -49,6 +49,11 @@ case "$1" in
         if [ "${DZ_TEST_CONTAINER_DIES:-0}" = 1 ] && grep -q 'doublezero connect multicast' "$DOCKER_LOG"; then exit 0; fi
         echo "stubcontainerid"; exit 0 ;;
   exec) exec "$(dirname "$0")/dz-stub-exec" "$@" ;;
+  # `pull` reports $DZ_TEST_PULL_DIGEST as the manifest digest it fetched, the way Docker does,
+  # and fails when DZ_TEST_PULL_FAILS=1 (no registry: a local build, or no network).
+  pull) [ "${DZ_TEST_PULL_FAILS:-0}" = 1 ] && exit 1
+        [ -n "${DZ_TEST_PULL_DIGEST:-}" ] && echo "Digest: $DZ_TEST_PULL_DIGEST"
+        exit 0 ;;
   *)    exit 0 ;;
 esac
 EOF
