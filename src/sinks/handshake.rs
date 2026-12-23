@@ -113,6 +113,12 @@ pub(super) async fn accept_with_route(
     max_frame: usize,
     route: impl Callback + Unpin,
 ) -> Result<WebSocketStream<TcpStream>> {
+    // Send every frame at once. Without TCP_NODELAY, Linux holds a small write while an earlier one
+    // waits for its ACK, and the reader's delayed ACK can make that wait up to ~40 ms: a reader then
+    // gets burst messages late. A failure only warns, the connection still works.
+    if let Err(e) = stream.set_nodelay(true) {
+        tracing::warn!("could not enable TCP_NODELAY on a WebSocket connection: {e}");
+    }
     let limits = WebSocketConfig::default()
         .max_message_size(Some(max_frame))
         .max_frame_size(Some(max_frame));
@@ -156,6 +162,23 @@ pub(super) mod tests {
         assert!(
             matches!(error, Error::Http(response) if response.status() == StatusCode::FORBIDDEN)
         );
+    }
+
+    #[tokio::test]
+    async fn accepted_connections_send_without_delay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+                .await
+                .unwrap()
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+        // The accepted socket starts without it, so the check below proves the handshake set it.
+        assert!(!stream.nodelay().unwrap());
+        let ws = accept(stream, true).await.unwrap();
+        assert!(ws.get_ref().nodelay().unwrap());
+        drop(client.await.unwrap());
     }
 
     #[test]
