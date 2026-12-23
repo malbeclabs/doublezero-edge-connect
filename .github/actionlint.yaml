@@ -1,7 +1,9 @@
-# actionlint config. The workflows here only run on GitHub-hosted runners, so no
-# self-hosted runner labels need declaring.
+# actionlint config. Most workflows run on GitHub-hosted runners; qa.connect.yml runs the live
+# install-and-connect QA on a dedicated self-hosted runner, so its custom label is declared here
+# (built-in labels like self-hosted/linux/x64 are known to actionlint and need no declaration).
 self-hosted-runner:
-  labels: []
+  labels:
+    - edge-connect-qa
 
 # actionlint v1.7.12 is the newest release (March 2026) and predates GitHub's
 # `concurrency.queue` key (May 2026), so it rejects `queue: max` in
