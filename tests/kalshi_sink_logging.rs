@@ -2,7 +2,6 @@
 //! so the sink must never log one. Its own binary: the test installs a global subscriber.
 
 use std::{
-    collections::HashMap,
     io::Write,
     sync::{Arc, Mutex},
     time::Duration,
@@ -51,12 +50,7 @@ async fn signed_handshake_headers_are_never_logged() {
     let addr = listener.local_addr().unwrap();
     let (tx, _rx) = broadcast::channel::<Arc<FeedMessage>>(16);
     let books = Arc::new(Mutex::new(BookReplay::default()));
-    tokio::spawn(kalshi::serve(
-        listener,
-        tx,
-        books,
-        Arc::new(Mutex::new(HashMap::new())),
-    ));
+    tokio::spawn(kalshi::serve(listener, tx, books, Default::default()));
 
     for path in ["/trade-api/ws/v2", "/trade-api/ws/v2/margin"] {
         let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();

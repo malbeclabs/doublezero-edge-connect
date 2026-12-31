@@ -383,10 +383,7 @@ fn emit_trade(t: TradeData, arbiter: &SharedArbiter, instruments: &InstrumentSna
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        sync::{Arc, Mutex},
-    };
+    use std::sync::{Arc, Mutex};
 
     use tokio::sync::broadcast;
 
@@ -418,7 +415,7 @@ mod tests {
     const XYZ_SOURCE_ID: u16 = 7;
 
     fn instruments_with(symbol: &str) -> InstrumentSnapshot {
-        let map = Arc::new(Mutex::new(HashMap::new()));
+        let map: InstrumentSnapshot = Default::default();
         insert(&map, HL_SOURCE_ID, symbol, "hl-perps");
         map
     }
@@ -455,7 +452,7 @@ mod tests {
     #[test]
     fn an_xyz_trade_is_filed_under_its_own_source_and_universe() {
         let (arbiter, mut rx) = arbiter_with_rx();
-        let instruments: InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        let instruments: InstrumentSnapshot = Default::default();
         insert(&instruments, HL_SOURCE_ID, "BTC", "hl-perps");
         insert(&instruments, XYZ_SOURCE_ID, "xyz:GOLD", "xyz-perps");
         for (coin, tid) in [("xyz:GOLD", 1u64), ("BTC", 2)] {
@@ -489,7 +486,7 @@ mod tests {
     #[test]
     fn a_builder_dex_quote_races_its_edge_copy() {
         let (arbiter, mut rx) = arbiter_with_rx();
-        let instruments: InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        let instruments: InstrumentSnapshot = Default::default();
         insert(&instruments, XYZ_SOURCE_ID, "xyz:CL", "xyz-perps");
         let tick = |ms: u64| ms * 1_000_000;
         let edge = NormalizedQuote {
@@ -577,7 +574,7 @@ mod tests {
     #[test]
     fn a_public_bbo_lands_on_the_edge_quote_update_id_key() {
         let (arbiter, mut rx) = arbiter_with_rx();
-        let instruments: InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        let instruments: InstrumentSnapshot = Default::default();
         instruments.lock().unwrap().insert(
             (hl_venue().into(), "hl-perps".into(), 7u8, 1u32),
             NormalizedInstrument {
@@ -638,7 +635,7 @@ mod tests {
     #[test]
     fn bbo_without_instrument_is_dropped() {
         let (arbiter, mut rx) = arbiter_with_rx();
-        let instruments: InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        let instruments: InstrumentSnapshot = Default::default();
         let frame = r#"{"channel":"bbo","data":{"coin":"BTC","time":1,
             "bbo":[{"px":"1.0","sz":"1.0"},{"px":"2.0","sz":"1.0"}]}}"#;
         handle_text(frame, &arbiter, &instruments);

@@ -67,16 +67,9 @@
 //! decision as the rest of this surface, and it is the most *informative* route here: device and
 //! metro names, the tunnel name, every subscribed group code, the subscription rows' multicast IPs,
 //! all four configured binds, and the feed-registry origin URL. On the loopback default that is the
-//! same audience that could already run `doublezero status`. Two ways it widens, both stated rather
-//! than defended against:
-//! - **A non-loopback `--admin-bind`** hands all of the above to anyone who can reach the port. That
-//!   is the operator's call, and the flag's doc says so.
-//! - **DNS rebinding** — a page served from a name re-pointed at `127.0.0.1` is same-origin with
-//!   this surface and can both set headers and read responses, so the CSRF header above does not
-//!   stop it reading this route. Refusing a `Host` that names a DNS name would close that, at the
-//!   cost of `--admin-url http://myhost.local:9098`; the read is left open deliberately, because
-//!   this is inventory an attacker on the host can read directly anyway and the route exists for
-//!   the operator who is already stuck.
+//! same audience that could already run `doublezero status`. Loopback binds require a loopback `Host`
+//! (port optional and need not match the bound port). A non-loopback bind exposes the inventory to
+//! anyone who can reach the port.
 
 use std::sync::{Arc, Mutex};
 
@@ -164,9 +157,10 @@ pub async fn serve(listener: TcpListener, cfg: AdminConfig) -> Result<()> {
 /// [`serve`] over an already-built state — the seam a handler test uses to drive routes against a
 /// hand-built snapshot.
 async fn serve_state(listener: TcpListener, state: Arc<AdminState>) -> Result<()> {
-    http::serve_loop(
+    http::serve_loop_with_policy(
         listener,
         MAX_CONNS,
+        http::HostPolicy::LoopbackOnly,
         Arc::new(move |req: &Request| handle(&state, req)),
     )
     .await
@@ -478,6 +472,36 @@ mod tests {
             let _ = serve_state(listener, state).await;
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn loopback_admin_validates_host() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = AdminConfig {
+            filter: Default::default(),
+            enabled: Vec::new(),
+            diagnostics: Default::default(),
+            binds: Binds::default(),
+        };
+        let task = tokio::spawn(serve(listener, config));
+        let client = reqwest::Client::new();
+        for (host, status) in [
+            ("localhost", 200),
+            ("localhost:19099", 200),
+            ("127.0.0.1:19099", 200),
+            ("rebound.example:9099", 403),
+            ("host.docker.internal", 403),
+        ] {
+            let response = client
+                .get(format!("http://{addr}/admin/channels"))
+                .header("Host", host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{host}");
+        }
+        task.abort();
     }
 
     /// The default (empty) channel filter admits every publisher of every enabled feed, and `GET`

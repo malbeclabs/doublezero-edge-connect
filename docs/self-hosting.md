@@ -61,11 +61,18 @@ matching `doublezero` base image:
 | Environment | Image | Moving tag |
 |---|---|---|
 | mainnet-beta | `ghcr.io/malbeclabs/doublezero-edge-connect` | `:mainnet-beta` (= `:latest`), paused |
-| testnet | `ghcr.io/malbeclabs/doublezero-edge-connect` | `:testnet` |
+| testnet | `ghcr.io/malbeclabs/doublezero-edge-connect-testnet` | `:latest` |
 | devnet (private) | `ghcr.io/malbeclabs/doublezero-edge-connect-devnet` | `:latest` |
 
-Versioned releases additionally publish pinned `:<env>-X.Y.Z` tags; every build also gets
-a `:sha-<commit>` tag for precise pinning.
+Versioned releases additionally publish a pinned `:X.Y.Z` tag on the testnet and devnet packages
+(`:mainnet-beta-X.Y.Z` on the mainnet-beta one); every build also gets a `:sha-<commit>` tag for
+precise pinning.
+
+The testnet image moved to its own package on 2026-12-10. `:testnet` on
+`ghcr.io/malbeclabs/doublezero-edge-connect` stays on the 2026-11-24 image and no longer moves: a
+host that pulls it, or pins a digest from it, should switch to
+`ghcr.io/malbeclabs/doublezero-edge-connect-testnet:latest`. Rerunning the `connect-testnet`
+installer does that.
 
 mainnet-beta image updates are paused: `:mainnet-beta` and `:latest` stay on the 2026-11-24
 image until image pushes use a main-only credential and the release model is settled.

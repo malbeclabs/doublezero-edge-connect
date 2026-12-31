@@ -16,6 +16,13 @@ contract.
 - **WebSocket**, one JSON object per **text** frame (no framing/batching). Plain `ws://`
   (no TLS - this service is intended for a trusted/local network; terminate TLS at a reverse
   proxy if you must expose it).
+- The bridge allows 10 seconds for the upgrade and accepts inbound frames and messages up to
+  64 KiB on the normalized sink. Native clients can omit `Origin`. A supplied `Origin` must
+  contain a single HTTP or HTTPS origin (scheme and authority only). All sinks admit
+  `localhost`, `127.0.0.1`, `[::1]`, and `host.docker.internal` at any port. On non-loopback binds they also admit
+  an origin whose authority matches `Host`, ignoring case and normalizing default ports.
+  Set `--ws-allowed-origins` for additional origins, or pass `DZ_WS_ALLOWED_ORIGINS`
+  through the installer. Other origins receive HTTP 403.
 - The server **pushes** market data. A consumer may optionally **subscribe** to narrow the
   feed to specific venues/symbols; with no subscription it receives everything
   (see [Subscriptions](#subscriptions--filtering)).

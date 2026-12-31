@@ -71,6 +71,43 @@ impl Request {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPolicy {
+    Any,
+    LoopbackOnly,
+    /// Admits `host.docker.internal` for the Mac app's `dz-feed-bridge` /v1 API on Docker Desktop.
+    LoopbackAndDockerHost,
+}
+
+pub fn validate_host_header(req: &Request, policy: HostPolicy) -> bool {
+    if policy == HostPolicy::Any {
+        return true;
+    }
+    let mut hosts = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let Some((_, value)) = hosts.next() else {
+        return false;
+    };
+    let host = match value.rsplit_once(':') {
+        Some((host, port)) if !value.ends_with(']') => {
+            if !port.bytes().all(|b| b.is_ascii_digit())
+                || !port.parse::<u16>().is_ok_and(|p| p > 0)
+            {
+                return false;
+            }
+            host
+        }
+        _ => value,
+    };
+    hosts.next().is_none()
+        && (matches!(host, "127.0.0.1" | "[::1]")
+            || host.eq_ignore_ascii_case("localhost")
+            || (policy == HostPolicy::LoopbackAndDockerHost
+                && host.eq_ignore_ascii_case("host.docker.internal")))
+}
+
 /// Extract a [`Request`] from the request line (e.g. `GET /v1/p?id=A%3AB HTTP/1.1`), uppercasing
 /// the method and percent-decoding query keys/values. Returns `None` if the line is missing or
 /// malformed (no method, or no target).
@@ -251,6 +288,36 @@ pub async fn serve_loop<H>(listener: TcpListener, max_conns: usize, handler: Arc
 where
     H: Fn(&Request) -> Response + Send + Sync + 'static,
 {
+    serve_loop_with_policy(listener, max_conns, HostPolicy::Any, handler).await
+}
+
+/// Non-loopback listeners use [`HostPolicy::Any`]. Rejected hosts receive `403 Forbidden` before dispatch to `handler`.
+pub async fn serve_loop_with_policy<H>(
+    listener: TcpListener,
+    max_conns: usize,
+    loopback_policy: HostPolicy,
+    handler: Arc<H>,
+) -> Result<()>
+where
+    H: Fn(&Request) -> Response + Send + Sync + 'static,
+{
+    let addr = listener.local_addr()?;
+    let policy = if addr.ip().is_loopback() {
+        loopback_policy
+    } else {
+        HostPolicy::Any
+    };
+    let handler = Arc::new(move |req: &Request| {
+        if validate_host_header(req, policy) {
+            handler(req)
+        } else {
+            (
+                "403 Forbidden",
+                TEXT_PLAIN.to_string(),
+                b"forbidden\n".to_vec(),
+            )
+        }
+    });
     let limiter = Arc::new(Semaphore::new(max_conns));
     loop {
         // Acquire a slot *before* accepting, so at most `max_conns` connections are in flight.
@@ -273,6 +340,73 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restricted_hosts_require_one_local_authority() {
+        use HostPolicy::*;
+        let mut req = parse_request(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        assert!(!validate_host_header(&req, LoopbackOnly));
+        assert!(!validate_host_header(&req, LoopbackAndDockerHost));
+        assert!(validate_host_header(&req, Any));
+        for (value, admin, api) in [
+            ("127.0.0.1:9098", true, true),
+            ("LOCALHOST:9098", true, true),
+            ("[::1]:9098", true, true),
+            ("host.docker.internal:9098", false, true),
+            ("localhost", true, true),
+            ("[::1]", true, true),
+            ("127.0.0.1:19099", true, true),
+            ("localhost:19099", true, true),
+            ("rebound.example:9099", false, false),
+            ("localhost:", false, false),
+            ("localhost:0", false, false),
+            ("localhost:65536", false, false),
+            ("localhost:x", false, false),
+            ("localhost:+80", false, false),
+            ("localhost:80 ", true, true),
+            ("localhost: 80", false, false),
+            ("localhost :80", false, false),
+            ("localhost/path", false, false),
+            ("localhost.example:9098", false, false),
+            ("example@localhost:9098", false, false),
+        ] {
+            req = parse_request(format!("GET / HTTP/1.1\r\nhOsT: {value}\r\n\r\n").as_bytes())
+                .unwrap();
+            assert_eq!(validate_host_header(&req, LoopbackOnly), admin, "{value}");
+            assert_eq!(
+                validate_host_header(&req, LoopbackAndDockerHost),
+                api,
+                "{value}"
+            );
+            assert!(validate_host_header(&req, Any));
+        }
+        req.headers = vec![("Host".into(), "localhost:80 ".into())];
+        assert!(!validate_host_header(&req, LoopbackOnly));
+        req.headers = vec![("Host".into(), "localhost:9098".into()); 2];
+        assert!(!validate_host_header(&req, LoopbackAndDockerHost));
+    }
+
+    #[tokio::test]
+    async fn host_policy_follows_the_listener_bind() {
+        for (bind, expected) in [("127.0.0.1:0", 403), ("0.0.0.0:0", 200)] {
+            let listener = TcpListener::bind(bind).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let task = tokio::spawn(serve_loop_with_policy(
+                listener,
+                1,
+                HostPolicy::LoopbackOnly,
+                Arc::new(|_: &Request| ("200 OK", TEXT_PLAIN.into(), Vec::new())),
+            ));
+            let response = reqwest::Client::new()
+                .get(format!("http://127.0.0.1:{port}/"))
+                .header("Host", format!("collector.example:{port}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), expected);
+            task.abort();
+        }
+    }
 
     #[test]
     fn a_request_line_splits_into_method_path_and_query() {

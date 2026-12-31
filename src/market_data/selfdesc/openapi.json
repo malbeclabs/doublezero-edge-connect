@@ -4,7 +4,7 @@
     "title": "DoubleZero market data API",
     "version": "1.0.0",
     "termsOfService": "https://terms.invalid/",
-    "description": "Free, keyless current quotes for instruments on DoubleZero Edge feeds. One named instrument per request. `GET /` links the docs page and the status page when they are published.\n\nEvery `GET` route also answers `HEAD`. Any other method is a `405` with `Allow: GET, HEAD`. A path not listed here is a `404` `unknown-route`. Every route may also answer `400` (`malformed-request`, `body-not-allowed`), `408` (`request-timeout`), `429` (`overloaded`) and `500` (`internal-error`).\n\nParameters are strict: a parameter a route does not list, a percent-encoded key, a repeated key, an empty value, an empty query segment (`?&`) and a value over 128 bytes are each a `400`. `client` is accepted on every route and ignored. A valid request whose values arrived percent-encoded is redirected with a `308` to the one canonical URL.\n\nEvery response carries `Link: <terms URL>; rel=\"terms-of-service\"` and a `Cache-Control`. Every response but a `200` from `/`, `/openapi.json` and `/llms.txt` carries `X-Robots-Tag: noindex`.\n\nErrors are RFC 9457 Problem Details. `code` names the problem. `type` is the docs page's URL with `#<code>` appended, or `about:blank` with `title` the HTTP status phrase while no docs page is published."
+    "description": "Free, keyless current quotes for instruments on DoubleZero Edge feeds. One named instrument per request. `GET /` links the docs page and the status page when they are published.\n\nEvery `GET` route also answers `HEAD`. Any other method is a `405` with `Allow: GET, HEAD`. A path not listed here is a `404` `unknown-route`. Every route may also answer `400` (`malformed-request`, `body-not-allowed`), `408` (`request-timeout`), `429` (`overloaded`) and `500` (`internal-error`).\n\nParameters are strict: a parameter a route does not list, a percent-encoded key, a repeated key, an empty value, an empty query segment (`?&`) and a value over 128 bytes are each a `400`. `client` is accepted on every route and ignored. Parameter examples that share a name make one request: `native` is `/v1/quote?venue=hyperliquid&symbol=BTC`, which answers only on a host serving that venue; `GET /` lists this host's venues, with an `example_quote` URL where one is configured. A valid request whose values arrived percent-encoded is redirected with a `308` to the one canonical URL.\n\nEvery response carries `Link: <terms URL>; rel=\"terms-of-service\"` and a `Cache-Control`. Every response but a `200` from `/`, `/openapi.json` and `/llms.txt` carries `X-Robots-Tag: noindex`.\n\nErrors are RFC 9457 Problem Details. `code` names the problem. `type` is the docs page's URL with `#<code>` appended, or `about:blank` with `title` the HTTP status phrase while no docs page is published."
   },
   "servers": [{ "url": "/" }],
   "tags": [
@@ -185,7 +185,8 @@
       "symbol": {
         "name": "symbol", "in": "query",
         "description": "The instrument's symbol, as the markets list gives it. A symbol two instruments share is a `409` listing both.",
-        "schema": { "type": "string", "minLength": 1, "maxLength": 128 }
+        "schema": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "examples": { "native": { "value": "BTC" }, "builder_dex": { "value": "xyz:TSLA" } }
       },
       "id": {
         "name": "id", "in": "query",
@@ -261,7 +262,7 @@
         "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } }
       },
       "NotFound": {
-        "description": "`unknown-venue` or `unknown-instrument`, with `Cache-Control: public, max-age=0, s-maxage=60`. (`unknown-route`, on a path no route has, is `no-store`.)",
+        "description": "`unknown-venue` or `unknown-instrument`, with `Cache-Control: public, max-age=0, s-maxage=60`. (`not-listed` and `unknown-route`, on a path no route has, are `no-store`.)",
         "headers": {
           "Cache-Control": { "$ref": "#/components/headers/Cache-Control" },
           "Link": { "$ref": "#/components/headers/Link" },
@@ -514,6 +515,7 @@
               { "const": "malformed-request", "description": "400. The request head is not one this server accepts." },
               { "const": "unknown-venue", "description": "404. No venue by that id is served." },
               { "const": "unknown-instrument", "description": "404. No instrument of the venue matches; `hints` lists the nearest names." },
+              { "const": "not-listed", "description": "404. The instrument was defined, but no publisher currently lists it; it may have been delisted. Not cached." },
               { "const": "unknown-route", "description": "404. No route has this path." },
               { "const": "method-not-allowed", "description": "405. Only GET and HEAD are served." },
               { "const": "request-timeout", "description": "408. The request head did not arrive in time." },

@@ -88,6 +88,12 @@ pub enum DeltaKind {
         exec_qty_raw: u64,
         full_fill: bool,
     },
+    /// `OrderReduce` (spec 3.6.0): the order's remaining quantity becomes `new_qty_raw`, with no
+    /// trade. The book keeps no queue order, so the position-lost flag changes nothing here.
+    Reduce {
+        order_id: u64,
+        new_qty_raw: u64,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -478,6 +484,35 @@ impl BookState {
                 }
                 true
             }
+            DeltaKind::Reduce {
+                order_id,
+                new_qty_raw,
+            } => {
+                // The spec lets a subscriber see a reduce for an order it does not hold, or one that
+                // does not decrease it (after a gap, before recovery), and says to drop it silently.
+                // A decrease to zero is an `OrderCancel`, never a reduce, so zero is dropped too
+                // rather than leaving a zero-quantity order resting. The sequence is still consumed.
+                if let Some(o) = self.orders.get_mut(&order_id) {
+                    if new_qty_raw > 0 && new_qty_raw < o.qty_raw {
+                        let removed = o.qty_raw - new_qty_raw;
+                        o.qty_raw = new_qty_raw;
+                        let (is_bid, price) = (o.is_bid, o.price_raw);
+                        let levels = if is_bid {
+                            &mut self.bids
+                        } else {
+                            &mut self.asks
+                        };
+                        level_remove(levels, price, removed);
+                        out.push(OrderChange {
+                            order_id,
+                            is_bid,
+                            price_raw: price,
+                            qty_raw: new_qty_raw,
+                        });
+                    }
+                }
+                true
+            }
         }
     }
 
@@ -579,6 +614,18 @@ mod tests {
                 order_id,
                 exec_qty_raw,
                 full_fill,
+            },
+        }
+    }
+
+    fn reduce_op(seq: u32, order_id: u64, new_qty_raw: u64) -> DeltaOp {
+        DeltaOp {
+            seq,
+            mktdata_seq: seq as u64,
+            ts: seq as u64,
+            kind: DeltaKind::Reduce {
+                order_id,
+                new_qty_raw,
             },
         }
     }
@@ -889,6 +936,38 @@ mod tests {
         }));
         let (_, asks) = b.top_levels(5);
         assert!(asks.is_empty());
+    }
+
+    #[test]
+    fn reduce_sets_remaining_quantity_and_keeps_order() {
+        let mut b = synced_book();
+        let mut out = Vec::new();
+        // The resting ask (order 200, qty 8) shrinks to 3 with no trade.
+        assert!(b.on_delta_reporting(reduce_op(1, 200, 3), &mut out));
+        let (_, asks) = b.top_levels(5);
+        assert_eq!(asks, vec![(18_410, 3)]);
+        assert!(b.has_order(200));
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].order_id, out[0].qty_raw), (200, 3));
+        // It stays a live order: a later fill of the rest removes it.
+        assert!(b.on_delta(exec_op(2, 200, 3, true)));
+        assert!(b.top_levels(5).1.is_empty());
+    }
+
+    #[test]
+    fn reduce_that_does_not_decrease_is_dropped_but_consumes_seq() {
+        let mut b = synced_book();
+        let mut out = Vec::new();
+        // Unknown order, equal quantity, larger quantity and zero: all dropped silently.
+        for (seq, order_id, qty) in [(1, 999, 1), (2, 200, 8), (3, 200, 9), (4, 200, 0)] {
+            b.on_delta_reporting(reduce_op(seq, order_id, qty), &mut out);
+        }
+        assert!(out.is_empty());
+        assert_eq!(b.top_levels(5).1, vec![(18_410, 8)]);
+        // Each consumed its sequence, so the next delta is contiguous, not a gap.
+        assert!(b.on_delta(reduce_op(5, 200, 2)));
+        assert!(b.is_synced());
+        assert_eq!(b.top_levels(5).1, vec![(18_410, 2)]);
     }
 
     #[test]

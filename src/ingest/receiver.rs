@@ -1434,14 +1434,11 @@ mod tests {
     /// (and warned about once), a match is not, and a row declaring none is never checked.
     #[test]
     fn a_declared_source_id_the_wire_contradicts_is_counted() {
-        use std::collections::HashMap;
-
         use crate::model::{InstrumentSnapshot, NormalizedQuote};
 
         let venue: &'static str = "SourceIdMismatchRow";
         let (arbiter, _rx) = test_arbiter();
-        let instruments: InstrumentSnapshot =
-            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let instruments: InstrumentSnapshot = Default::default();
         let ctx = |declared| DatagramCtx {
             venue,
             category: "spot",
@@ -1556,8 +1553,6 @@ mod tests {
     /// those are exactly the two that can differ.
     #[test]
     fn datagram_ctx_emit_records_the_messages_own_venue() {
-        use std::collections::HashMap;
-
         use crate::model::{InstrumentSnapshot, NormalizedQuote};
 
         let row_venue: &'static str = "FrameCtxEmitRow";
@@ -1565,8 +1560,7 @@ mod tests {
         // only records registered names — see `record_revealed_ignores_unregistered_wire_labels`.
         let wire_venue: &'static str = "PHOENIX";
         let (arbiter, _rx) = test_arbiter();
-        let instruments: InstrumentSnapshot =
-            std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let instruments: InstrumentSnapshot = Default::default();
         let ctx = DatagramCtx {
             venue: row_venue,
             category: "testcategory",

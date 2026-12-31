@@ -108,6 +108,10 @@ struct Args {
     #[arg(long, env = "WS_BIND", default_value = "127.0.0.1:8081")]
     ws_bind: String,
 
+    /// Comma-separated HTTP or HTTPS origins allowed on all WebSocket sinks.
+    #[arg(long, env = "DZ_WS_ALLOWED_ORIGINS", default_value = "")]
+    ws_allowed_origins: String,
+
     /// Server heartbeat (WS Ping) interval in seconds.
     #[arg(long, env = "WS_HEARTBEAT_SECS", default_value_t = 20)]
     ws_heartbeat_secs: u64,
@@ -864,7 +868,10 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let args = Args::parse();
+    let mut args = Args::parse();
+    // Log only parsed origins so rejected entries (which may carry credentials) stay out of logs.
+    args.ws_allowed_origins =
+        sinks::handshake::init_allowed_origins(&args.ws_allowed_origins).join(",");
     info!(?args, "starting doublezero-edge-connect");
 
     // The profile check reads only the parsed arguments, and runs before the registry loads (a URL
@@ -969,7 +976,7 @@ async fn main() -> Result<()> {
     // The shared pre-broadcast arbiter: every ingest input (each multicast receiver and the WS
     // input) emits through this one instance, so cross-transport duplicates collapse on one
     // per-(venue, symbol) floor before fan-out. Output sinks subscribe to `tx` directly.
-    let instruments: model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+    let instruments: model::InstrumentSnapshot = Default::default();
     let depth: model::DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
     let books: model::BookSnapshot = Arc::new(Mutex::new(model::BookReplay::default()));
     // The latest top-of-book quote and trade per instrument (`--quote-map`). Only created when the

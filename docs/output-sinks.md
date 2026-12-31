@@ -14,6 +14,14 @@ sink can't stall ingest. Every flag also reads from the env var shown.
 | **Kalshi-compatible** (`sinks::kalshi`) | **on, at loopback** | on unless `--kalshi-ws-bind` is empty; **not** subscription-gated | `--kalshi-ws-bind` (`KALSHI_WS_BIND`, default `127.0.0.1:8084`) |
 | **Metrics** (`sinks::metrics`) | **off** | on when `--metrics-bind` is non-empty | `--metrics-bind` (`METRICS_BIND`, default empty) |
 
+All four WebSocket sinks accept clients that omit `Origin`, and HTTP or HTTPS origins on
+`localhost`, `127.0.0.1`, `[::1]`, or `host.docker.internal` at any port. On a non-loopback bind, the origin may
+also match the request's `Host` (case-insensitive, with default ports normalized).
+For other browser origins, set `--ws-allowed-origins` to a comma-separated list such as
+`https://dashboard.example,https://tools.example:8443`. All three installers pass through
+`DZ_WS_ALLOWED_ORIGINS`. The default list is empty. Supply only the scheme and authority.
+A path, query, fragment, userinfo, duplicate `Origin` or `Origin: null` receives HTTP 403.
+
 The metrics endpoint is active when its key config value is non-empty. The WebSocket sink and the
 query API both ship a non-empty default bind (so each is *configured* unless you clear it), but the
 **subscription reconciler** only *activates* either one once this host is actually subscribed to a
@@ -377,7 +385,8 @@ up front.
 **Loopback (`127.0.0.1:9099`) by default, and that default is load-bearing.** The container runs host
 networking, so a wildcard bind here would be genuinely reachable off the host — and this surface has
 **no authentication and no TLS**, same as the rest of the service surface. Terminate at a reverse
-proxy if it must be exposed beyond a trusted network.
+proxy if it must be exposed beyond a trusted network. Configure the proxy to send a loopback
+`Host` header to this listener.
 
 Activation mirrors the WebSocket sink exactly: *configured* by a non-empty `--api-bind`
 (`--api-bind ""` disables it outright), *activated* by the subscription reconciler only once this
@@ -489,8 +498,11 @@ needs harder to run than `curl`.
 
 `GET /admin/diagnostics` is read-only but is the most informative route here (device/metro names,
 subscribed group codes and their multicast IPs, the probed devices' codes and IPs, every
-configured bind, the feed-registry URL). It is
-unauthenticated like the rest of the surface, and DNS rebinding can read it — a page served from a
-name re-pointed at `127.0.0.1` is same-origin, so the header above does not stop a *read*. Refusing
-a `Host` that names a DNS name would close that at the cost of `--admin-url http://myhost.local:9098`;
-the read is left open deliberately. Nothing on this surface can change the tunnel.
+configured bind, the feed-registry URL). A non-loopback bind exposes it to anyone who can reach the port.
+
+On loopback binds, admin and the query API require `Host` to name `127.0.0.1`, `[::1]`, or
+`localhost`. The query API also accepts `host.docker.internal` for Docker Desktop.
+The port is optional and may differ from the listener port, as with SSH local forwarding.
+Caddy forwards the client's `Host` by default. In front of a loopback `/v1` or `/admin`,
+set `header_up Host localhost` in the `reverse_proxy` block so the upstream receives
+`Host: localhost`. A forwarded public hostname receives `403 Forbidden`. Metrics accepts service hostnames on every bind.

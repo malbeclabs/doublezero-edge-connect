@@ -41,9 +41,8 @@ use tracing::{info, warn};
 use super::{
     http::{parse_query_params, percent_decode},
     hyperliquid::{
-        finish_close, inbound_allowed, inbound_limits, json, ms_or_now, ClientGuard,
-        CLOSE_HANDSHAKE_TIMEOUT, HANDSHAKE_TIMEOUT, HEARTBEAT, IDLE_TIMEOUT, MAX_CLIENTS,
-        PREPARED_CAPACITY,
+        finish_close, inbound_allowed, json, ms_or_now, ClientGuard, CLOSE_HANDSHAKE_TIMEOUT,
+        HEARTBEAT, IDLE_TIMEOUT, MAX_CLIENTS, PREPARED_CAPACITY,
     },
 };
 use crate::{
@@ -632,6 +631,7 @@ pub async fn serve(listener: TcpListener, tx: broadcast::Sender<Arc<FeedMessage>
     let clients = Arc::new(AtomicUsize::new(0));
     let (prepared, _) = broadcast::channel::<Arc<Prepared>>(PREPARED_CAPACITY);
     tokio::spawn(prepare_loop(tx.subscribe(), prepared.clone()));
+    let listener_is_loopback = super::handshake::listener_is_loopback(&listener);
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -654,7 +654,7 @@ pub async fn serve(listener: TcpListener, tx: broadcast::Sender<Arc<FeedMessage>
         let prepared = prepared.clone();
         tokio::spawn(async move {
             let _guard = guard;
-            if let Err(e) = serve_client(stream, prepared).await {
+            if let Err(e) = serve_client(stream, listener_is_loopback, prepared).await {
                 warn!(%peer, "binance sink client ended: {e}");
             }
         });
@@ -671,32 +671,36 @@ fn refuse_handshake(status: StatusCode, body: &str) -> ErrorResponse {
     clippy::result_large_err,
     reason = "tungstenite's handshake callback fixes the error type"
 )]
-async fn accept(stream: TcpStream) -> Result<(WebSocketStream<TcpStream>, Route)> {
+async fn accept(
+    stream: TcpStream,
+    listener_is_loopback: bool,
+) -> Result<(WebSocketStream<TcpStream>, Route)> {
     let mut resolved = None;
-    let ws = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        tokio_tungstenite::accept_hdr_async_with_config(
-            stream,
-            |request: &Request, response: Response| match route(
-                request.uri().path(),
-                request.uri().query(),
-            ) {
-                Ok(r) => {
-                    resolved = Some(r);
-                    Ok(response)
-                }
-                Err((status, body)) => Err(refuse_handshake(status, body)),
-            },
-            Some(inbound_limits()),
-        ),
+    let ws = super::handshake::accept_with_route(
+        stream,
+        listener_is_loopback,
+        super::handshake::MAX_FRAME,
+        |request: &Request, response: Response| match route(
+            request.uri().path(),
+            request.uri().query(),
+        ) {
+            Ok(r) => {
+                resolved = Some(r);
+                Ok(response)
+            }
+            Err((status, body)) => Err(refuse_handshake(status, body)),
+        },
     )
-    .await
-    .map_err(|_| anyhow::anyhow!("handshake timed out"))??;
+    .await?;
     let route = resolved.ok_or_else(|| anyhow::anyhow!("handshake accepted without a route"))?;
     Ok((ws, route))
 }
 
-async fn serve_client(stream: TcpStream, prepared: broadcast::Sender<Arc<Prepared>>) -> Result<()> {
+async fn serve_client(
+    stream: TcpStream,
+    listener_is_loopback: bool,
+    prepared: broadcast::Sender<Arc<Prepared>>,
+) -> Result<()> {
     let (
         ws,
         Route {
@@ -705,7 +709,7 @@ async fn serve_client(stream: TcpStream, prepared: broadcast::Sender<Arc<Prepare
             category,
             streams,
         },
-    ) = accept(stream).await?;
+    ) = accept(stream, listener_is_loopback).await?;
     let (mut write, mut read) = ws.split();
     let mut subs = Subs {
         category,
@@ -1556,6 +1560,50 @@ mod tests {
         let (tx, _rx) = broadcast::channel::<Arc<FeedMessage>>(16);
         let srv = tokio::spawn(serve(listener, tx.clone()));
         (tx, addr, srv)
+    }
+
+    #[tokio::test]
+    async fn forbidden_origin_receives_403_on_upgrade() {
+        let (_tx, addr, server) = spawn().await;
+        crate::sinks::handshake::tests::assert_origin_forbidden(addr, "/spot/ws").await;
+        crate::sinks::handshake::tests::assert_origin_forbidden(addr, "/stream").await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn upgrade_checks_origin_against_the_listener_bind() {
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error};
+        for (bind, same_host_status) in [("127.0.0.1:0", 403), ("0.0.0.0:0", 101)] {
+            let listener = TcpListener::bind(bind).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (tx, _) = broadcast::channel(16);
+            let server = tokio::spawn(serve(listener, tx));
+            for (origin, status) in [
+                ("http://127.0.0.1:8081", 101),
+                ("http://localhost:9999", 101),
+                ("http://[::1]:8082", 101),
+                ("https://feed.example", same_host_status),
+                ("https://evil.example", 403),
+                ("null", 403),
+            ] {
+                let mut request = format!("ws://127.0.0.1:{port}/spot/ws")
+                    .into_client_request()
+                    .unwrap();
+                request
+                    .headers_mut()
+                    .insert("Host", "feed.example:443".parse().unwrap());
+                request
+                    .headers_mut()
+                    .insert("Origin", origin.parse().unwrap());
+                let got = match tokio_tungstenite::connect_async(request).await {
+                    Ok((_, response)) => response.status(),
+                    Err(Error::Http(response)) => response.status(),
+                    Err(e) => panic!("upgrade failed: {e}"),
+                };
+                assert_eq!(got.as_u16(), status, "{bind} {origin}");
+            }
+            server.abort();
+        }
     }
 
     async fn next_text<S>(ws: &mut S, within: Duration) -> Option<Value>

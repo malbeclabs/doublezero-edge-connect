@@ -287,7 +287,10 @@ impl<D: InstrumentDef> PerPublisher<D> {
 /// It also stamps the entry's `symbol_verdict`: reused from the entry it replaces when the symbol
 /// is unchanged, so a refdata burst re-announcing a symbol judges it once, and judged afresh
 /// otherwise, counting an unclean result on `dz_symbols_unservable_total`.
-fn upsert_instrument(instruments: &crate::model::InstrumentSnapshot, inst: &NormalizedInstrument) {
+pub(crate) fn upsert_instrument(
+    instruments: &crate::model::InstrumentSnapshot,
+    inst: &NormalizedInstrument,
+) {
     let key = (
         SourceKey::of(inst),
         inst.category.clone(),
@@ -358,14 +361,13 @@ fn note_unservable_symbol(inst: &NormalizedInstrument, v: crate::symbol::SymbolV
     }
 }
 
-/// Remove one `(venue, category, channel, instrument_id)` entry from the shared snapshot — the
-/// inverse of [`upsert_instrument`], which only ever inserts. There is no other removal path for
-/// this map in the crate, so anything that stops naming an identity (chiefly a Source ID change:
-/// `reveal_if_needed`'s `previous.is_some()` branch) must call this explicitly, or the stale entry
-/// sits in the connect-time replay snapshot for the life of the process — describing a publisher
-/// that no longer carries this data, alongside the correct one, with nothing on the wire saying
-/// which is current.
-fn remove_instrument(
+/// Remove one `(venue, category, channel, instrument_id)` entry from the shared snapshot,
+/// the inverse of [`upsert_instrument`], which only ever inserts. Anything that stops naming an
+/// identity (chiefly a Source ID change in `reveal_if_needed`'s `previous.is_some()` branch) must
+/// call this explicitly, or the stale entry sits in the connect-time replay snapshot for the life
+/// of the process. It describes a publisher that no longer carries this data, alongside the
+/// correct one, with nothing on the wire saying which is current.
+pub(crate) fn remove_instrument(
     instruments: &crate::model::InstrumentSnapshot,
     source: &SourceKey,
     category: &Arc<str>,
@@ -1247,7 +1249,7 @@ pub struct MboProcessor {
     /// a subset of `books`' keys.
     emitted_symbol: HashMap<(IpAddr, u32), Arc<str>>,
     /// The wire Source ID revealed for `(publisher, instrument)` — absent until the FIRST
-    /// delta-carrying message (`OrderAdd`/`OrderCancel`/`OrderExecute`/`Trade` — the snapshot
+    /// delta-carrying message (`OrderAdd`/`OrderCancel`/`OrderExecute`/`OrderReduce`/`Trade` — the snapshot
     /// machinery carries no such field: `SnapshotBegin`/`SnapshotOrder`/`SnapshotEnd` have none)
     /// arrives for this key, frozen at that first value thereafter ("once known, it stays known").
     ///
@@ -1965,6 +1967,7 @@ impl DatagramProcessor for MboProcessor {
                     codec_mbo::Message::OrderAdd(o) => Some(o.instrument_id),
                     codec_mbo::Message::OrderCancel(o) => Some(o.instrument_id),
                     codec_mbo::Message::OrderExecute(o) => Some(o.instrument_id),
+                    codec_mbo::Message::OrderReduce(o) => Some(o.instrument_id),
                     codec_mbo::Message::Trade(t) => Some(t.instrument_id),
                     codec_mbo::Message::InstrumentReset(r) => Some(r.instrument_id),
                     _ => None,
@@ -2143,6 +2146,28 @@ impl DatagramProcessor for MboProcessor {
                         ts: o.ts,
                         kind: DeltaKind::Cancel {
                             order_id: o.order_id,
+                        },
+                    };
+                    self.apply_delta(o.instrument_id, op, ctx, &mut changed, &mut touched);
+                    self.on_reveal(
+                        ctx,
+                        o.instrument_id,
+                        o.source_id,
+                        &mut changed,
+                        &mut rebaselined,
+                        &mut cleared,
+                    );
+                }
+                codec_mbo::Message::OrderReduce(o) => {
+                    // A decrease with no trade: the book shrinks the order, and unlike an
+                    // execute there is no trade print.
+                    let op = DeltaOp {
+                        seq: o.per_instrument_seq,
+                        mktdata_seq: header.sequence,
+                        ts: o.ts,
+                        kind: DeltaKind::Reduce {
+                            order_id: o.order_id,
+                            new_qty_raw: o.new_qty_raw,
                         },
                     };
                     self.apply_delta(o.instrument_id, op, ctx, &mut changed, &mut touched);
@@ -4384,10 +4409,11 @@ mod tests {
             codec_mbo::{
                 tests::{
                     datagram, enc_end_of_session, enc_instrument_reset, enc_order_add,
-                    enc_order_cancel, enc_snapshot_begin, enc_snapshot_end, enc_snapshot_order,
+                    enc_order_cancel, enc_order_reduce, enc_snapshot_begin, enc_snapshot_end,
+                    enc_snapshot_order,
                 },
-                InstrumentReset, OrderAdd, OrderCancel, SnapshotBegin, SnapshotEnd, SnapshotOrder,
-                MSG_INSTRUMENT_DEFINITION, MSG_MANIFEST_SUMMARY, SIDE_ASK, SIDE_BID,
+                InstrumentReset, OrderAdd, OrderCancel, OrderReduce, SnapshotBegin, SnapshotEnd,
+                SnapshotOrder, MSG_INSTRUMENT_DEFINITION, MSG_MANIFEST_SUMMARY, SIDE_ASK, SIDE_BID,
             },
             codec_mbp::{self, tests as mbp_wire, SIDE_ASK as MBP_ASK, SIDE_BID as MBP_BID},
             codec_midpoint::{self, tests as midpoint_wire},
@@ -4507,7 +4533,7 @@ mod tests {
         let pub_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let mut proc = MboProcessor::new(depth, tape(false));
         let ctx_for = |publisher: IpAddr, role: PortRole| {
@@ -5842,7 +5868,7 @@ mod tests {
 
         let (tx, _rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let mut proc = MboProcessor::new(depth, tape(false));
         let ip = |i: u32| IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + i));
@@ -5893,7 +5919,7 @@ mod tests {
     fn mbo_v3_definition_reveals_eagerly_with_no_depth() {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let mut proc = MboProcessor::new(depth, tape(false));
         let combined = make_ctx(&arbiter, &instruments, PortRole::Combined);
@@ -5933,7 +5959,7 @@ mod tests {
     fn mbo_v1_definition_still_defers_until_a_delta_reveals_it() {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let mut proc = MboProcessor::new(depth, tape(false));
         let combined = make_ctx(&arbiter, &instruments, PortRole::Combined);
@@ -6045,7 +6071,7 @@ mod tests {
     fn mbo_id_change_forces_a_depth_rebaseline_even_when_top_n_is_unchanged() {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let mut proc = MboProcessor::new(depth, tape(false));
         let combined = make_ctx(&arbiter, &instruments, PortRole::Combined);
@@ -6146,7 +6172,7 @@ mod tests {
     fn mbo_manifest_valid_zero_is_overridden_so_depth_flows() {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let mut proc = MboProcessor::new(depth, tape(false));
 
@@ -6283,7 +6309,7 @@ mod tests {
     fn mbo_end_of_session_unwedges_depth_floor() {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let mut proc = synced_mbo_proc(&arbiter, &instruments);
         let mkt = make_ctx(&arbiter, &instruments, PortRole::Mktdata);
 
@@ -6347,7 +6373,7 @@ mod tests {
         }
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let mut proc = MboProcessor::new(depth, tape(false));
         // Reference-data state is per publisher, so each path publishes its own manifest burst -
@@ -6435,7 +6461,7 @@ mod tests {
     fn mbo_instrument_reset_for_unknown_id_falls_back_to_venue_clear() {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let mut proc = synced_mbo_proc(&arbiter, &instruments);
         let mkt = make_ctx(&arbiter, &instruments, PortRole::Mktdata);
 
@@ -6471,7 +6497,7 @@ mod tests {
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         lock(&arbiter).set_depth_replay(depth.clone());
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let mut proc = synced_mbo_proc_with(&arbiter, &instruments, depth.clone());
         let mkt = make_ctx(&arbiter, &instruments, PortRole::Mktdata);
         let key = |id: u16| {
@@ -6503,7 +6529,7 @@ mod tests {
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
         let books: crate::model::BookSnapshot = Arc::new(Mutex::new(Default::default()));
         lock(&arbiter).set_book_replay(books.clone());
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let mut proc = synced_mbo_proc(&arbiter, &instruments);
         let mkt = make_ctx(&arbiter, &instruments, PortRole::Mktdata);
         let market = |id: u16| {
@@ -6538,7 +6564,7 @@ mod tests {
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         lock(&arbiter).set_depth_replay(depth.clone());
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let mut proc = MboProcessor::new(depth.clone(), tape(false));
         let ctx = |publisher, role| {
             let mut c = make_ctx(&arbiter, &instruments, role);
@@ -6607,7 +6633,7 @@ mod tests {
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         lock(&arbiter).set_depth_replay(depth.clone());
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         lock(&arbiter).set_instrument_catalog(instruments.clone());
         let ctx = |publisher, role| {
             let mut c = make_ctx(&arbiter, &instruments, role);
@@ -6688,7 +6714,7 @@ mod tests {
     fn mbo_instrument_reset_after_id_remap_clears_the_latched_symbol() {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let mut proc = synced_mbo_proc(&arbiter, &instruments); // id 0 -> "INST-0" (manifest 1)
         let mkt = make_ctx(&arbiter, &instruments, PortRole::Mktdata);
 
@@ -6763,7 +6789,7 @@ mod tests {
     fn mbo_instrument_reset_unwedges_depth_floor() {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let mut proc = synced_mbo_proc(&arbiter, &instruments);
         let mkt = make_ctx(&arbiter, &instruments, PortRole::Mktdata);
 
@@ -6817,7 +6843,7 @@ mod tests {
     fn mbo_depth_emit_order_is_ascending_instrument_id() {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let mut proc = MboProcessor::new(depth, tape(false));
 
@@ -6938,7 +6964,7 @@ mod tests {
     /// conflicting ones (exercising the warn path; the warn itself is not asserted).
     #[test]
     fn upsert_instrument_idempotent_and_last_writer_wins() {
-        let instruments: crate::model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        let instruments: crate::model::InstrumentSnapshot = Default::default();
 
         let base = NormalizedInstrument {
             symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,
@@ -7031,7 +7057,7 @@ mod tests {
     #[test]
     fn upsert_stamps_the_symbol_verdict() {
         use crate::symbol::SymbolVerdict;
-        let instruments: crate::model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        let instruments: crate::model::InstrumentSnapshot = Default::default();
         upsert_instrument(&instruments, &verdict_instrument("VerdictClean", "BTC"));
         assert_eq!(
             stored(&instruments, "VerdictClean").symbol_verdict,
@@ -7053,7 +7079,7 @@ mod tests {
     /// A refdata burst re-announcing an unchanged symbol judges and counts it once.
     #[test]
     fn upsert_reuses_the_verdict_for_an_unchanged_symbol() {
-        let instruments: crate::model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        let instruments: crate::model::InstrumentSnapshot = Default::default();
         let inst = verdict_instrument("VerdictReuse", "BTC\u{200B}");
         upsert_instrument(&instruments, &inst);
         upsert_instrument(&instruments, &inst);
@@ -7062,7 +7088,7 @@ mod tests {
 
     #[test]
     fn upsert_recomputes_when_the_symbol_changes() {
-        let instruments: crate::model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+        let instruments: crate::model::InstrumentSnapshot = Default::default();
         upsert_instrument(&instruments, &verdict_instrument("VerdictChange", "BTC"));
         upsert_instrument(
             &instruments,
@@ -7126,7 +7152,7 @@ mod tests {
     fn mbo_undefined_instrument_creates_no_book() {
         let (tx, _rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let mut proc = MboProcessor::new(depth, tape(false));
 
@@ -7157,7 +7183,7 @@ mod tests {
     fn mbo_books_map_is_bounded_under_instrument_flood() {
         use super::MAX_BOOKS;
         let (tx, _rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(256);
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         // Wire the shared replay map so the arbiter populates it on admit (the processor only purges
         // it on eviction now), keeping the in-lockstep bounding assertion below meaningful.
@@ -7274,7 +7300,7 @@ mod tests {
         }
 
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(256);
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
         let mut proc = MboProcessor::new(depth, tape(false));
@@ -7410,7 +7436,7 @@ mod tests {
         use super::DEPTH_LEVELS;
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(256);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let mut proc = MboProcessor::new(depth, tape(false));
 
@@ -8155,7 +8181,7 @@ mod tests {
     ) {
         let (tx, rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(256);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         (arbiter, rx, instruments)
     }
 
@@ -10321,7 +10347,7 @@ mod tests {
             let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
             let replay: crate::model::BookSnapshot = Arc::new(Mutex::new(Default::default()));
             lock(&arbiter).set_book_replay(replay.clone());
-            let instruments = Arc::new(Mutex::new(HashMap::new()));
+            let instruments = crate::model::InstrumentSnapshot::default();
             let proc = MbpProcessor::new(tape(false));
             let key = (
                 crate::model::SourceKey::from_id(0),
@@ -11782,7 +11808,7 @@ mod tests {
     fn mbo_emits_the_order_level_book_alongside_depth() {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let mut proc = synced_mbo_proc(&arbiter, &instruments);
         let _ = drain_books(&mut rx);
 
@@ -11831,7 +11857,7 @@ mod tests {
     fn mbo_still_emits_depth_alongside_the_book() {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let mut proc = synced_mbo_proc(&arbiter, &instruments);
         proc.on_datagram(
             &datagram(&[add(1, 4242, 5_000)]),
@@ -11848,7 +11874,7 @@ mod tests {
     fn a_cancelled_order_is_published_as_a_delete() {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let mut proc = synced_mbo_proc(&arbiter, &instruments);
         let ctx = make_ctx(&arbiter, &instruments, PortRole::Mktdata);
         proc.on_datagram(&datagram(&[add(1, 4242, 5_000)]), &ctx);
@@ -11875,13 +11901,72 @@ mod tests {
         );
     }
 
+    /// An `OrderReduce` (spec 3.6.0) shrinks the order in place: it is published as an `Update` to
+    /// the new size, the order keeps resting, and no trade goes out, since nothing traded. Before
+    /// the decoder knew 0x15 it skipped it, and the next delta read as a sequence gap.
+    #[test]
+    fn a_reduced_order_is_published_as_an_update_with_no_trade() {
+        let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
+        let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
+        let instruments = crate::model::InstrumentSnapshot::default();
+        let mut proc = synced_mbo_proc(&arbiter, &instruments);
+        proc.tape.store(true, std::sync::atomic::Ordering::Relaxed); // trades on, so "no trade" is a real check
+        let ctx = make_ctx(&arbiter, &instruments, PortRole::Mktdata);
+        proc.on_datagram(&datagram(&[add(1, 4242, 5_000)]), &ctx); // qty 5
+        let added = drain_books(&mut rx);
+        let full = added
+            .iter()
+            .flat_map(|b| b.changes.iter())
+            .rfind(|c| c.order_id == 4242)
+            .expect("the add publishes the order")
+            .size;
+        assert!(full > 0.0);
+        let reduce = |seq, new_qty_raw| {
+            datagram(&[enc_order_reduce(&OrderReduce {
+                instrument_id: 0,
+                source_id: 0,
+                reduce_flags: 0,
+                per_instrument_seq: seq,
+                order_id: 4242,
+                ts: 6_000,
+                new_qty_raw,
+            })])
+        };
+        proc.on_datagram(&reduce(2, 2), &ctx);
+        let msgs = drain_all(&mut rx);
+        assert!(
+            !msgs.iter().any(|m| matches!(m, FeedMessage::Trade(_))),
+            "a reduce is not a trade"
+        );
+        let books: Vec<_> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                FeedMessage::Book(b) => Some(b),
+                _ => None,
+            })
+            .collect();
+        let last = books.last().expect("a book message must be emitted");
+        assert_eq!(
+            last.changes
+                .iter()
+                .map(|c| (c.action, c.order_id, c.size))
+                .collect::<Vec<_>>(),
+            vec![(BookAction::Update, 4242, full * 2.0 / 5.0)]
+        );
+        // The reduce consumed seq 2: seq 3 applies in order, with no gap and no resync.
+        proc.on_datagram(&reduce(3, 1), &ctx);
+        let last = drain_books(&mut rx);
+        let last = last.last().expect("the second reduce applies");
+        assert_eq!(last.changes[0].size, full / 5.0);
+    }
+
     /// A snapshot install re-baselines structurally: a `Clear` first, then every resting order, ids
     /// included. `changes[0].action == Clear` is what re-baselines a consumer; `snapshot` is advisory.
     #[test]
     fn a_snapshot_install_emits_clear_then_every_resting_order() {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let mut proc = MboProcessor::new(depth, tape(false));
         proc.on_datagram(
@@ -11954,7 +12039,7 @@ mod tests {
     fn a_gapped_book_reports_itself_unsynced() {
         let (tx, _rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(64);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let mut proc = synced_mbo_proc(&arbiter, &instruments);
         let ctx = make_ctx(&arbiter, &instruments, PortRole::Mktdata);
         proc.on_datagram(&datagram(&[add(1, 1, 1_000)]), &ctx);
@@ -11980,7 +12065,7 @@ mod tests {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(256);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
         lock(&arbiter).set_book_replay(Arc::new(Mutex::new(Default::default())));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let mut proc = synced_mbo_proc(&arbiter, &instruments);
         let mkt = make_ctx(&arbiter, &instruments, PortRole::Mktdata);
         let snap = make_ctx(&arbiter, &instruments, PortRole::Snapshot);
@@ -12068,7 +12153,7 @@ mod tests {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(256);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
         lock(&arbiter).set_book_replay(Arc::new(Mutex::new(Default::default())));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let mut proc = MboProcessor::new(depth, tape(false));
         let anchor = |sid: u32, ts: u64| {
@@ -12169,7 +12254,7 @@ mod tests {
         let pub_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let (tx, _rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(256);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let mut proc = MboProcessor::new(depth, tape(false));
         let anchor = datagram(&[
@@ -12235,7 +12320,7 @@ mod tests {
     fn a_rate_limited_reveal_clears_rather_than_streaming_under_a_new_key() {
         let (tx, mut rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(256);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let mut proc = synced_mbo_proc(&arbiter, &instruments);
         let mkt = make_ctx(&arbiter, &instruments, PortRole::Mktdata);
 
@@ -12281,7 +12366,7 @@ mod tests {
         use std::net::Ipv4Addr;
         let (tx, _rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(1024);
         let arbiter: SharedArbiter = Arc::new(Mutex::new(Arbiter::new(tx, 8)));
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = crate::model::InstrumentSnapshot::default();
         let depth: DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
         let mut proc = MboProcessor::new(depth, tape(false));
         let ctx_for = |publisher: IpAddr, role: PortRole| {
@@ -12910,6 +12995,41 @@ mod tests {
         mbp.on_datagram(&mbp_wire::datagram(2, 0, 0, &short), &ctx());
         assert!(cell(&board, 1, PUB_A).list_complete);
         assert!(!cell(&board, 2, PUB_A).list_complete);
+    }
+
+    /// A completed list is published with the ids it listed, frozen at completion; a newer
+    /// manifest takes it back until that list completes in turn.
+    #[test]
+    fn a_completed_list_publishes_its_ids() {
+        let (arbiter, _rx, instruments) = mbp_harness();
+        let ctx = || board_ctx(&arbiter, &instruments, PortRole::Refdata, PUB_A, 1);
+        let board = ChannelBoard::new();
+        let mut tob = TobProcessor::new(tape(false)).with_channel_board(Some(board.clone()));
+        let send = |tob: &mut TobProcessor, seq, messages: &[Vec<u8>]| {
+            tob.on_datagram(&tob_datagram_on_channel(1, seq, messages), &ctx())
+        };
+        send(
+            &mut tob,
+            0,
+            &[enc_manifest_summary(1, 2), enc_instrument_def(1, "A", 1)],
+        );
+        assert_eq!(cell(&board, 1, PUB_A).listed, None);
+        send(&mut tob, 1, &[enc_instrument_def(2, "B", 1)]);
+        let listed = cell(&board, 1, PUB_A).listed.expect("complete");
+        assert_eq!(*listed, [1, 2].into());
+        send(&mut tob, 2, &[enc_manifest_summary(2, 1)]);
+        assert_eq!(cell(&board, 1, PUB_A).listed, None, "a newer manifest");
+        send(&mut tob, 3, &[enc_instrument_def(2, "B", 2)]);
+        let early = cell(&board, 1, PUB_A).listed.unwrap();
+        assert_eq!(*early, [2].into());
+        // A definition under the current manifest after its count was reached is listed too, and
+        // a copy already read does not change.
+        send(&mut tob, 4, &[enc_instrument_def(3, "C", 2)]);
+        assert_eq!(*cell(&board, 1, PUB_A).listed.unwrap(), [2, 3].into());
+        assert_eq!(*early, [2].into());
+        // A newer zero-count manifest keeps none of the previous list's ids.
+        send(&mut tob, 5, &[enc_manifest_summary(3, 0)]);
+        assert_eq!(*cell(&board, 1, PUB_A).listed.unwrap(), [].into());
     }
 
     /// A complete list for `publisher` on `channel` from a top-of-book processor.

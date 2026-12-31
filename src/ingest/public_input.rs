@@ -547,7 +547,7 @@ mod tests {
 
     /// One entry per `(source_id, venue label, symbol, instrument_id)`.
     fn catalog(entries: &[(u16, &str, &str, u32)]) -> InstrumentSnapshot {
-        let mut map = std::collections::HashMap::new();
+        let mut map = crate::model::InstrumentCatalog::default();
         for &(source_id, label, symbol, instrument_id) in entries {
             let i = crate::model::NormalizedInstrument {
                 symbol_verdict: crate::symbol::SymbolVerdict::Unchecked,

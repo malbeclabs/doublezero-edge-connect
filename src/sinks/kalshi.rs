@@ -43,8 +43,8 @@ use tokio_tungstenite::{
 use tracing::{info, warn};
 
 use super::hyperliquid::{
-    finish_close, json, ms_or_now, ClientGuard, CLOSE_HANDSHAKE_TIMEOUT, HANDSHAKE_TIMEOUT,
-    IDLE_TIMEOUT, MAX_CLIENTS, PREPARED_CAPACITY,
+    finish_close, json, ms_or_now, ClientGuard, CLOSE_HANDSHAKE_TIMEOUT, IDLE_TIMEOUT, MAX_CLIENTS,
+    PREPARED_CAPACITY,
 };
 use crate::{
     ingest::sources::KALSHI_SOURCE_ID,
@@ -1477,6 +1477,7 @@ pub async fn serve(
         books,
         instruments,
     ));
+    let listener_is_loopback = super::handshake::listener_is_loopback(&listener);
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -1499,7 +1500,7 @@ pub async fn serve(
         let (prepared, state) = (prepared.clone(), state.clone());
         tokio::spawn(async move {
             let _guard = guard;
-            if let Err(e) = serve_client(stream, prepared, state).await {
+            if let Err(e) = serve_client(stream, listener_is_loopback, prepared, state).await {
                 warn!(%peer, "kalshi sink client ended: {e}");
             }
         });
@@ -1507,7 +1508,10 @@ pub async fn serve(
 }
 
 /// Accept only Kalshi's path. The request's signed headers are never read, and so never logged.
-async fn accept(stream: TcpStream) -> Result<WebSocketStream<TcpStream>> {
+async fn accept(
+    stream: TcpStream,
+    listener_is_loopback: bool,
+) -> Result<WebSocketStream<TcpStream>> {
     #[allow(
         clippy::result_large_err,
         reason = "tungstenite's handshake callback fixes the error type"
@@ -1524,24 +1528,16 @@ async fn accept(stream: TcpStream) -> Result<WebSocketStream<TcpStream>> {
             _ => refuse(NOT_FOUND),
         }
     };
-    let limits = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(MAX_FRAME))
-        .max_frame_size(Some(MAX_FRAME));
-    let ws = tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        tokio_tungstenite::accept_hdr_async_with_config(stream, route, Some(limits)),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("handshake timed out"))??;
-    Ok(ws)
+    super::handshake::accept_with_route(stream, listener_is_loopback, MAX_FRAME, route).await
 }
 
 async fn serve_client(
     stream: TcpStream,
+    listener_is_loopback: bool,
     prepared: broadcast::Sender<Arc<Prepared>>,
     state: Arc<Mutex<State>>,
 ) -> Result<()> {
-    let (mut write, mut read) = accept(stream).await?.split();
+    let (mut write, mut read) = accept(stream, listener_is_loopback).await?.split();
     // Before any snapshot is taken, so every change after one is queued here.
     let mut rx = prepared.subscribe();
     let mut session = Session::default();
@@ -3218,6 +3214,12 @@ mod tests {
             stage.catalog.clone(),
         ));
         (tx, addr)
+    }
+
+    #[tokio::test]
+    async fn forbidden_origin_receives_403_on_upgrade() {
+        let (_tx, addr) = spawn(&Stage::new()).await;
+        crate::sinks::handshake::tests::assert_origin_forbidden(addr, PATH).await;
     }
 
     async fn connect(

@@ -48,8 +48,8 @@ defaults to `warn,doublezero_edge_connect=info` (our crate at `info`, deps quiet
 
 A WS-server task plus **one receiver task per publisher of each active feed** share a single
 `tokio::sync::broadcast` channel of `Arc<FeedMessage>` (the fan-out backbone — `Arc`-wrapped so a
-per-subscriber delivery is a refcount bump, not a deep clone of the message) and a `Mutex<HashMap>`
-instrument snapshot. `main.rs` selects the *candidate* feeds (`--feed`, or all of
+per-subscriber delivery is a refcount bump, not a deep clone of the message) and a mutex-protected
+`InstrumentCatalog`. `main.rs` selects the *candidate* feeds (`--feed`, or all of
 `ingest::feeds::FEEDS` by default), builds the shared `Arbiter` around the broadcast `Sender`, and
 hands everything to the **subscription reconciler** (`ingest::reconcile`), which is the single
 activation authority: it decides *which* of those feeds (plus the WS sink and the shred forwarder)
@@ -153,7 +153,38 @@ Modules are grouped by role under `src/`:
   allowlist load, never from the catalog.
   ⚠️ `openapi.json` must describe `routes::ROUTES` exactly — paths, each route's parameters (the
   table's third column, plus `client`) and every `ProblemKind` slug — and `selfdesc`'s tests fail
-  on any drift, so a route or parameter change edits the document in the same PR.
+  on any drift, so a route or parameter change edits the document in the same PR. Those tests
+  also validate the document against the OpenAPI 3.1 meta-schema (vendored in
+  `tests/fixtures/openapi-3.1/`), every response the routes give against the document (status,
+  content type, required headers, body, and the parameters of a `200`/`308`), and run each
+  **named example** against a test server, which must answer `200`. Parameter examples that share
+  a name form one request, so a required parameter must carry every example name its operation
+  uses. The validator is `boon`, not `jsonschema`: from 0.48 `jsonschema` turns on `serde_json`'s
+  `float_roundtrip`, so every test build would parse floats unlike the release.
+  ⚠️ **The builder (`build::assemble`) serves only what a channel's *listing instances* list.**
+  Each `channel_state::InstanceCell` carries the ids of its completed manifest (`listed`, frozen at
+  completion, cleared by a reset or a newer manifest). A channel's listing instances are its live
+  ones, or, with none live, the most recently live one that holds a list (on a flat row only while the whole row is
+  silent: a channel that goes quiet while its siblings stream is no longer sent, or was named once
+  by a forged datagram). Warmth, `list_complete`, the market-by-price baselined check, which
+  catalog entries are served and so which count toward a `409`, all come from those alone, because
+  the catalog only inserts and every definition is unauthenticated: judged over the whole catalog,
+  one stale or forged entry held a channel cold or a real symbol ambiguous until restart. A forged
+  instance still counts while it is live, which the unauthenticated wire cannot rule out; that
+  includes one heartbeating on an unused channel id of a flat row, which keeps the row live and so
+  keeps its silent channels from serving their last lists. A channel no instance has completed is
+  warming up: its entries are not served but answer `not-warm` with the channel's `Retry-After`
+  (`snapshot::ColdEntry`). ⚠️ An entry the completed lists leave out answers `not-listed`, a `404`
+  that is **never cached** (`CachePolicy::NoStore`): usually a delisting, but a forged complete list
+  can displace the real one, and a cached `404` would outlive it. The published list also
+  grows when a definition under its manifest arrives after the count was reached, or one stray
+  definition completing it early would hide the real id that follows. A zero-count manifest
+  completes a **derived** row's published channel: Kalshi announces zero for a league out of
+  season (and the processors force `Valid=1`). On a flat row, which declares no channel ids, it
+  completes a channel only while a sibling channel of the row lists something: alone, a zero proves
+  nothing and would let a cold host answer a cacheable `404`. A derived row ignores
+  instances outside its published channels; a flat row ignores a channel none of whose listing
+  instances completed once nothing on it is live.
   `reference` + `reference_routes` are the **reference surface**, `/{venue}/api/v3/{route}`: the
   same snapshot under the structure of Binance's spot REST API, a translation that adds no state.
   `routes::route` tries `ROUTES` first and sends only a path of that shape there, so the reference
@@ -1015,6 +1046,11 @@ Modules are grouped by role under `src/`:
   wraparound-safe u16 sequence comparison (`is_later`). One instance tracks **one publisher** — the
   per-publisher map lives in `processor.rs` (`PerPublisher`), keeping this state machine
   single-publisher and unit-testable.
+- **`sinks/handshake.rs`** — shared WebSocket handshake and `Origin` policy: all WebSocket sinks
+  admit a missing `Origin` or an HTTP(S) origin on `localhost`, `127.0.0.1`, `[::1]`, or
+  `host.docker.internal` at any port. Non-loopback binds also admit a matching `Host` authority
+  after default-port normalization. `--ws-allowed-origins` adds comma-separated origins, and all
+  three installers relay `DZ_WS_ALLOWED_ORIGINS`.
 - **`sinks/ws.rs`** — fans the broadcast out to clients (on by default at `127.0.0.1:8081`, loopback
   because it has no authentication; disable with an empty `--ws-bind`). **Serializes each message once, not per client:** a single serializer task reads the
   `Arc<FeedMessage>` backbone, stamps one shared `ws_send_ts_ns`, renders the JSON once, and
@@ -1284,11 +1320,8 @@ Modules are grouped by role under `src/`:
   the subscription rows' multicast IPs, the probed devices' codes and IPs, all four binds and the
   feed-registry URL. On the loopback default that is the same audience that could already run
   `doublezero status`; a non-loopback bind
-  hands it to anyone who can reach the port, and **DNS rebinding** reaches it too (a page served from
-  a name re-pointed at `127.0.0.1` is same-origin, so the CSRF header below does not stop it
-  *reading*). Refusing a `Host` that names a DNS name would close that at the cost of
-  `--admin-url http://myhost.local:9098`; the read is left open deliberately and the trade is stated
-  here, in the flag's doc and in the module docs rather than left to be inferred. The other two
+  hands it to anyone who can reach the port. Loopback binds require a loopback `Host` with an optional port
+  that may differ from the bound port. The query API also admits `host.docker.internal`. The other two
   routes are `/admin/channels`: `GET` reports the channel filter in force plus,
   per enabled row, which publishers/channels it **admits** — explicitly *not* the running receiver
   set (this surface has no handle on the reconciler's `active` map or `SharedFeedHealth`, so a `note`

@@ -413,6 +413,7 @@ pub async fn serve(
         });
     }
 
+    let listener_is_loopback = super::handshake::listener_is_loopback(&listener);
     loop {
         let (stream, peer) = listener.accept().await?;
         // Connection limit: reject (drop the TCP stream) once at capacity.
@@ -444,7 +445,18 @@ pub async fn serve(
         };
         tokio::spawn(async move {
             let _guard = guard;
-            if let Err(e) = serve_client(stream, rx, loss, instruments, depth, books, cfg).await {
+            if let Err(e) = serve_client(
+                stream,
+                listener_is_loopback,
+                rx,
+                loss,
+                instruments,
+                depth,
+                books,
+                cfg,
+            )
+            .await
+            {
                 warn!(%peer, "client ended: {e}");
             }
         });
@@ -833,8 +845,10 @@ where
     Ok(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_client(
     stream: TcpStream,
+    listener_is_loopback: bool,
     mut rx: broadcast::Receiver<Arc<PreparedFrame>>,
     mut loss: watch::Receiver<u64>,
     instruments: InstrumentSnapshot,
@@ -842,7 +856,7 @@ async fn serve_client(
     books: BookSnapshot,
     cfg: WsConfig,
 ) -> Result<()> {
-    let ws = tokio_tungstenite::accept_async(stream).await?;
+    let ws = super::handshake::accept(stream, listener_is_loopback).await?;
     let (mut write, mut read) = ws.split();
 
     // Per-client state. Empty `subs` = firehose (receive every venue/symbol).
@@ -1155,7 +1169,8 @@ mod tests {
         metrics::metrics,
         model::{
             BookAccumulator, BookAction, BookChange, BookReplay, BookSide, FeedMessage,
-            NormalizedBook, NormalizedInstrument, NormalizedQuote,
+            InstrumentCatalog, InstrumentSnapshot, NormalizedBook, NormalizedInstrument,
+            NormalizedQuote,
         },
     };
 
@@ -1467,7 +1482,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, _rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(16);
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = InstrumentSnapshot::default();
         let depth = Arc::new(Mutex::new(HashMap::new()));
         let cfg = WsConfig {
             heartbeat: Duration::from_secs(30),
@@ -1533,7 +1548,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, _rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(16);
-        let instruments = Arc::new(Mutex::new(HashMap::new()));
+        let instruments = InstrumentSnapshot::default();
         let depth = Arc::new(Mutex::new(HashMap::new()));
         let cfg = WsConfig {
             heartbeat: Duration::from_secs(30),
@@ -1606,7 +1621,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, _rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(16);
 
-        let mut defs = HashMap::new();
+        let mut defs = InstrumentCatalog::default();
         for (n, sym) in ["SOL", "BTC"].into_iter().enumerate() {
             let arc: Arc<str> = sym.into();
             defs.insert(
@@ -1716,7 +1731,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, _rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(16);
 
-        let mut defs = HashMap::new();
+        let mut defs = InstrumentCatalog::default();
         for (source_id, channel) in [(6u16, 0u8), (8, 1)] {
             defs.insert(
                 (
@@ -1851,7 +1866,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, _rx) = broadcast::channel::<std::sync::Arc<FeedMessage>>(16);
 
-        let mut defs = HashMap::new();
+        let mut defs = InstrumentCatalog::default();
         for (sym, channel) in [("KXBTCPERP", 2u8), ("KXETHPERP", 3)] {
             let arc: Arc<str> = sym.into();
             defs.insert(
@@ -1996,7 +2011,7 @@ mod tests {
     /// Spawn a server over the given replay maps (`depth` empty). The returned sender must be held by
     /// the caller for the lifetime of the test.
     async fn spawn_server(
-        instruments: HashMap<(crate::model::SourceKey, Arc<str>, u8, u32), NormalizedInstrument>,
+        instruments: InstrumentCatalog,
         books: BookReplay,
     ) -> (
         tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -2008,11 +2023,74 @@ mod tests {
         (srv, tx, addr)
     }
 
+    #[tokio::test]
+    #[serial]
+    async fn forbidden_origin_receives_403_on_upgrade() {
+        let (server, _tx, addr) = spawn_server(Default::default(), BookReplay::default()).await;
+        crate::sinks::handshake::tests::assert_origin_forbidden(addr, "/").await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn inbound_text_is_bounded_to_64_kib_even_when_fragmented() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::protocol::frame::{
+            coding::{Data, OpCode},
+            Frame,
+        };
+
+        let (server, _tx, addr) = spawn_server(Default::default(), BookReplay::default()).await;
+        let mut ping = String::from(r#"{"method":"ping"}"#);
+        ping.push_str(&" ".repeat(64 * 1024 - ping.len()));
+        for fragmented in [false, true] {
+            let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+                .await
+                .unwrap();
+            ws.send(WsMessage::text(ping.clone())).await.unwrap();
+            let reply = next_text(&mut ws, Duration::from_secs(2)).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&reply).unwrap()["channel"],
+                "pong"
+            );
+
+            if fragmented {
+                ws.send(WsMessage::Frame(Frame::message(
+                    ping.clone(),
+                    OpCode::Data(Data::Text),
+                    false,
+                )))
+                .await
+                .unwrap();
+                ws.send(WsMessage::Frame(Frame::message(
+                    " ",
+                    OpCode::Data(Data::Continue),
+                    true,
+                )))
+                .await
+                .unwrap();
+            } else {
+                ws.send(WsMessage::text(format!("{ping} "))).await.unwrap();
+            }
+            timeout(Duration::from_secs(2), async {
+                while let Some(Ok(message)) = ws.next().await {
+                    assert!(!message.is_text(), "oversized command received a reply");
+                    if message.is_close() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("oversized message must close the connection");
+        }
+        server.abort();
+    }
+
     /// [`spawn_server`] keeping the caller's handle on the replay map, so a test can advance the
     /// accumulator the way the arbiter does — under the shared lock, *before* the batch is
     /// broadcast — instead of serving a map frozen at connect time.
     async fn spawn_server_shared(
-        instruments: HashMap<(crate::model::SourceKey, Arc<str>, u8, u32), NormalizedInstrument>,
+        instruments: InstrumentCatalog,
         books: crate::model::BookSnapshot,
         deadline: Option<Duration>,
     ) -> (
@@ -2104,7 +2182,7 @@ mod tests {
             ),
             accumulator("KXBTCPERP", 0.61, 0.63),
         );
-        let (srv, _tx, addr) = spawn_server(HashMap::new(), books).await;
+        let (srv, _tx, addr) = spawn_server(Default::default(), books).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
             .await
@@ -2235,7 +2313,7 @@ mod tests {
             ),
             accumulator("KXBTCPERP", 0.61, 0.63),
         );
-        let (srv, tx, addr) = spawn_server(HashMap::new(), books).await;
+        let (srv, tx, addr) = spawn_server(Default::default(), books).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
             .await
@@ -2327,7 +2405,7 @@ mod tests {
             ),
             acc,
         );
-        let (srv, _tx, addr) = spawn_server(HashMap::new(), books).await;
+        let (srv, _tx, addr) = spawn_server(Default::default(), books).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
             .await
@@ -2409,7 +2487,7 @@ mod tests {
             ),
             accumulator("KXETHPERP", 0.41, 0.43),
         );
-        let (srv, _tx, addr) = spawn_server(HashMap::new(), books).await;
+        let (srv, _tx, addr) = spawn_server(Default::default(), books).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
             .await
@@ -2453,7 +2531,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn a_subscribe_channel_above_the_wire_width_is_answered_with_an_error() {
-        let (srv, _tx, addr) = spawn_server(HashMap::new(), BookReplay::default()).await;
+        let (srv, _tx, addr) = spawn_server(Default::default(), BookReplay::default()).await;
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
             .await
             .unwrap();
@@ -2488,7 +2566,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn instrument_is_replayed_before_the_book() {
-        let mut defs = HashMap::new();
+        let mut defs = InstrumentCatalog::default();
         defs.insert(
             (
                 crate::model::SourceKey::unassigned("KALSHI"),
@@ -2605,7 +2683,7 @@ mod tests {
         books.insert(key(41), mid_event);
         books.insert(key(42), accumulator("KXETHPERP", 0.41, 0.43));
         let (srv, tx, addr, books) =
-            spawn_server_shared(HashMap::new(), Arc::new(Mutex::new(books)), None).await;
+            spawn_server_shared(Default::default(), Arc::new(Mutex::new(books)), None).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
             .await
@@ -2740,7 +2818,7 @@ mod tests {
         };
         let before = released();
         let (srv, _tx, addr, _books) = spawn_server_shared(
-            HashMap::new(),
+            Default::default(),
             Arc::new(Mutex::new(books)),
             Some(Duration::from_millis(1)),
         )
@@ -2915,7 +2993,7 @@ mod tests {
             accumulator("KXETHPERP", 0.41, 0.43),
         );
         let (srv, tx, addr, books) = spawn_server_shared(
-            HashMap::new(),
+            Default::default(),
             Arc::new(Mutex::new(books)),
             // Long, so what these two tests pin is the scope accounting and never the deadline
             // release — which would otherwise discharge the market the moment its scope widened.
@@ -2990,7 +3068,7 @@ mod tests {
             partway,
         );
         let (srv, _tx, addr, _books) = spawn_server_shared(
-            HashMap::new(),
+            Default::default(),
             Arc::new(Mutex::new(books)),
             Some(Duration::from_millis(1)),
         )
@@ -3038,7 +3116,7 @@ mod tests {
             ),
             accumulator("KXBTCPERP", 0.61, 0.63),
         );
-        let (srv, _tx, addr) = spawn_server(HashMap::new(), books).await;
+        let (srv, _tx, addr) = spawn_server(Default::default(), books).await;
 
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
             .await
@@ -3098,9 +3176,10 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
-                Arc::new(Mutex::new(HashMap::new())),
+                Default::default(),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
                 cfg,
@@ -3146,7 +3225,7 @@ mod tests {
             assert!(prepared_tx.send(frame).is_ok(), "the receiver is alive");
         }
 
-        let mut defs = HashMap::new();
+        let mut defs = InstrumentCatalog::default();
         defs.insert(
             (
                 crate::model::SourceKey::unassigned("KALSHI"),
@@ -3193,6 +3272,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
                 Arc::new(Mutex::new(defs)),
@@ -3313,9 +3393,10 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
-                Arc::new(Mutex::new(HashMap::new())),
+                Default::default(),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
                 cfg,
@@ -3433,9 +3514,10 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
-                Arc::new(Mutex::new(HashMap::new())),
+                Default::default(),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
                 cfg,
@@ -3555,9 +3637,10 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
-                Arc::new(Mutex::new(HashMap::new())),
+                Default::default(),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
                 cfg,
@@ -3652,9 +3735,10 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
-                Arc::new(Mutex::new(HashMap::new())),
+                Default::default(),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
                 cfg,
@@ -3749,9 +3833,10 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
-                Arc::new(Mutex::new(HashMap::new())),
+                Default::default(),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
                 cfg,
@@ -3830,9 +3915,10 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
-                Arc::new(Mutex::new(HashMap::new())),
+                Default::default(),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
                 cfg,
@@ -3920,9 +4006,10 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
-                Arc::new(Mutex::new(HashMap::new())),
+                Default::default(),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
                 cfg,
@@ -4045,9 +4132,10 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             serve_client(
                 stream,
+                true,
                 prepared_rx,
                 tokio::sync::watch::channel(0).1,
-                Arc::new(Mutex::new(HashMap::new())),
+                Default::default(),
                 Arc::new(Mutex::new(HashMap::new())),
                 Arc::new(Mutex::new(books)),
                 cfg,
@@ -4184,9 +4272,10 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             super::serve_client(
                 stream,
+                true,
                 prepared_rx,
                 loss_rx,
-                Arc::new(Mutex::new(HashMap::new())),
+                Default::default(),
                 Arc::new(Mutex::new(HashMap::new())),
                 served,
                 cfg,

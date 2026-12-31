@@ -9,7 +9,6 @@
 //! pin to its output. Control frames come from a running sink answering the commands Nautilus sends.
 
 use std::{
-    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -266,7 +265,7 @@ async fn control_frames_parse_as_nautilus_parses_them() {
     let addr = listener.local_addr().unwrap();
     let (tx, _rx) = broadcast::channel::<Arc<FeedMessage>>(16);
     let books: BookSnapshot = Arc::new(Mutex::new(BookReplay::default()));
-    let instruments: InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+    let instruments: InstrumentSnapshot = Default::default();
     tokio::spawn(kalshi::serve(listener, tx, books, instruments));
     let request = format!("ws://{addr}/trade-api/ws/v2")
         .into_client_request()

@@ -251,6 +251,7 @@ pub const REVIEWED_ARGS: &[(&str, Coverage)] = &[
     ("recv_buf", Coverage::Harmless),
     ("ws_bind", Coverage::Checked),
     // WebSocket sink tunables; the sink itself is refused.
+    ("ws_allowed_origins", Coverage::Harmless),
     ("ws_heartbeat_secs", Coverage::Harmless),
     ("ws_idle_timeout_secs", Coverage::Harmless),
     ("ws_max_clients", Coverage::Harmless),

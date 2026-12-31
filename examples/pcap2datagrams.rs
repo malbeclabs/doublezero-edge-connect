@@ -346,7 +346,8 @@ fn process_tob(datagrams: &[Vec<u8>], args: &Args) -> Result<()> {
 /// SnapshotBegin for the target instrument).
 fn process_mbo(datagrams: &[Vec<u8>], args: &Args) -> Result<()> {
     use codec_mbo::Message;
-    let (mut adds, mut cancels, mut execs, mut trades) = (0u64, 0u64, 0u64, 0u64);
+    let (mut adds, mut cancels, mut execs, mut reduces, mut trades) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut defs, mut manifests, mut snaps, mut hb, mut other, mut errors) =
         (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut symbol_to_id: HashMap<String, u32> = HashMap::new();
@@ -389,6 +390,10 @@ fn process_mbo(datagrams: &[Vec<u8>], args: &Args) -> Result<()> {
                 }
                 Message::OrderExecute(o) => {
                     execs += 1;
+                    fr.md_ids.push(o.instrument_id);
+                }
+                Message::OrderReduce(o) => {
+                    reduces += 1;
                     fr.md_ids.push(o.instrument_id);
                 }
                 Message::Trade(t) => {
@@ -491,7 +496,7 @@ fn process_mbo(datagrams: &[Vec<u8>], args: &Args) -> Result<()> {
         args,
         symbol_to_id.len(),
         errors,
-        &format!("decode: order_add={adds} order_cancel={cancels} order_execute={execs} trades={trades} defs={defs} manifests={manifests} snapshot_msgs={snaps} heartbeats={hb} other={other} errors={errors}"),
+        &format!("decode: order_add={adds} order_cancel={cancels} order_execute={execs} order_reduce={reduces} trades={trades} defs={defs} manifests={manifests} snapshot_msgs={snaps} heartbeats={hb} other={other} errors={errors}"),
     );
     if !args.symbol.is_empty() {
         eprintln!(
@@ -834,6 +839,7 @@ fn trim_mbo_minimal(
                 Message::OrderAdd(o) if o.instrument_id == target_id => o.per_instrument_seq,
                 Message::OrderCancel(o) if o.instrument_id == target_id => o.per_instrument_seq,
                 Message::OrderExecute(o) if o.instrument_id == target_id => o.per_instrument_seq,
+                Message::OrderReduce(o) if o.instrument_id == target_id => o.per_instrument_seq,
                 _ => continue,
             };
             if (lo..=hi).contains(&seq) {
@@ -1038,6 +1044,7 @@ fn first_target_delta_seq(
             Message::OrderAdd(o) => (o.instrument_id, o.per_instrument_seq),
             Message::OrderCancel(o) => (o.instrument_id, o.per_instrument_seq),
             Message::OrderExecute(o) => (o.instrument_id, o.per_instrument_seq),
+            Message::OrderReduce(o) => (o.instrument_id, o.per_instrument_seq),
             _ => continue,
         };
         if target.as_ref().is_none_or(|t| t.contains(&id)) {
@@ -1156,6 +1163,7 @@ fn process_mbo_combined(tagged: &[(f64, Ipv4Addr, Vec<u8>)], args: &Args) -> Res
                 Message::OrderAdd(o) => md_ids.push(o.instrument_id),
                 Message::OrderCancel(o) => md_ids.push(o.instrument_id),
                 Message::OrderExecute(o) => md_ids.push(o.instrument_id),
+                Message::OrderReduce(o) => md_ids.push(o.instrument_id),
                 Message::Trade(t) => md_ids.push(t.instrument_id),
                 _ => {}
             }

@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old way. PROTOCOL.md records the same note beside the deprecation.
 
 ### Security
+- **WebSocket sinks validate origins and loopback HTTP listeners validate the host.**
+  On upgrade, set `--ws-allowed-origins` or `DZ_WS_ALLOWED_ORIGINS` for external origins
+  unless they match the host on a non-loopback bind. Configure reverse proxies in front of loopback
+  `/v1` or `/admin` to send a loopback host such as `Host: localhost`. WebSocket sinks also bound
+  handshake time and inbound message size. Hummingbot logs redact WebSocket URLs to scheme, host,
+  and port while keeping error diagnostics.
 - **The image workflows build without a write token.** The Dockerfile ran in the job that pushed
   to GHCR with `packages: write`. A read-only job now builds each variant, and a separate job
   pushes it after checking the commit is on `main`. That change kept image names and tags, and only a
@@ -56,6 +62,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocked every unrelated pull request until now.
 
 ### Fixed
+- **WebSocket sinks send every message at once (TCP_NODELAY).** The four WebSocket sinks
+  (`--ws-bind`, `--hl-ws-bind`, `--binance-ws-bind`, `--kalshi-ws-bind`) did not set TCP_NODELAY, so
+  Linux could hold a message for up to ~40 ms while the reader delayed its ACK, and readers got
+  burst messages late. The shared handshake now sets it on every accepted connection, as the
+  market-data server already did. Closes #202.
+- **Paging `/v1/products` no longer stalls WebSocket delivery.** Each page copied and sorted the full instrument catalog and allocated strings to count ambiguous symbols, blocking subscribers on large catalogs. The API now reuses a revision-keyed sorted snapshot until instrument definitions change (#272).
+- **The market-data API judges each channel by what its publishers currently list.** It judged every definition it had ever received, so a stale or forged entry could hold a market-by-price channel cold or make a real symbol answer `409` until restart, and a channel could read warm on a dead publisher's state or a zero-instrument manifest. Now only a channel's live publishers count, or the most recently live one when none is, and a zero-instrument manifest completes a channel only where the registry lists it for a per-channel row or a sibling channel lists something. An instrument not yet listed answers `not-warm`; one the current lists leave out answers a new uncached `404`, `not-listed`.
 - **Log lines escape venue-supplied symbols.** A symbol holding a line break or control character could split or garble a warning.
 - **The image builds again.** Since the `market_data_load` test target was declared in
   `Cargo.toml`, `cargo` refused the manifest inside the Docker build, which does not copy `tests/`.
@@ -383,6 +396,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A market-by-price `InstrumentReset` discarded its own recovery snapshot group.** A publisher withholding and then re-admitting a market emits two resets, and the re-admission's recovery `SnapshotBegin` follows its own reset by ~0.1 ms on a different port — resets ride mktdata, snapshot groups the snapshot port, on independent sequence series — so which is processed first is a coin flip. When the begin won, both the book's assembly and the processor's level route were torn out, the market waited a full snapshot rotation to heal, and the group's levels were counted on `dz_mbp_snapshot_levels_dropped_total{reason="reset"}`. A group anchored at or after the reset's `New Anchor Seq` is now kept — the same test a `SnapshotBegin` is already judged by — and only one that predates the reset is dropped and tombstoned. Observed on a live Phoenix feed at roughly two flaps per hour per market; expect that `reason="reset"` series to fall substantially.
 
 ### Changed
+- **The `connect-testnet` installer runs `ghcr.io/malbeclabs/doublezero-edge-connect-testnet:latest`.** It ran `:testnet` on `ghcr.io/malbeclabs/doublezero-edge-connect`, which stopped moving when testnet publishing moved to its own package, so a testnet install got the 2026-11-24 image and the 0.50.0 client. Rerunning the installer moves an existing host. `docs/self-hosting.md` lists the new package and says the old tag no longer moves.
 - **`/openapi.json` and `/llms.txt` now link absolutely, from `--market-data-base-url`.** They were root-relative, so an agent given `llms.txt` as text, or a saved document fed to a code generator, lost the host. `llms.txt` also no longer claims per-IP rate limits: the server has none, and its `429` means it is at its connection limit.
 - **The market-data builder warns when an allowlist `example_symbol` stops resolving.** `GET /` links that symbol's quote without reading the catalog, so a delisted or newly ambiguous example left the index advertising a failing URL with nothing to say so.
 - **A market-data allowlist `quote_currency` must be 1 to 16 capitals or digits (`[A-Z0-9]{1,16}`).** An empty or free-form value was accepted and served verbatim. An allowlist that carries one is now refused at startup, and on reload the previous allowlist is kept.
@@ -557,6 +571,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **The market-data server serves `/{venue}/api/v3/` paths that follow the structure of Binance's spot REST API, starting with `ping` and `time`** (malbeclabs/infra#3763). A venue is served there only when its allowlist entries set the new `reference` flag (off by default), and its entries must then name one quote currency, which a retired entry may now keep. Errors on these paths use that API's `{"code", "msg"}` bodies. Native paths are unchanged.
+- **Market-by-order feeds: `OrderReduce` (0x15, edge-feed-spec 3.6.0) is decoded and applied.** A
+  resting order's quantity drops to the message's `New Quantity` with no trade print, and `order_book`
+  publishes it as an `update`. A reduce for an unknown order, or one that does not decrease it, is
+  dropped as the spec says, and still uses its sequence number. Before this, the decoder skipped the
+  type, so the next delta read as a sequence gap and the instrument's book waited for a snapshot. A
+  publisher declares `OrderReduce` per channel and Source ID only once its subscribers decode it, so
+  this release comes first.
+- **The market-data OpenAPI document is now checked by a JSON Schema validator in tests**, so drift between `/openapi.json` and what the server answers fails the build: the document against the OpenAPI 3.1 meta-schema, every route response against the document, and each named example against a test server. `symbol` gains `native` (`BTC`) and `builder_dex` (`xyz:TSLA`) examples.
 - **The market-data server describes itself: `GET /`, `/openapi.json`, `/llms.txt` and `/robots.txt`.** An agent or client given only the hostname can find the contract, the venues and a working example from there. `GET /` is a JSON index of the API's documents, the docs, status and terms links, and each served venue with its markets list and, where the allowlist entry has an `example_symbol`, an example quote URL. It follows an allowlist reload without a restart, and answers `503` `not-ready` until the first snapshot. An allowlist whose `example_symbol` a quote URL cannot carry as it is (1 to 128 letters, digits and `._~:/-`) is refused. `/openapi.json` is an OpenAPI 3.1 document of every route, parameter, status, header and problem `code`. `/llms.txt` summarizes the API for agents and lists every problem code. `/robots.txt` allows every path. The three files are reviewed text built into the binary, and they carry no hostname. The new `--market-data-status-url` (`DZ_MARKET_DATA_STATUS_URL`, relayed by the installers) sets the status link. An unset docs or status URL leaves its link out. These routes take no parameter but `client`, like the data routes. `GET /` is cached for 60 s and the files for 300 s. Only a `200` from `/`, `/openapi.json` or `/llms.txt` is indexable. Every market-data URL setting now also refuses `'`, `(` and `)`, since a URL is also a Markdown link target. An unknown-parameter problem now always carries `allowed`, even when empty. Nothing changes while the server is off.
 - **An end-to-end test of NautilusTrader's stock Binance data client against the Binance-compatible sink**, in [`integrations/nautilus`](integrations/nautilus/): CI runs a NautilusTrader v1.231.0 `TradingNode` on `/usdsm` and `/spot` against a stub publisher and checks that each engine's quotes and trades arrive. The sink needed no change. [docs/output-sinks.md](docs/output-sinks.md) now names the tested release and says what a stock client does not get: depth, since DoubleZero carries only Binance's top of book (part of malbeclabs/infra#4075).
 - **`ingest::receiver::emit_status` is public**, so an ingest driver outside this crate's receive loop (the forwarder's `dz-feed-bridge`) can publish PROTOCOL.md `status` from its own `FeedHealth` edges with the same venue naming and gauges. Behavior is unchanged (malbeclabs/infra#4029).

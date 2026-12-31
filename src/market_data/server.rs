@@ -723,6 +723,7 @@ mod tests {
             retired: Vec::new(),
             venues: Vec::new(),
             reference: Vec::new(),
+            cold: Vec::new(),
         })
     }
 

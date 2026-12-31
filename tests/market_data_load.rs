@@ -590,7 +590,7 @@ fn ingest_keeps_up_under_an_http_flood() {
 
     // The stores and the arbiter, as `main` wires them with `--quote-map` on.
     let (tx, _keep) = broadcast::channel::<Arc<FeedMessage>>(1 << 16);
-    let instruments: model::InstrumentSnapshot = Arc::new(Mutex::new(HashMap::new()));
+    let instruments: model::InstrumentSnapshot = Default::default();
     let depth: model::DepthSnapshot = Arc::new(Mutex::new(HashMap::new()));
     let books: model::BookSnapshot = Arc::new(Mutex::new(model::BookReplay::default()));
     let quote_map: model::QuoteMap = Arc::new(Mutex::new(HashMap::new()));

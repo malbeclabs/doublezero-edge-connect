@@ -101,10 +101,11 @@ pub enum ProblemKind {
     BodyNotAllowed,
     MalformedRequest,
     InternalError,
+    NotListed,
 }
 
 impl ProblemKind {
-    pub const ALL: [ProblemKind; 18] = [
+    pub const ALL: [ProblemKind; 19] = [
         ProblemKind::UnknownParameter,
         ProblemKind::RepeatedParameter,
         ProblemKind::InvalidParameter,
@@ -123,6 +124,7 @@ impl ProblemKind {
         ProblemKind::BodyNotAllowed,
         ProblemKind::MalformedRequest,
         ProblemKind::InternalError,
+        ProblemKind::NotListed,
     ];
 
     pub fn slug(self) -> &'static str {
@@ -145,6 +147,7 @@ impl ProblemKind {
             ProblemKind::BodyNotAllowed => "body-not-allowed",
             ProblemKind::MalformedRequest => "malformed-request",
             ProblemKind::InternalError => "internal-error",
+            ProblemKind::NotListed => "not-listed",
         }
     }
 
@@ -168,6 +171,7 @@ impl ProblemKind {
             ProblemKind::BodyNotAllowed => "Request body not allowed",
             ProblemKind::MalformedRequest => "Malformed request",
             ProblemKind::InternalError => "Internal error",
+            ProblemKind::NotListed => "Instrument not listed",
         }
     }
 
@@ -182,6 +186,7 @@ impl ProblemKind {
             | ProblemKind::MalformedRequest => 400,
             ProblemKind::UnknownVenue
             | ProblemKind::UnknownInstrument
+            | ProblemKind::NotListed
             | ProblemKind::UnknownRoute => 404,
             ProblemKind::MethodNotAllowed => 405,
             ProblemKind::RequestTimeout => 408,
@@ -205,6 +210,7 @@ impl ProblemKind {
             | ProblemKind::MalformedRequest => "Bad Request",
             ProblemKind::UnknownVenue
             | ProblemKind::UnknownInstrument
+            | ProblemKind::NotListed
             | ProblemKind::UnknownRoute => "Not Found",
             ProblemKind::MethodNotAllowed => "Method Not Allowed",
             ProblemKind::RequestTimeout => "Request Timeout",
@@ -221,7 +227,8 @@ impl ProblemKind {
     /// quote offline for every caller. A `404` from the server itself (no such route) is not a
     /// lookup answer either. A cached `UnknownInstrument` stands for [`NEGATIVE_TTL_S`], so a
     /// server without its reference data must answer `NotWarm`, and a newly listed instrument can
-    /// read as unknown for that long.
+    /// read as unknown for that long. `NotListed` is not cached either: the publishers' lists are
+    /// unauthenticated, so a forged list can leave out an instrument that is still trading.
     pub fn cache_policy(self) -> CachePolicy {
         match self {
             ProblemKind::UnknownVenue
@@ -241,7 +248,8 @@ impl ProblemKind {
             | ProblemKind::RequestTimeout
             | ProblemKind::BodyNotAllowed
             | ProblemKind::MalformedRequest
-            | ProblemKind::InternalError => CachePolicy::NoStore,
+            | ProblemKind::InternalError
+            | ProblemKind::NotListed => CachePolicy::NoStore,
         }
     }
 }
@@ -384,6 +392,7 @@ mod tests {
             ProblemKind::BodyNotAllowed => 15,
             ProblemKind::MalformedRequest => 16,
             ProblemKind::InternalError => 17,
+            ProblemKind::NotListed => 18,
         };
         for (i, k) in ProblemKind::ALL.into_iter().enumerate() {
             assert_eq!(index(k), i);

@@ -23,7 +23,7 @@
 //!     `tests/codec_mbo_fixtures.rs`. The snapshot fixture is BTC's complete 44,598-order two-sided
 //!     book, so `SnapshotOrder` (which populates the book) has tens of thousands of real orders of
 //!     coverage; `total_orders == decoded order count` is asserted as a cross-field check.
-//!   * **Offset-test-only** (weakest — confirm against a live datagram before trusting) — `InstrumentReset`,
+//!   * **Offset-test-only** (weakest — confirm against a live datagram before trusting) — `OrderReduce`, `InstrumentReset`,
 //!     `Heartbeat` and `EndOfSession` appear in **no** committed fixture; they are pinned solely by
 //!     the offset-independent unit tests here, whose offsets are transcribed from the spec, so these
 //!     catch a test-vs-decoder typo but not a shared misreading of the spec. (`Trade` has no MBO
@@ -59,6 +59,8 @@ pub const MSG_ORDER_CANCEL: u8 = 0x11;
 pub const MSG_ORDER_EXECUTE: u8 = 0x12;
 pub const MSG_BATCH_BOUNDARY: u8 = 0x13;
 pub const MSG_INSTRUMENT_RESET: u8 = 0x14;
+/// `OrderReduce` (spec 3.6.0): a resting order's quantity decreased with no trade.
+pub const MSG_ORDER_REDUCE: u8 = 0x15;
 // Snapshot group (snapshot port).
 pub const MSG_SNAPSHOT_BEGIN: u8 = 0x20;
 pub const MSG_SNAPSHOT_ORDER: u8 = 0x21;
@@ -78,6 +80,7 @@ pub mod sizes {
     pub const ORDER_ADD: u8 = 52;
     pub const ORDER_CANCEL: u8 = 32;
     pub const ORDER_EXECUTE: u8 = 56;
+    pub const ORDER_REDUCE: u8 = 40;
     pub const BATCH_BOUNDARY: u8 = 16;
     pub const INSTRUMENT_RESET: u8 = 28;
     pub const END_OF_SESSION: u8 = 12;
@@ -129,6 +132,22 @@ pub struct OrderExecute {
     pub ts: u64,
     pub exec_price_raw: i64,
     pub exec_qty_raw: u64,
+}
+
+/// A resting order's quantity decreased with no trade (`OrderReduce`, 0x15, spec 3.6.0).
+/// `new_qty_raw` is the order's remaining quantity after the decrease, not the amount removed.
+/// `reduce_flags` bit 0 (position-lost) says the order went to the back of its price's queue;
+/// the book keeps no queue order, so it is opaque pass-through like the other flag bytes.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct OrderReduce {
+    pub instrument_id: u32,
+    pub source_id: u16,
+    pub reduce_flags: u8,
+    pub per_instrument_seq: u32,
+    pub order_id: u64,
+    pub ts: u64,
+    pub new_qty_raw: u64,
 }
 
 /// Per-instrument surgical resync (`InstrumentReset`, 0x14): drop the book and re-snapshot.
@@ -208,6 +227,7 @@ pub enum Message {
     OrderAdd(OrderAdd),
     OrderCancel(OrderCancel),
     OrderExecute(OrderExecute),
+    OrderReduce(OrderReduce),
     /// 0x13 BatchBoundary - optional atomic batch delimiter; carries (batch_id, batch_time). The
     /// bridge coalesces emission per datagram rather than per batch, so the contents are diagnostic.
     BatchBoundary(#[allow(dead_code)] u32, #[allow(dead_code)] u64),
@@ -274,6 +294,15 @@ fn decode_body(msg_type: u8, b: &[u8], o: usize, schema_version: u8) -> Option<M
             ts: u64le(b, body + 28)?,
             exec_price_raw: i64le(b, body + 36)?,
             exec_qty_raw: u64le(b, body + 44)?,
+        }),
+        MSG_ORDER_REDUCE => Message::OrderReduce(OrderReduce {
+            instrument_id: u32le(b, body)?,
+            source_id: u16le(b, body + 4)?,
+            reduce_flags: u8le(b, body + 6)?,
+            per_instrument_seq: u32le(b, body + 8)?,
+            order_id: u64le(b, body + 12)?,
+            ts: u64le(b, body + 20)?,
+            new_qty_raw: u64le(b, body + 28)?,
         }),
         MSG_BATCH_BOUNDARY => Message::BatchBoundary(u32le(b, body)?, u64le(b, body + 4)?),
         MSG_INSTRUMENT_RESET => Message::InstrumentReset(InstrumentReset {
@@ -364,6 +393,19 @@ pub(crate) mod tests {
         b.extend_from_slice(&o.price_raw.to_le_bytes());
         b.extend_from_slice(&o.qty_raw.to_le_bytes());
         b.extend_from_slice(&[0u8; 4]); // reserved -> 52
+        b
+    }
+
+    pub(crate) fn enc_order_reduce(o: &OrderReduce) -> Vec<u8> {
+        let mut b = vec![MSG_ORDER_REDUCE, sizes::ORDER_REDUCE, 0, 0];
+        b.extend_from_slice(&o.instrument_id.to_le_bytes());
+        b.extend_from_slice(&o.source_id.to_le_bytes());
+        b.push(o.reduce_flags);
+        b.push(0); // reserved -> per_instrument_seq @ body+8
+        b.extend_from_slice(&o.per_instrument_seq.to_le_bytes());
+        b.extend_from_slice(&o.order_id.to_le_bytes());
+        b.extend_from_slice(&o.ts.to_le_bytes());
+        b.extend_from_slice(&o.new_qty_raw.to_le_bytes()); // -> 40
         b
     }
 
@@ -604,6 +646,8 @@ pub(crate) mod tests {
         assert_eq!(MSG_ORDER_EXECUTE, 0x12);
         assert_eq!(MSG_BATCH_BOUNDARY, 0x13);
         assert_eq!(MSG_INSTRUMENT_RESET, 0x14);
+        assert_eq!(MSG_ORDER_REDUCE, 0x15);
+        assert_eq!(sizes::ORDER_REDUCE, 40);
         assert_eq!(MSG_SNAPSHOT_BEGIN, 0x20);
         assert_eq!(MSG_SNAPSHOT_ORDER, 0x21);
         assert_eq!(MSG_SNAPSHOT_END, 0x22);
@@ -669,6 +713,46 @@ pub(crate) mod tests {
             }
             other => panic!("expected OrderCancel, got {other:?}"),
         }
+    }
+
+    /// OrderReduce (0x15, spec 3.6.0, 40 bytes): instrument_id u32@0, source_id u16@4,
+    /// reduce_flags u8@6, reserved u8@7, per_instrument_seq u32@8, order_id u64@12, ts u64@20,
+    /// new_qty u64@28 (body offsets; the spec's table is 4 higher, counting the header).
+    #[test]
+    fn order_reduce_offsets_match_authority() {
+        let mut body = vec![0u8; 36]; // size 40 - 4 header
+        put(&mut body, 0, &7u32.to_le_bytes());
+        put(&mut body, 4, &1u16.to_le_bytes());
+        body[6] = 1; // reduce flags: position-lost
+        body[7] = 0xff; // reserved: receivers ignore it
+        put(&mut body, 8, &9u32.to_le_bytes());
+        put(&mut body, 12, &555u64.to_le_bytes());
+        put(&mut body, 20, &42u64.to_le_bytes());
+        put(&mut body, 28, &1_000u64.to_le_bytes());
+        let f = datagram_one(MSG_ORDER_REDUCE, sizes::ORDER_REDUCE, &body);
+        match &decode_datagram(&f).unwrap().1[0] {
+            Message::OrderReduce(g) => {
+                assert_eq!(g.instrument_id, 7);
+                assert_eq!(g.source_id, 1);
+                assert_eq!(g.reduce_flags, 1);
+                assert_eq!(g.per_instrument_seq, 9);
+                assert_eq!(g.order_id, 555);
+                assert_eq!(g.ts, 42);
+                assert_eq!(g.new_qty_raw, 1_000);
+            }
+            other => panic!("expected OrderReduce, got {other:?}"),
+        }
+    }
+
+    /// A truncated OrderReduce decodes to `Other` (skipped), never a panic or a misread.
+    #[test]
+    fn short_order_reduce_is_skipped() {
+        let body = vec![0u8; 30]; // stops before new_qty's last bytes
+        let f = datagram_one(MSG_ORDER_REDUCE, 34, &body);
+        assert!(matches!(
+            &decode_datagram(&f).unwrap().1[0],
+            Message::Other(MSG_ORDER_REDUCE)
+        ));
     }
 
     /// OrderExecute (0x12): instrument_id u32@0, source_id u16@4, aggressor_side u8@6,
