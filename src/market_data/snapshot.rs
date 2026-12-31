@@ -230,6 +230,9 @@ pub struct SnapshotParts {
     /// than `UnknownVenue` while its lists fill. A venue an entry names but this omits is served
     /// with its lists never complete.
     pub venues: Vec<VenueParts>,
+    /// The venue ids on the reference surface, with the quote currency their reference symbols
+    /// end in ([`Allowlist::reference_currency`](crate::market_data::allowlist::Allowlist::reference_currency)).
+    pub reference: Vec<(Arc<str>, Arc<str>)>,
     pub cold: Vec<ColdEntry>,
 }
 
@@ -261,6 +264,7 @@ pub struct MarketDataSnapshot {
     by_key: HashMap<BookKey, EntryId>,
     venues: BTreeMap<Arc<str>, VenueIndex>,
     retired: Vec<Retired>,
+    reference: BTreeMap<Arc<str>, Arc<str>>,
     /// [`ColdEntry`]s by identity: their venue and `Retry-After`.
     cold_by_key: HashMap<BookKey, (Arc<str>, Option<u32>)>,
 }
@@ -347,6 +351,7 @@ impl MarketDataSnapshot {
             by_key,
             venues,
             retired,
+            reference: parts.reference.into_iter().collect(),
             cold_by_key,
         }
     }
@@ -495,6 +500,16 @@ impl MarketDataSnapshot {
         self.venues.get(venue).is_some_and(|v| v.lists_complete)
     }
 
+    /// The quote currency of a venue on the reference surface; `None` keeps it off that surface.
+    pub fn reference_currency(&self, venue: &str) -> Option<&str> {
+        self.reference.get(venue).map(|c| &**c)
+    }
+
+    /// The venue ids on the reference surface, sorted.
+    pub fn reference_venues(&self) -> impl Iterator<Item = &str> {
+        self.reference.keys().map(|v| &**v)
+    }
+
     /// The retired entry answering for a venue no active feed serves, if one names it.
     pub fn retired_venue(&self, venue: &str) -> Option<&Retired> {
         if self.venues.contains_key(venue) {
@@ -638,6 +653,7 @@ mod tests {
             channels,
             retired: Vec::new(),
             venues,
+            reference: Vec::new(),
             cold: Vec::new(),
         }
     }

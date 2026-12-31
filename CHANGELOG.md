@@ -570,6 +570,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   introduces it.
 
 ### Added
+- **The market-data server serves `/{venue}/api/v3/` paths that follow the structure of Binance's spot REST API, starting with `ping` and `time`** (malbeclabs/infra#3763). A venue is served there only when its allowlist entries set the new `reference` flag (off by default), and its entries must then name one quote currency, which a retired entry may now keep. Errors on these paths use that API's `{"code", "msg"}` bodies. Native paths are unchanged.
 - **Market-by-order feeds: `OrderReduce` (0x15, edge-feed-spec 3.6.0) is decoded and applied.** A
   resting order's quantity drops to the message's `New Quantity` with no trade print, and `order_book`
   publishes it as an `update`. A reduce for an unknown order, or one that does not decrease it, is

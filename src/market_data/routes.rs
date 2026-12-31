@@ -2,11 +2,14 @@
 //!
 //! The server ([`crate::market_data::server`]) owns framing, the connection cap and the method
 //! check; everything else is answered here. [`route`] answers `GET /readyz` itself, then dispatches
-//! from [`ROUTES`] alone, so the table is the one list of public paths there is. `/readyz` stays
-//! out of it: it is for the proxy's health check, not a public path.
+//! from [`ROUTES`], so the table is the one list of native paths there is, then sends a
+//! `/{venue}/api/v3/` path to the reference surface ([`reference_routes`]). `/readyz` stays out of
+//! the table: it is for the proxy's health check, not a public path.
 //!
 //! Every response the server writes passes through [`finish`] once, its own `400`, `405`, `408`
 //! and `429` included, so the headers common to every answer are set in one place and only there.
+//! The server's own errors are chosen by path: a reference path gets a reference body, any other
+//! path, and a head with no path, a problem.
 //!
 //! **Readiness is asked per request.** A data route reads
 //! [`MarketDataSnapshot::is_ready`](crate::market_data::snapshot::MarketDataSnapshot::is_ready)
@@ -16,6 +19,8 @@ use crate::market_data::{
     native::Links,
     native_routes::{self, Outcome},
     params::{self, MARKETS_KEYS, QUOTE_KEYS},
+    reference::RefError,
+    reference_routes,
     response::{cache_control, common_headers, CachePolicy, Problem, ProblemKind},
     selfdesc::Files,
     server::{own_error, FtResponse, Request, RequestCtx},
@@ -65,7 +70,8 @@ pub fn terms_link(url: &str) -> String {
 const TEXT_PLAIN: &str = "text/plain; charset=utf-8";
 const PROBLEM_JSON: &str = "application/problem+json";
 
-/// Answer a `GET` or `HEAD` request: `/readyz`, else from [`ROUTES`]; anything else is `404`.
+/// Answer a `GET` or `HEAD` request: `/readyz`, else from [`ROUTES`], else a reference path;
+/// anything else is `404`.
 pub fn route(req: &Request, ctx: &RequestCtx) -> FtResponse {
     let method = if req.method == "HEAD" {
         "GET"
@@ -79,7 +85,8 @@ pub fn route(req: &Request, ctx: &RequestCtx) -> FtResponse {
         .iter()
         .find(|(m, p, ..)| *m == method && *p == req.path)
         .map(|(.., handler)| handler(req, ctx))
-        .unwrap_or_else(|| own_error(ProblemKind::UnknownRoute, &ctx.config))
+        .or_else(|| reference_routes::route(req, ctx))
+        .unwrap_or_else(|| own_error(ProblemKind::UnknownRoute, req, &ctx.config))
 }
 
 /// Set what every response carries: `no-store` when the response names no `Cache-Control` (one it
@@ -105,8 +112,12 @@ pub fn finish(resp: &mut FtResponse, req: &Request, cfg: &RouteConfig) {
     }
 }
 
-/// The answer to a connection over the cap. The server adds `Connection: close` and closes.
-pub fn shed_response(cfg: &RouteConfig) -> FtResponse {
+/// The answer to a connection over the cap. The server adds `Connection: close` and closes. `req`
+/// is the head it read, or `Request::default()` when that head was refused.
+pub fn shed_response(req: &Request, cfg: &RouteConfig) -> FtResponse {
+    if reference_routes::split(&req.path).is_some() {
+        return RefError::server(ProblemKind::Overloaded).response();
+    }
     let mut resp = problem_response(
         ProblemKind::Overloaded,
         "This server is at its connection limit; retry after the given seconds.",
@@ -118,8 +129,12 @@ pub fn shed_response(cfg: &RouteConfig) -> FtResponse {
 }
 
 /// An error the server raises itself: `400` (framing, or a body), `404` (no route), `405`, `408`
-/// and `500` (a header value that cannot go on the wire). [`own_error`] adds `no-store`.
-pub fn server_problem(kind: ProblemKind, cfg: &RouteConfig) -> FtResponse {
+/// and `500` (a header value that cannot go on the wire). [`own_error`] adds `no-store`. `req` is
+/// `Request::default()` for a head the server refused.
+pub fn server_problem(kind: ProblemKind, req: &Request, cfg: &RouteConfig) -> FtResponse {
+    if reference_routes::split(&req.path).is_some() {
+        return RefError::server(kind).response();
+    }
     let detail = match kind {
         ProblemKind::BodyNotAllowed => "Requests to this server carry no body.",
         ProblemKind::MalformedRequest => "The request head is not one this server accepts.",

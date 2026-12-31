@@ -183,6 +183,7 @@ mod tests {
             asset_class: None,
             example_symbol: example.map(Arc::from),
             status,
+            reference: false,
             registry_scope: None,
         }
     }
@@ -206,6 +207,7 @@ mod tests {
             source_id: None,
             category: None,
             channels: Vec::new(),
+            quote_currency: None,
         }
     }
 
@@ -854,10 +856,19 @@ mod tests {
         ] {
             check(
                 "/v1/quote",
-                resp(server_problem(kind, &cfg), &Request::default()),
+                resp(
+                    server_problem(kind, &Request::default(), &cfg),
+                    &Request::default(),
+                ),
             );
         }
-        check("/v1/quote", resp(shed_response(&cfg), &Request::default()));
+        check(
+            "/v1/quote",
+            resp(
+                shed_response(&Request::default(), &cfg),
+                &Request::default(),
+            ),
+        );
         // `unknown-route` is the one answer on a path the document cannot list.
         let req = get("/nope");
         let r = resp(route(&req, &up), &req);

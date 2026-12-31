@@ -13,6 +13,8 @@ pub mod native_routes;
 pub mod near_match;
 pub mod params;
 pub mod ready;
+pub mod reference;
+pub mod reference_routes;
 pub mod response;
 pub mod routes;
 pub mod selfdesc;
